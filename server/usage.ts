@@ -122,6 +122,13 @@ export function parseUsage(stdout: string) {
   }))
 }
 
+// agy reports the Unix epoch as the reset time of a window nobody has used yet.
+function normalizeResetTime(value: string): string | null {
+  if (!value) return null
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) && parsed <= 0 ? null : value
+}
+
 /** Translate validated `/usage` groups into Paseo quota windows without producing NaN. */
 export function usageWindows(stdout: string) {
   return parseUsage(stdout).flatMap((group) =>
@@ -159,7 +166,7 @@ export function usageWindows(stdout: string) {
             shortLabel: bucket.window || bucket.id,
           },
           utilizationPct,
-          resetsAt: bucket.resetTime || null,
+          resetsAt: normalizeResetTime(bucket.resetTime),
           summary: true,
           tone: toneFromUsedPct(utilizationPct),
         })
@@ -509,6 +516,7 @@ export class AgyUsageSource {
     }
   >()
   private sessionEnvs = new Map<string, Record<string, string>>()
+  private scopeLaunches = new Map<string, ProviderLaunch>()
 
   constructor(options?: AgyUsageOptions) {
     this.envOverride = options?.env
@@ -535,6 +543,7 @@ export class AgyUsageSource {
     const defaultHome = resolveHome(this.baseEnv())
     const dir = dataDirectory(launch, env, cwd, defaultHome)
     this.sessionEnvs.delete(dir)
+    this.scopeLaunches.delete(dir)
     setBounded(
       this.launches,
       dir,
@@ -557,14 +566,28 @@ export class AgyUsageSource {
       return []
     const base = this.baseEnv()
     const defaultHome = resolveHome(base)
+    const scopeLaunch = scope.launch
+    let scopeLaunchDir: string | undefined
     let dirs: string[]
     if (scope.kind === 'global') {
+      scopeLaunchDir = scopeLaunch
+        ? dataDirectory(scopeLaunch, {}, undefined, defaultHome)
+        : undefined
       dirs = [
         ...this.launches.keys(),
+        ...(scopeLaunchDir ? [scopeLaunchDir] : []),
         dataDirectory(undefined, {}, undefined, defaultHome),
       ]
+    } else if (scopeLaunch) {
+      scopeLaunchDir = dataDirectory(
+        scopeLaunch,
+        scope.env,
+        undefined,
+        defaultHome,
+      )
+      dirs = [scopeLaunchDir]
     } else {
-      // shortcut: scope omits launch commands; use the latest match until Paseo exposes a launch identity.
+      // Sessions without scope.launch (e.g. sibling antigravity provider) match remembered launches.
       const observed = [...this.launches.entries()]
         .reverse()
         .find(
@@ -582,8 +605,11 @@ export class AgyUsageSource {
       const email = await readLoggedEmail(dir)
       const loggedIn = email !== undefined || (await hasTokenFile(dir))
       const remembered = this.launches.has(dir)
-      if (!loggedIn && !remembered) {
+      const fromScopeLaunch =
+        scopeLaunch !== undefined && dir === scopeLaunchDir
+      if (!loggedIn && !remembered && !fromScopeLaunch) {
         this.sessionEnvs.delete(dir)
+        this.scopeLaunches.delete(dir)
         continue
       }
       if (scope.kind === 'global') {
@@ -591,10 +617,14 @@ export class AgyUsageSource {
       } else if (!remembered) {
         setBounded(this.sessionEnvs, dir, { ...scope.env }, ACCOUNT_CACHE_LIMIT)
       }
+      if (fromScopeLaunch && !remembered) {
+        setBounded(this.scopeLaunches, dir, scopeLaunch, ACCOUNT_CACHE_LIMIT)
+      }
       accounts.push({
         key: hashAccountKey(dir),
         label: email ?? 'Antigravity',
         harness: 'Antigravity',
+        provider: 'agy',
         input: {
           dataDir: dir,
         },
@@ -609,19 +639,21 @@ export class AgyUsageSource {
     const defaultHome = resolveHome(base)
     const defaultDir = dataDirectory(undefined, {}, undefined, defaultHome)
     const known = this.launches.get(dataDir)
+    const discovered = known ? undefined : this.scopeLaunches.get(dataDir)
     const sessionEnv = known ? undefined : this.sessionEnvs.get(dataDir)
-    if (!known && !sessionEnv && dataDir !== defaultDir) {
+    if (!known && !discovered && !sessionEnv && dataDir !== defaultDir) {
       return {
         status: 'error',
         error:
           'Account launch context is not available; open a session or refresh discovery first',
       }
     }
-    const cmd = known?.launch?.command ?? 'agy'
-    const rawArgs = known?.launch?.args ?? []
+    const effectiveLaunch = known?.launch ?? discovered
+    const cmd = effectiveLaunch?.command ?? 'agy'
+    const rawArgs = effectiveLaunch?.args ?? []
     const effectiveEnv =
-      known?.launch?.env !== undefined
-        ? mergeEnv(known.launch.env, known.sessionEnv)
+      effectiveLaunch?.env !== undefined
+        ? mergeEnv(effectiveLaunch.env, known?.sessionEnv ?? sessionEnv)
         : mergeEnv(base, known?.sessionEnv ?? sessionEnv)
     // The CLI is the only reliable auth oracle: keychain logins leave no token file,
     // and a failed read surfaces as an error report instead of a disappearing account.
@@ -686,6 +718,10 @@ export class AgyUsageSource {
       id: 'agy',
       label: 'Antigravity',
       icon: 'icon.svg',
+      provider: 'agy',
+      providers: ['agy', 'antigravity'],
+      // Google's CLI maintainers ask callers to run /usage only when the user asks.
+      refresh: 'manual',
       input: usageInputSchema,
       discover: (scope) => this.discover(scope),
       fetch: (input) => this.fetch(input),

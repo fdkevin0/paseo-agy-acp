@@ -27,6 +27,11 @@ function createRecordingServerContext() {
     registerProvider(registration) {
       provider = registration
     },
+    registerWorktreeManager: unexpected('registerWorktreeManager'),
+    registerTunnelProvider: unexpected('registerTunnelProvider'),
+    notifications: {
+      send: unexpected('notifications.send'),
+    },
   }
   return {
     server,
@@ -83,6 +88,9 @@ test('contribute registers provider and usage source', () => {
   assert.ok(recorder.provider)
   assert.equal(recorder.provider.id, 'agy')
   assert.equal(recorder.provider.label, 'Antigravity (ACP)')
+  assert.equal(recorder.provider.catalogRefresh, 'on_demand')
+  assert.ok(recorder.provider.docsUrl)
+  assert.equal(typeof recorder.provider.installation?.inspect, 'function')
 })
 
 test('PACKAGE_VERSION matches package.json and server imports respect Paseo runtime boundaries', () => {

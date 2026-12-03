@@ -6,6 +6,8 @@ import { delimiter, extname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { execCommand } from '@getpaseo/plugin/server'
 import type {
+  ProviderInspection,
+  ProviderInstallationContext,
   ProviderLaunch,
   ProviderStatus,
 } from '@getpaseo/plugin/server/provider'
@@ -194,30 +196,71 @@ export async function binaryFingerprint(
   return undefined
 }
 
+const SSH_SESSION_VARS = ['SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY'] as const
+
+function sshSignInDiagnostic(
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const variable = SSH_SESSION_VARS.find((name) => Boolean(env[name]))
+  return variable
+    ? `SSH session (${variable}): agy sign-in can differ from local non-SSH sessions.`
+    : undefined
+}
+
+/** Report whether agy is installed and its version when the user inspects it in Paseo Settings. */
+export async function inspectInstallation(
+  context: ProviderInstallationContext,
+): Promise<ProviderInspection> {
+  if (!context.launch?.resolved) return { status: 'not_installed' }
+  const { stdout, stderr } = await execCommand(
+    context.launch.command,
+    ['--version'],
+    {
+      env: context.launch.env,
+      timeout: 5000,
+      maxBuffer: 8192,
+      signal: context.signal,
+    },
+  )
+  const combined = `${stdout}\n${stderr}`
+  const version =
+    combined.match(agyVersionOutputPattern)?.[0] ??
+    (stdout.trim().split('\n')[0]?.trim() || undefined)
+  return version ? { status: 'installed', version } : { status: 'installed' }
+}
+
 async function probeProviderStatus(
   launch: ProviderLaunch | undefined,
   key: string,
 ): Promise<ProviderStatus> {
   const cmd = launch?.command ?? 'agy'
+  const env = launch?.env ?? process.env
+  const sshNote = sshSignInDiagnostic(env)
   try {
     const { stdout, stderr } = await execCommand(cmd, ['--version'], {
-      env: launch?.env ?? process.env,
+      env,
       timeout: 5000,
     })
     const version = `${stdout}\n${stderr}`.match(agyVersionOutputPattern)?.[0]
     const diagnostic = agyVersionDiagnostic(version)
     if (diagnostic) {
       statusCache.delete(key)
-      return { available: false, diagnostic }
+      return {
+        available: false,
+        diagnostic: sshNote ? `${diagnostic}\n${sshNote}` : diagnostic,
+      }
     }
     setBounded(statusCache, key, Date.now(), STATUS_CACHE_LIMIT)
-    return { available: true }
+    return sshNote
+      ? { available: true, diagnostic: sshNote }
+      : { available: true }
   } catch (error) {
     statusCache.delete(key)
     const target = cmd === 'agy' ? 'agy --version' : `agy (${cmd} --version)`
+    const diagnostic = `Cannot run ${target}: ${formatErrorMessage(error)}`
     return {
       available: false,
-      diagnostic: `Cannot run ${target}: ${formatErrorMessage(error)}`,
+      diagnostic: sshNote ? `${diagnostic}\n${sshNote}` : diagnostic,
     }
   }
 }
@@ -228,8 +271,12 @@ export async function providerStatus(
 ): Promise<ProviderStatus> {
   const key = await resolveCatalogCacheKey(launch)
   const cached = statusCache.get(key)
-  if (cached && Date.now() - cached < STATUS_CACHE_TTL_MS)
-    return { available: true }
+  if (cached && Date.now() - cached < STATUS_CACHE_TTL_MS) {
+    const sshNote = sshSignInDiagnostic(launch?.env ?? process.env)
+    return sshNote
+      ? { available: true, diagnostic: sshNote }
+      : { available: true }
+  }
   const inFlight = pendingStatuses.get(key)
   if (inFlight) return inFlight
   const probe = probeProviderStatus(launch, key)

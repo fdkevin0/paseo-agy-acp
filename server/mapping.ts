@@ -360,7 +360,16 @@ export function toolDetail(
         ? str(input.Content ?? input.CodeContent ?? input.Replacement)
         : undefined
   if (planText) return { type: 'plan', text: planText }
-  const diff = tool.content?.find((c) => c.type === 'diff')
+  const diffs =
+    tool.content?.filter(
+      (
+        c,
+      ): c is Extract<
+        NonNullable<ToolCall['content']>[number],
+        { type: 'diff' }
+      > => c.type === 'diff',
+    ) ?? []
+  const diff = diffs[0]
   const nativeWriteContent = str(input.Content ?? input.CodeContent)
   const writeContent = nativeWriteContent ?? str(input.content)
   const hasEditTarget =
@@ -369,7 +378,9 @@ export function toolDetail(
     input.old_string !== undefined ||
     input.oldString !== undefined ||
     input.OldString !== undefined ||
+    Array.isArray(input.Edits) ||
     Array.isArray(input.ReplacementChunks) ||
+    diffs.length > 1 ||
     diff?.oldText != null
   const isCanonicalWrite = canonicalWriteToolPattern.test(name)
   const isUnnamedWriteFallback =
@@ -377,7 +388,7 @@ export function toolDetail(
     kind === 'edit' &&
     !hasEditTarget &&
     (nativeWriteContent !== undefined ||
-      (diff?.type === 'diff' &&
+      (diffs.length === 1 &&
         Boolean(diff.path) &&
         diff.oldText == null &&
         Object.keys(input).length === 0 &&
@@ -401,8 +412,14 @@ export function toolDetail(
     return {
       type: 'edit',
       filePath: (diff.path || filePath)!,
-      oldString: diff.oldText ?? '',
-      newString: diff.newText,
+      oldString:
+        diffs.length > 1
+          ? diffs.map((d) => d.oldText ?? '').join('\n...\n')
+          : (diff.oldText ?? ''),
+      newString:
+        diffs.length > 1
+          ? diffs.map((d) => d.newText).join('\n...\n')
+          : diff.newText,
     }
   const query = str(
     input.Query ??
@@ -426,9 +443,12 @@ export function toolDetail(
   }
   if (filePath) {
     if (kind === 'edit') {
-      const chunks = Array.isArray(input.ReplacementChunks)
-        ? input.ReplacementChunks.map(record)
-        : undefined
+      const rawChunks = Array.isArray(input.Edits)
+        ? input.Edits
+        : Array.isArray(input.ReplacementChunks)
+          ? input.ReplacementChunks
+          : undefined
+      const chunks = rawChunks?.map(record)
       return {
         type: 'edit',
         filePath,

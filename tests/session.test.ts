@@ -20,7 +20,10 @@ import {
 } from '@getpaseo/plugin/server/provider'
 import { readSubagents } from '../server/brain-io.ts'
 import { createProvider } from '../server/provider.ts'
-import { SessionManager } from '../server/session.ts'
+import {
+  extractSilentExecutorError,
+  SessionManager,
+} from '../server/session.ts'
 import { SubagentRegistry } from '../server/subagents.ts'
 import { connectAcp } from '../server/transport.ts'
 import { AgyUsageSource } from '../server/usage.ts'
@@ -3326,6 +3329,7 @@ test(
 
     await h.sendCommands(persistedTestId, [
       { name: 'compact', description: 'Compact context' },
+      { name: 'my-skill', description: 'Run skill' },
     ])
     const latestCommands = h.events.findLast(
       (e) => e.type === 'session.commands',
@@ -3338,6 +3342,13 @@ test(
           name: 'compact',
           description: 'Compact context',
           argumentHint: undefined,
+          kind: 'command',
+        },
+        {
+          name: 'my-skill',
+          description: 'Run skill',
+          argumentHint: undefined,
+          kind: 'skill',
         },
       ],
     })
@@ -5800,4 +5811,40 @@ test('promptSession surfaces hidden SQLite step_type 17 protobuf errors while an
 
   assert.deepEqual(completedTurnStates(events), ['failed', 'completed'])
   assert.equal(cancelCalls, 0)
+})
+
+test('extractSilentExecutorError detects framed and standalone executor failures without misclassifying quotes', () => {
+  assert.equal(
+    extractSilentExecutorError([
+      {
+        type: 'assistant_message',
+        text: 'Working...\n⚠ agent executor error: model failed\n',
+      },
+    ]),
+    'agent executor error: model failed',
+  )
+  assert.equal(
+    extractSilentExecutorError([
+      {
+        type: 'assistant_message',
+        text: '⚠ failed to construct executor: missing credentials',
+      },
+    ]),
+    'failed to construct executor: missing credentials',
+  )
+  assert.equal(
+    extractSilentExecutorError([
+      {
+        type: 'assistant_message',
+        text: 'The log said "⚠ agent executor error: boom" earlier.',
+      },
+    ]),
+    undefined,
+  )
+  assert.equal(
+    extractSilentExecutorError([
+      { type: 'reasoning', text: '⚠ agent executor error: ignored' },
+    ]),
+    undefined,
+  )
 })

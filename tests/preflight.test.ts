@@ -18,6 +18,7 @@ import {
   binaryFingerprint,
   catalogCacheKey,
   dataDirectory,
+  inspectInstallation,
   providerStatus,
   removeSessionArtifacts,
   resolveCatalogCacheKey,
@@ -821,4 +822,35 @@ test('binaryFingerprint recognizes uppercase AGY/AGY.EXE on win32 and honors opt
   } finally {
     await rm(tmp, { recursive: true, force: true })
   }
+})
+
+test('inspectInstallation reports not_installed and installed version, and providerStatus appends SSH sign-in note', async (t) => {
+  const tmp = await mkdtemp(join(tmpdir(), 'agy-inspect-'))
+  t.after(() => rm(tmp, { recursive: true, force: true }))
+  const fakeBin = join(tmp, 'fake-agy')
+  await writeFile(fakeBin, '#!/bin/sh\necho "1.5.23"\n', { mode: 0o755 })
+
+  const controller = new AbortController()
+  assert.deepEqual(
+    await inspectInstallation({
+      launch: { command: fakeBin, args: ['acp'], env: {}, resolved: false },
+      signal: controller.signal,
+    }),
+    { status: 'not_installed' },
+  )
+  assert.deepEqual(
+    await inspectInstallation({
+      launch: { command: fakeBin, args: ['acp'], env: {}, resolved: true },
+      signal: controller.signal,
+    }),
+    { status: 'installed', version: '1.5.23' },
+  )
+
+  const sshStatus = await providerStatus({
+    command: fakeBin,
+    args: ['acp'],
+    env: { SSH_CONNECTION: '1.2.3.4 5678 10.0.0.1 22' },
+  })
+  assert.equal(sshStatus.available, true)
+  assert.match(sshStatus.diagnostic ?? '', /SSH session \(SSH_CONNECTION\)/)
 })
