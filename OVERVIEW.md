@@ -16,7 +16,7 @@ Linux has been smoke-tested; other operating systems have not been verified. See
 
 Supports text, images, attachment context, appended system prompts, native commands, permission decisions, persistent sessions, rich tool cards, and child conversation timelines. Prompt content, tool results, and configured MCP services are handled by the local `agy` process, which communicates with its configured model service. The plugin reads local Brain conversation logs and structured session state to populate timelines; events go to connected Paseo clients.
 
-The Composer context popover shows context occupancy and subscription quota. Usage Source `agy` reports Gemini and Claude/GPT 5-hour and weekly quotas, reset times, and the subscription tier when known. It queries `agy`'s `/usage` command without starting a model turn. Account labels come from local login logs; token contents are not read by the plugin or exposed in usage reports.
+The Composer context popover shows context occupancy and subscription quota. Usage Source `agy` reports Gemini and Claude/GPT 5-hour and weekly quotas, reset times, and the subscription tier when known. It queries `agy`'s `/usage` command on manual refresh without starting a model turn. Account labels come from local login logs; token contents are not read by the plugin or exposed in usage reports.
 
 Temporary discovery sessions and new sessions closed before their first prompt are cleaned up where possible. Imported and prompted conversations are retained, and closing them stops their local runtime.
 
