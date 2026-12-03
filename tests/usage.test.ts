@@ -1234,3 +1234,83 @@ test('readLoggedEmail matches EOF email lines and usageArgs does not consume fla
     'json',
   ])
 })
+
+test('usage registration declares manual refresh, provider hints, epoch reset filtering, and scope.launch discovery', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-usage-019-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+
+  const usage = new AgyUsageSource({ env: isolatedEnv(home) })
+  const reg = usage.registration()
+  assert.equal(reg.provider, 'agy')
+  assert.deepEqual(reg.providers, ['agy', 'antigravity'])
+  assert.equal(reg.refresh, 'manual')
+
+  const windows = usageWindows(
+    envelope([
+      {
+        name: 'Gemini Models',
+        buckets: [
+          {
+            window: '5h',
+            remaining_fraction: 1,
+            reset_time: '1970-01-01T00:00:00Z',
+          },
+          {
+            window: 'weekly',
+            remaining_fraction: 0.5,
+            reset_time: '2026-12-10T00:00:00Z',
+          },
+        ],
+      },
+    ]),
+  )
+  assert.equal(windows[0].resetsAt, null)
+  assert.equal(windows[0].durationSeconds, 5 * 3600)
+  assert.equal(windows[1].resetsAt, '2026-12-10T00:00:00Z')
+  assert.equal(windows[1].durationSeconds, 7 * 86_400)
+
+  const script = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
+  const fixture = join(home, 'usage.json')
+  const argsLog = join(home, 'args.json')
+  await writeFile(fixture, envelope(groups))
+  const globalHome = join(home, 'global-home')
+  const sessionHome = join(home, 'session-home')
+
+  const globalLaunch: ProviderLaunch = {
+    command: process.execPath,
+    args: [script, 'acp'],
+    env: isolatedEnv(globalHome, {
+      AGY_USAGE_ARGS: argsLog,
+      AGY_USAGE_FIXTURE: fixture,
+    }),
+  }
+  const globalAccounts = await usage.discover({
+    kind: 'global',
+    launch: globalLaunch,
+  })
+  assert.equal(globalAccounts.length, 1)
+  assert.equal(globalAccounts[0].provider, 'agy')
+  const globalReport = await usage.fetch(globalAccounts[0].input)
+  assert.equal(globalReport.status, 'available')
+
+  const sessionAccounts = await usage.discover({
+    kind: 'session',
+    provider: 'agy',
+    env: { HOME: sessionHome },
+    launch: {
+      command: process.execPath,
+      args: [script, 'acp'],
+      env: isolatedEnv(globalHome, {
+        AGY_USAGE_ARGS: argsLog,
+        AGY_USAGE_FIXTURE: fixture,
+      }),
+    },
+  })
+  assert.equal(sessionAccounts.length, 1)
+  assert.equal(
+    sessionAccounts[0].key,
+    hashAccountKey(join(sessionHome, '.gemini', 'antigravity-cli')),
+  )
+  const sessionReport = await usage.fetch(sessionAccounts[0].input)
+  assert.equal(sessionReport.status, 'available')
+})

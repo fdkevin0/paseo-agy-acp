@@ -1,6 +1,6 @@
 # Architecture
 
-Internal design and invariants of `paseo-agy-acp` targeting `agy >= 1.5.16` and `@getpaseo/plugin` `0.16.x`. See [reference](reference.md) for operator contracts and [development](development.md) for setup, source layout, and releases.
+Internal design and invariants of `paseo-agy-acp` targeting `agy >= 1.5.16` and `@getpaseo/plugin` `0.19.x`. See [reference](reference.md) for operator contracts and [development](development.md) for setup, source layout, and releases.
 
 ## Data planes and containment
 
@@ -21,8 +21,8 @@ All filesystem and SQLite paths enforce realpath containment (`isContainedIn`, `
 
 ## Runtime pooling and process shutdown
 
-- **`SharedControlRuntime` (`server/runtime.ts`):** Lazily starts one 5-minute idle-reaped (`IdleTimer`) `agy acp` process per connection for cwd-independent `catalog`/`sessions` probes (tracked via `TransportTracker`). Serializes concurrent `catalog` probes to avoid `models`/`tier` cross-contamination and retires on fingerprint change, exit, or `closeDisposableSession` failure. Cwd-dependent launches use one-shot runtimes.
-- **`StandbyRuntimePool` (`server/runtime.ts`):** 4-slot LRU pool (5-minute `IdleTimer` reap, `TransportTracker`-tracked) keyed by `hashLaunchKey`. Warms `initialize` (+ `session/list`) in the background for exclusive 1:1 checkout via `acquireRuntime`. `warm()` and `recycle()` refuse `--dangerously-skip-permissions` and cwd-dependent launches. Closed unprompted sessions recycle only when ready, idle, zero-MCP, non-Full-Access, cwd-independent, and `closeDisposableSession` succeeds.
+- **`SharedControlRuntime` (`server/runtime.ts`):** Lazily starts one 5-minute idle-reaped (`IdleTimer`) `agy acp` process per connection for cwd-independent `catalog` (`on_demand`) and `sessions` probes (tracked via `TransportTracker`). Serializes concurrent `catalog` probes to avoid `models`/`tier` cross-contamination, aborts and retires hung probes on `request.cancel`, and retires on fingerprint change, exit, or `closeDisposableSession` failure. Cwd-dependent launches use one-shot runtimes.
+- **`StandbyRuntimePool` (`server/runtime.ts`):** 4-slot LRU pool (5-minute `IdleTimer` reap, `TransportTracker`-tracked) keyed by `hashLaunchKey`. Warms `initialize` (+ `session/list`) in the background for exclusive 1:1 checkout via `acquireRuntime`. `warm()` and `recycle()` refuse `--dangerously-skip-permissions`, `session.launch_wrap` (`config.wrap`), and cwd-dependent launches. Closed unprompted sessions recycle only when ready, idle, zero-MCP, non-Full-Access, unwrapped, cwd-independent, and `closeDisposableSession` succeeds.
 - **Availability cache (`server/preflight.ts`):** Coalesces concurrent `--version` probes (5 s timeout, stable `>= 1.5.16`) and caches up to 100 entries for 60 s by binary fingerprint.
 - **Process-group shutdown (`server/transport.ts`):** On Unix, snapshots descendant process groups within a 200 ms `ps` budget (BusyBox fallback, broken-`ps` latch, 50 ms stdout flush on early child exit), closes `stdin` (300 ms graceful wait), refreshes and `SIGKILL`s descendant groups, `SIGKILL`s the child at 650 ms, and enforces a 1,100 ms hard deadline. Disconnects drain `stderr` and exit status before closing streams.
 
@@ -40,7 +40,7 @@ All filesystem and SQLite paths enforce realpath containment (`isContainedIn`, `
 
 - **Normalization (`server/common.ts`):** `normalizeToolCandidate` prefers explicit raw `name` over `title`, strips `Run ` wrappers and `default_api:`, and feeds native lifecycle matching (`isNativeToolName`), `isAskQuestionName`, `classifyPlanModeTool`, and MCP resolution. `isForeignToolIdentity` prevents `mcp_*`, `call_mcp_tool`, and foreign `<ns>:<tool>` names from triggering `switch_mode` / `mode` / `plan`.
 - **MCP (`server/mcp.ts`):** Matches only `call_mcp_tool` (`ServerName`/`ToolName` + aliases), unique configured `mcp_<server>_<tool>` prefixes, and built-in `mcp_paseo_<tool>` fallback when no configured server matches.
-- **ACP v1 & display (`server/mapping.ts`):** `Timeline` tracks raw-input/output presence independently from content blocks so top-level `null`/omission preserves previous values. `stripToolSummary` removes top-level string `toolSummary` from display-only `unknown` cards and permission inputs without mutating raw replay snapshots.
+- **ACP v1 & display (`server/mapping.ts`):** `Timeline` tracks raw-input/output presence independently from content blocks so top-level `null`/omission preserves previous values. `toolDetail` merges all `type: 'diff'` content blocks (and `rawInput.Edits` / `ReplacementChunks` fallbacks) for multi-hunk `edit_file` calls. `stripToolSummary` removes top-level string `toolSummary` from display-only `unknown` cards and permission inputs without mutating raw replay snapshots.
 - **Child-prefixed `<childUUID>:<callId>` isolation (`server/session.ts`):** Drops child-prefixed `tool_call`/`tool_call_update` on root live and during `session/load` (`SubagentRegistry` renders child timelines from Brain). Forwards child-prefixed permissions and elicitations only while `activeTurn` exists without mutating root `wakeupQuestionDeclined` or `handledElicitations`; cancels outside an active turn.
 - **Elicitation patch (`server/transport.ts`, `server/questions.ts`):** Injects missing array item `type` on `agy`'s multi-select `elicitation/create` schemas before SDK validation and maps forms to/from `QuestionCard`s.
 

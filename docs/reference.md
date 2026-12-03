@@ -17,9 +17,9 @@ Flag-like values (starting with `-` without `=`) are ignored so misplaced flags 
 
 ### Availability and runtime pooling
 
-- **Minimum version:** Availability checks run `<command> --version` (5 s timeout) and require a stable version `>= 1.5.16` (pre-releases like `1.5.16-*` are rejected). Every ACP runtime also validates `agentInfo.version` during `initialize`.
-- **Caching:** Successful probes coalesce and cache for 60 s per resolved launch and executable fingerprint (realpath, device, inode, size, mtime). Replacing, downgrading, or removing the binary invalidates cached status and pooled runtimes immediately. Cache keys use SHA-256 hashes (no plain-text env values).
-- **Pooling:** Cwd-independent launches reuse one 5-minute idle-reaped control runtime for catalog and session-list probes (sharing in-flight catalog probes per `cwd`), and warm up to 4 isolated standby runtimes for non-Full-Access interactive opens and relaunches. Relative executable paths, relative `--gemini-dir` paths, and `--dangerously-skip-permissions` opt out of pooling.
+- **Minimum version & inspection:** Availability checks run `<command> --version` (5 s timeout) and require a stable version `>= 1.5.16` (pre-releases like `1.5.16-*` are rejected). Every ACP runtime also validates `agentInfo.version` during `initialize`. Settings inspection reports installed version via `installation.inspect`, and `status()` appends an SSH sign-in note when `SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY` is set.
+- **Caching:** Catalog discovery uses `catalogRefresh: 'on_demand'` (cached on disk across restarts instead of background polling). Successful availability probes coalesce and cache for 60 s per resolved launch and executable fingerprint (realpath, device, inode, size, mtime). Replacing, downgrading, or removing the binary invalidates cached status and pooled runtimes immediately. Cache keys use SHA-256 hashes (no plain-text env values).
+- **Pooling & cancellation:** Cwd-independent launches reuse one 5-minute idle-reaped control runtime for catalog and session-list probes (sharing in-flight catalog probes per `cwd` and honoring `request.cancel` to abort/retire hung probes without killing sibling in-flight callers), and warm up to 4 isolated standby runtimes for non-Full-Access interactive opens and relaunches. Relative executable paths, relative `--gemini-dir` paths, `--dangerously-skip-permissions`, and `session.launch_wrap` (`config.wrap`) opt out of pooling.
 - **Missing `cwd`:** Catalog and session-list probes fall back to resolved `HOME` when cwd-independent; otherwise they fail with `Working directory does not exist`.
 
 ### Temporary session cleanup
@@ -32,7 +32,7 @@ Catalog probes and unprompted new sessions close via `session/close` and remove 
 | `brain/<id>/`                                 | Removed after native close (and process stop when not recycled). |
 | Shared summary DBs & other sessions           | Retained.                                                        |
 
-- Healthy idle unprompted processes (cwd-independent, non-Full-Access, zero MCP servers) recycle into the standby pool while artifacts are deleted; all other closes stop their process first.
+- Healthy idle unprompted processes (cwd-independent, non-Full-Access, unwrapped, zero MCP servers) recycle into the standby pool while artifacts are deleted; all other closes stop their process first.
 - Imported and prompted conversations remain on disk, and prompted processes are never recycled. Cleanup refuses symlinks and is best-effort.
 
 ## Models, modes, thinking and commands
@@ -49,8 +49,8 @@ Catalog probes and unprompted new sessions close via `session/close` and remove 
 - **Thinking & apply order:** Per-model effort choices (`low`, `medium`, `high`, `xhigh` / `Extra`, `max`) derive from `agy`'s advertised models and `thought_level` options; fixed-effort models (such as `Orchestrator`) report an empty list. Open and configure apply `model -> thought_level -> mode`, changing only differing values:
   - Fixed-effort models ignore a bundled thinking option on open/switch and reject standalone thinking updates.
   - New opens ignore unsupported thinking values while validating `model` and `mode`; persisted restores also skip retired/unadvertised `model` and `mode` values to retain native state.
-- **Slash commands:** Waits up to 1 s before readiness for the session's initial command list (never cached across sessions). Duplicate lists are suppressed; later updates forward live.
-- **Negotiated capabilities:** `prompt.message`, `prompt.command`, `prompt.image`, `session.configure`, `session.list`, `session.persistence`, `session.can_stop_runtime`, `permission`, `permission.tool_policy`, and `session.subsession`.
+- **Slash commands & skills:** Waits up to 1 s before readiness for the session's initial command list (never cached across sessions), tagging built-in slash commands as `kind: 'command'` and invocable skills as `kind: 'skill'`. Duplicate lists are suppressed; later updates forward live.
+- **Negotiated capabilities:** `prompt.message`, `prompt.command`, `prompt.image`, `session.configure`, `session.launch_wrap`, `session.list`, `session.persistence`, `session.can_stop_runtime`, `permission`, `permission.tool_policy`, `request.cancel`, and `session.subsession`.
 
 ## Permissions and runtime lifecycle
 
@@ -59,7 +59,7 @@ Catalog probes and unprompted new sessions close via `session/close` and remove 
 - **Interactive questions:** `ask_question` runs via ACP elicitation during foreground turns and wakeups; declining cancels the active wakeup.
 - **Subagent & workflow forwarding:** In `agy` 1.5.16+, child approvals and questions (`<childId>:<callId>`) forward on the root session during an active turn while child tool cards stay on the child's own timeline. Requests outside an active turn, malformed payloads, mismatched session IDs, or requests during close/failure cancel automatically.
 - **Interrupt & recovery:** When no background tasks, active subagents, unread wakeups, or retries are running, interrupt sends `session/cancel` (350 ms fast path). Otherwise it stops the process tree within Paseo's 2 s budget and reloads the session asynchronously with model, thinking, and mode preserved; subsequent configure/prompt calls queue behind recovery.
-- **Timeouts & hidden errors:** Control RPCs time out at 30 s; history replay (`session/load`) uses a 30 s wire-idle timeout capped at 5 min; prompt turns stay open until settled or interrupted. While settling unsettled turns and after a turn finishes (or returns `refusal`), the local conversation database is checked for hidden upstream API errors (e.g. `QUOTA_EXHAUSTED` with reset times, `INVALID_THINKING_SIGNATURE`, `NOT_FOUND` / `UNAUTHENTICATED`) without mistaking transient retry rows for terminal failures.
+- **Timeouts & hidden errors:** Control RPCs time out at 30 s; history replay (`session/load`) uses a 30 s wire-idle timeout capped at 5 min; prompt turns stay open until settled or interrupted. While settling unsettled turns and after a turn finishes (or returns `refusal`), the local conversation database is checked for hidden upstream API errors (e.g. `QUOTA_EXHAUSTED` with reset times, `INVALID_THINKING_SIGNATURE`, `NOT_FOUND` / `UNAUTHENTICATED`) without mistaking transient retry rows for terminal failures. Silent executor errors framed as `⚠ agent executor error:` / `failed to construct executor:` on `end_turn` are also classified as failed turns.
 - **Shutdown & idle cleanup:** Unix shutdown terminates detached descendant process groups even without `ps`. Idle runtime cleanup is allowed only when no turn, lifecycle transition, pending approval, active subagent, background task, non-daemon cron schedule, standing daemon, unread wakeup, or unresolved retry is active.
 - **Unsupported:** Steering, rewind, archive operations, structured output, Artifacts panels, and independent subagent session control.
 
@@ -73,7 +73,7 @@ Dedicated cards require a known native tool identity or trusted ACP kind hint; a
 | File read (`Path` / native location)                               | Read card (path, range, content).                                              |
 | `read_url_content` / `kind: 'fetch'` (`Url` / `url`)               | Fetch card (target URL, content).                                              |
 | File write (`ArtifactMetadata.RequestFeedback`) / `exit_plan_mode` | Plan card when feedback requested or non-empty plan supplied; else Write card. |
-| File edit/replace or ACP diff                                      | Edit card (old/new text or diff).                                              |
+| File edit/replace (`Edits` / `ReplacementChunks`) or ACP diffs     | Edit card (single or multi-hunk old/new text or diff).                         |
 | Search query / pattern                                             | Search card.                                                                   |
 | `invoke_subagent` / `send_message`                                 | Subagent card (description, result, child session link).                       |
 | `ask_question`                                                     | Plain-text question options and answer.                                        |
@@ -110,19 +110,19 @@ One resolver governs live cards, `toolPolicy` preapprovals, and replay:
 
 ## Subscription quota
 
-Usage Source `agy` backs the Composer popover and `paseo usage ls --json` (`--refresh` bypasses host cache).
+Usage Source `agy` (`refresh: 'manual'`, `provider: 'agy'`, `providers: ['agy', 'antigravity']`) backs the Composer popover and `paseo usage ls --json --refresh`. Fetches run only when explicitly refreshed by the user.
 
-- **Discovery:** Scans remembered directories (up to 100) plus the default data directory (serving `agy` and `antigravity` session scopes). Account keys are SHA-256 hashes of resolved data directories. A directory is discoverable via a remembered launch, a login line in symlink-contained `cli.log` or up to 10 recent `log/cli-*.log` / `log/acp-server-*.log` files, or a non-empty `antigravity-oauth-token` file. Labels use the latest login email (default `Antigravity`); token contents are never read or exposed. Observed tier (`planLabel`) populates after catalog discovery or session open.
+- **Discovery:** Uses `scope.launch` when supplied by Paseo (`global` and `session` scopes) alongside remembered directories (up to 100) and the default data directory (serving `agy` and `antigravity` session scopes). Account keys are SHA-256 hashes of resolved data directories. A directory is discoverable via `scope.launch`, a remembered launch, a login line in symlink-contained `cli.log` or up to 10 recent `log/cli-*.log` / `log/acp-server-*.log` files, or a non-empty `antigravity-oauth-token` file. Labels use the latest login email (default `Antigravity`); token contents are never read or exposed. Observed tier (`planLabel`) populates after catalog discovery or session open.
 - **Execution:** Runs `<command> -p /usage --output-format json` (15 s timeout), stripping `acp` and transport flags while keeping directory args and env overrides. Non-default directories without launch context return an error rather than querying the default account; interactive sign-in prompts abort immediately. Deleted workspaces fall back to `HOME` only when cwd-independent. Current `agy` print mode rejects ACP directory flags and returns a command error.
 
 Each valid bucket maps to a window (>90% danger, 70–90% warning; disabled buckets skipped):
 
-| Native field            | Reported behavior                                                         |
-| ----------------------- | ------------------------------------------------------------------------- |
-| Group name              | Scope label and normalized ID (`gemini_models`, `claude_and_gpt_models`). |
-| `window: 5h` / `weekly` | 18,000 s / 604,800 s window; unknown windows preserve native labels.      |
-| `remaining_fraction`    | Rounded, clamped used percentage; absent stays unknown.                   |
-| `reset_time`            | Trimmed reset timestamp, or omitted when absent/blank.                    |
+| Native field            | Reported behavior                                                                 |
+| ----------------------- | --------------------------------------------------------------------------------- |
+| Group name              | Scope label and normalized ID (`gemini_models`, `claude_and_gpt_models`).         |
+| `window: 5h` / `weekly` | 18,000 s / 604,800 s window; unknown windows preserve native labels.              |
+| `remaining_fraction`    | Rounded, clamped used percentage; absent stays unknown.                           |
+| `reset_time`            | Trimmed reset timestamp; blank or Unix epoch (`<= 0`) values normalize to `null`. |
 
 | Outcome                                                   | Usage report                                                 |
 | --------------------------------------------------------- | ------------------------------------------------------------ |

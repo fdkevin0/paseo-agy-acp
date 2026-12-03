@@ -2229,3 +2229,72 @@ test('missing cwd falls back for catalog, sessions, and persisted replay while b
     await rm(home, { recursive: true, force: true })
   }
 })
+
+test('session.launch_wrap spawns sessions via config.wrap and negotiates request.cancel', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-launch-wrap-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const wrapMarker = join(home, 'wrap-args.json')
+  const wrapperScript = join(home, 'wrapper.mjs')
+  await writeFile(
+    wrapperScript,
+    `import { writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+writeFileSync(${JSON.stringify(wrapMarker)}, JSON.stringify(process.argv.slice(2)))
+const [cmd, ...args] = process.argv.slice(2)
+const child = spawn(cmd, args, { stdio: 'inherit', env: process.env })
+child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)))
+`,
+  )
+  const pidLog = join(home, 'pids.log')
+  const h = await harness({ HOME: home, AGY_TEST_PID_LOG: pidLog })
+  t.after(() => h.provider.close())
+  assert.ok(h.provider.capabilities.includes('session.launch_wrap'))
+  assert.ok(h.provider.capabilities.includes('request.cancel'))
+
+  // Canceling an unknown requestId is a silent no-op.
+  await h.provider.send({ type: 'request.cancel', requestId: 'unknown-req' })
+
+  await h.provider.send({
+    type: 'session.open',
+    requestId: 'open-wrapped',
+    sessionId: 'wrapped',
+    config: {
+      ...h.config,
+      wrap: [process.execPath, wrapperScript],
+    },
+    history: 'skip',
+  })
+  await h.wait((e) => e.type === 'session.ready' && e.sessionId === 'wrapped')
+  const wrappedArgs = JSON.parse(await readFile(wrapMarker, 'utf8'))
+  assert.equal(wrappedArgs[0], process.execPath)
+  assert.match(wrappedArgs[1], /mock-acp\.ts$/)
+
+  // Prompting a wrapped session must not warm an unwrapped standby runtime on the host.
+  await h.provider.send({
+    type: 'session.prompt',
+    sessionId: 'wrapped',
+    prompt: {
+      clientMessageId: 'wrapped-p1',
+      delivery: 'auto',
+      input: { type: 'message', content: [{ type: 'text', text: 'hello' }] },
+    },
+  })
+  const perm = await h.wait(
+    (e) => e.type === 'session.permission' && e.sessionId === 'wrapped',
+  )
+  assert.ok(perm.type === 'session.permission')
+  await h.provider.send({
+    type: 'session.permission',
+    sessionId: 'wrapped',
+    permissionId: perm.request.id,
+    response: { behavior: 'allow' },
+  })
+  await h.wait(
+    (e) =>
+      e.type === 'session.turn' &&
+      e.sessionId === 'wrapped' &&
+      e.state === 'completed',
+  )
+  const spawnedPids = (await readFile(pidLog, 'utf8')).trim().split('\n')
+  assert.equal(spawnedPids.length, 1)
+})

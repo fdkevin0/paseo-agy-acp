@@ -1494,3 +1494,67 @@ test('configState maps auto mode visuals only when advertised by agy', () => {
     ['default', 'accept-edits', 'plan', 'full-access'],
   )
 })
+
+test('toolDetail preserves all edit_file diff hunks and falls back to rawInput.Edits', () => {
+  assert.deepEqual(
+    toolDetail({
+      title: 'edit_file',
+      kind: 'edit',
+      rawInput: {
+        Path: '/repo/a.ts',
+        Edits: [
+          { Target: 'oldA', Replacement: 'newA' },
+          { Target: 'oldB', Replacement: 'newB' },
+        ],
+      },
+      content: [
+        { type: 'diff', path: '/repo/a.ts', oldText: 'oldA', newText: 'newA' },
+        { type: 'diff', path: '/repo/a.ts', oldText: 'oldB', newText: 'newB' },
+      ],
+    }),
+    {
+      type: 'edit',
+      filePath: '/repo/a.ts',
+      oldString: 'oldA\n...\noldB',
+      newString: 'newA\n...\nnewB',
+    },
+  )
+
+  assert.deepEqual(
+    toolDetail({
+      title: 'edit_file',
+      kind: 'edit',
+      rawInput: {
+        Path: '/repo/a.ts',
+        Edits: [
+          { Target: 'oldA', Replacement: 'newA' },
+          { Target: 'oldB', Replacement: 'newB' },
+        ],
+      },
+    }),
+    {
+      type: 'edit',
+      filePath: '/repo/a.ts',
+      oldString: 'oldA\n...\noldB',
+      newString: 'newA\n...\nnewB',
+    },
+  )
+
+  // Multi-hunk edit with null oldText on the first hunk must still stay an edit, not a write.
+  assert.deepEqual(
+    toolDetail({
+      title: 'File edit',
+      kind: 'edit',
+      content: [
+        { type: 'diff', path: '/repo/a.ts', oldText: null, newText: 'top' },
+        { type: 'diff', path: '/repo/a.ts', oldText: 'oldB', newText: 'newB' },
+      ],
+    }),
+    {
+      type: 'edit',
+      filePath: '/repo/a.ts',
+      oldString: '\n...\noldB',
+      newString: 'top\n...\nnewB',
+    },
+  )
+})

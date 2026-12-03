@@ -3,7 +3,7 @@
   "name": "Antigravity ACP",
   "icon": "icon.png",
   "requirements": {
-    "paseo": ">=0.15.0"
+    "paseo": ">=0.19.0"
   },
   "description": "Connect Antigravity ACP to Paseo with native sessions, permissions and rich tool timelines",
   "translations": {

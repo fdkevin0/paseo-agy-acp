@@ -346,14 +346,18 @@ export class SharedControlRuntime {
   async run<T>(
     spawnCwd: string,
     fn: (lease: ControlLease) => Promise<T>,
-    options?: { serialize?: boolean },
+    options?: { serialize?: boolean; signal?: AbortSignal },
   ): Promise<T> {
     if (this.closed) throw new Error('Provider connection is closed')
+    if (options?.signal?.aborted)
+      throw abortError(options.signal, 'Request canceled')
     if (!this.isReusable(spawnCwd)) {
-      return this.runEphemeral(spawnCwd, fn)
+      return this.runEphemeral(spawnCwd, fn, options?.signal)
     }
-    const exec = () => this.runShared(spawnCwd, fn)
-    return options?.serialize ? this.runSerialized(exec) : exec()
+    const exec = () => this.runShared(spawnCwd, fn, options?.signal)
+    return options?.serialize
+      ? this.runSerialized(exec, options.signal)
+      : exec()
   }
 
   close(): Promise<void> {
@@ -365,13 +369,20 @@ export class SharedControlRuntime {
     return this.closing
   }
 
-  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    const result = this.serializedLane.then(fn, fn)
+  private runSerialized<T>(
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const runIfActive = () => {
+      if (signal?.aborted) throw abortError(signal, 'Request canceled')
+      return fn()
+    }
+    const result = this.serializedLane.then(runIfActive, runIfActive)
     this.serializedLane = result.then(
       () => undefined,
       () => undefined,
     )
-    return result
+    return signal ? raceAbort(result, signal, 'Request canceled') : result
   }
 
   private armIdleTimer(slot: SharedSlot) {
@@ -442,13 +453,18 @@ export class SharedControlRuntime {
     return activeSlot
   }
 
-  private async acquireShared(spawnCwd: string): Promise<SharedSlot> {
+  private async acquireShared(
+    spawnCwd: string,
+    signal?: AbortSignal,
+  ): Promise<SharedSlot> {
     while (true) {
       if (this.closed) throw new Error('Provider connection is closed')
+      if (signal?.aborted) throw abortError(signal, 'Request canceled')
       const fingerprint = await this.resolveFingerprint(this.launch).catch(
         () => undefined,
       )
       if (this.closed) throw new Error('Provider connection is closed')
+      if (signal?.aborted) throw abortError(signal, 'Request canceled')
       let slot = this.active
       if (
         slot &&
@@ -469,9 +485,15 @@ export class SharedControlRuntime {
       slot.idleTimer.cancel()
       slot.inFlight++
       try {
-        await slot.ready
+        await (signal
+          ? raceAbort(slot.ready, signal, 'Request canceled')
+          : slot.ready)
       } catch (error) {
         slot.inFlight--
+        if (signal?.aborted && slot.inFlight === 0 && !slot.retired) {
+          this.evict(slot)
+          await this.transports.closeOne(slot.transport).catch(() => undefined)
+        }
         throw error
       }
       if (this.closed) {
@@ -493,8 +515,9 @@ export class SharedControlRuntime {
   private async runShared<T>(
     spawnCwd: string,
     fn: (lease: ControlLease) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
-    const slot = await this.acquireShared(spawnCwd)
+    const slot = await this.acquireShared(spawnCwd, signal)
     const lease: ControlLease = {
       transport: slot.transport,
       reusable: true,
@@ -504,7 +527,18 @@ export class SharedControlRuntime {
       },
     }
     try {
-      return await fn(lease)
+      const result = fn(lease)
+      return signal
+        ? await raceAbort(result, signal, 'Request canceled')
+        : await result
+    } catch (error) {
+      if (signal?.aborted) {
+        this.evict(slot)
+        if (slot.inFlight === 1) {
+          await this.transports.closeOne(slot.transport).catch(() => undefined)
+        }
+      }
+      throw error
     } finally {
       slot.inFlight--
       if (slot.inFlight === 0) {
@@ -520,7 +554,12 @@ export class SharedControlRuntime {
   private async runEphemeral<T>(
     spawnCwd: string,
     fn: (lease: ControlLease) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
+    const combined = signal
+      ? AbortSignal.any([this.closeController.signal, signal])
+      : this.closeController.signal
+    if (combined.aborted) throw abortError(combined, 'Request canceled')
     const transport = this.connect(
       this.launch,
       spawnCwd,
@@ -530,14 +569,16 @@ export class SharedControlRuntime {
     )
     this.transports.track(transport)
     try {
-      await initializeAcp(transport, this.closeController.signal)
+      await initializeAcp(transport, combined)
       if (this.closed) throw new Error('Provider connection is closed')
       const lease: ControlLease = {
         transport,
         reusable: false,
         retire: () => this.transports.closeOne(transport),
       }
-      return await fn(lease)
+      return signal
+        ? await raceAbort(fn(lease), signal, 'Request canceled')
+        : await fn(lease)
     } finally {
       await this.transports.closeOne(transport).catch(() => undefined)
     }

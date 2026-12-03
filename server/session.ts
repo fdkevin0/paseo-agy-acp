@@ -110,6 +110,40 @@ import {
 const childToolCallIdPattern =
   /^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}):/i
 
+// agy advertises built-in slash commands and invocable skills in one ACP list.
+const BUILT_IN_COMMANDS = new Set([
+  'goal',
+  'compact',
+  'schedule',
+  'browser',
+  'plan',
+  'grill-me',
+  'teamwork',
+  'learn',
+  'boost',
+])
+
+// agy reports an internal executor failure as assistant text framed "\n⚠ <message>\n"
+// while still ending the turn with end_turn (seen on agy 1.5.17 to 1.5.19).
+const TRAILING_EXECUTOR_ERROR =
+  /\n⚠ ((?:agent executor error|failed to construct executor): [^\r\n]+)\n$/
+const STANDALONE_EXECUTOR_ERROR =
+  /^(?:⚠\ufe0f?\s*)?((?:agent executor error|failed to construct executor): [^\r\n]+)\n?$/
+
+export function extractSilentExecutorError(
+  segments: readonly ForegroundAcpSegment[],
+): string | undefined {
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i]
+    if (seg.type !== 'assistant_message') continue
+    const match =
+      TRAILING_EXECUTOR_ERROR.exec(seg.text) ??
+      STANDALONE_EXECUTOR_ERROR.exec(seg.text)
+    return match?.[1]
+  }
+  return undefined
+}
+
 /** Whether a toolCallId is prefixed with a child/workflow conversation UUID distinct from root. */
 function isChildToolCallId(
   toolCallId: string | undefined,
@@ -227,14 +261,28 @@ async function raceTimeout<T>(
 function effectiveLaunch(
   launch: ProviderLaunch | undefined,
   skipPermissions?: boolean,
+  wrap?: readonly [string, ...string[]],
 ): ProviderLaunch | undefined {
-  if (!skipPermissions) return launch
-  const args = launch?.args ?? ['acp']
-  return args.includes(SKIP_PERMISSIONS_FLAG)
+  const hasWrap = wrap !== undefined && wrap.length > 0
+  if (!skipPermissions && !hasWrap) return launch
+  const baseCmd = launch?.command ?? 'agy'
+  const baseArgs = launch?.args ?? ['acp']
+  const innerArgs =
+    skipPermissions && !baseArgs.includes(SKIP_PERMISSIONS_FLAG)
+      ? [...baseArgs, SKIP_PERMISSIONS_FLAG]
+      : baseArgs
+  if (hasWrap) {
+    return {
+      command: wrap[0],
+      args: [...wrap.slice(1), baseCmd, ...innerArgs],
+      env: launch?.env ?? definedProcessEnv(),
+    }
+  }
+  return innerArgs === baseArgs
     ? launch
     : {
-        command: launch?.command ?? 'agy',
-        args: [...args, SKIP_PERMISSIONS_FLAG],
+        command: baseCmd,
+        args: innerArgs,
         env: launch?.env ?? definedProcessEnv(),
       }
 }
@@ -921,6 +969,9 @@ async function createSession(
         name: c.name,
         description: c.description,
         argumentHint: c.input?.hint,
+        kind: BUILT_IN_COMMANDS.has(c.name)
+          ? ('command' as const)
+          : ('skill' as const),
       }))
       const serialized = JSON.stringify(next)
       if (
@@ -1249,6 +1300,7 @@ async function createSession(
       })
   }
   const sessionEnv = config?.env ?? {}
+  const sessionWrap = config?.wrap
   function createSessionCallbacks(
     getTransport: () => ControlTransport | undefined,
   ): {
@@ -1289,7 +1341,7 @@ async function createSession(
       : binaryFingerprint(runLaunch, { env: sessionEnv }).catch(() => undefined)
   /** Start an owned ACP runtime; it leaves the connection's transports once it exits and stops. */
   function startColdRuntime(skipPermissions: boolean, fingerprint?: string) {
-    const runLaunch = effectiveLaunch(launch, skipPermissions)
+    const runLaunch = effectiveLaunch(launch, skipPermissions, sessionWrap)
     let boundTransport: ControlTransport | undefined
     const { sessionClient, sessionOnExit } = createSessionCallbacks(
       () => boundTransport,
@@ -1331,8 +1383,10 @@ async function createSession(
       }
     | undefined
   > {
-    const targetLaunch = effectiveLaunch(launch, skipPermissions)
-    const warm = await options.standby?.take(targetLaunch, spawnCwd, sessionEnv)
+    const targetLaunch = effectiveLaunch(launch, skipPermissions, sessionWrap)
+    const warm = sessionWrap?.length
+      ? undefined
+      : await options.standby?.take(targetLaunch, spawnCwd, sessionEnv)
     let alive = false
     try {
       alive = checkAlive()
@@ -1396,7 +1450,12 @@ async function createSession(
     }
   }
   function replenishStandby(skipPermissions = state.skipPermissions) {
-    if (isUnavailable() || skipPermissions || hasSkipPermissionsFlag(launch))
+    if (
+      isUnavailable() ||
+      skipPermissions ||
+      Boolean(sessionWrap?.length) ||
+      hasSkipPermissionsFlag(launch)
+    )
       return
     options.standby?.warm(launch, spawnCwd, sessionEnv)
   }
@@ -1859,6 +1918,7 @@ async function createSession(
           closeOk &&
           !state.failureError &&
           !state.skipPermissions &&
+          !sessionWrap?.length &&
           !hasSkipPermissionsFlag(launch) &&
           controlActive === 0 &&
           !state.interrupting &&
@@ -2503,6 +2563,12 @@ async function promptSession(
         if (hiddenError) {
           status = 'failed'
           turnError = hiddenError.message
+        } else if (result.stopReason === 'end_turn') {
+          const silentError = extractSilentExecutorError(turn.foregroundAcp)
+          if (silentError) {
+            status = 'failed'
+            turnError = silentError
+          }
         }
       }
     }

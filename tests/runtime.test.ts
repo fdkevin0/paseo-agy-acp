@@ -2482,3 +2482,91 @@ test('SharedControlRuntime transparently retries an in-flight startup caller whe
     await rm(home, { recursive: true, force: true })
   }
 })
+
+test('SharedControlRuntime.run aborts on request signal, retires the hung transport, and recovers cleanly', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-shared-cancel-'))
+  const reqEntered = deferred<void>()
+  const reqGate = deferred<string>()
+  const fake = createFakeConnect([
+    { init: async () => ({ agentInfo: { version: '1.5.16' } }) },
+    { init: async () => ({ agentInfo: { version: '1.5.16' } }) },
+  ])
+  const runtime = new SharedControlRuntime({
+    launch: { command: 'agy', args: ['acp'], env: isolatedEnv(home) },
+    connectAcp: fake.connect,
+    resolveFingerprint: async () => 'fp-v1',
+  })
+  try {
+    const controller = new AbortController()
+    const canceled = runtime.run(
+      home,
+      async () => {
+        reqEntered.resolve()
+        return reqGate.promise
+      },
+      { signal: controller.signal },
+    )
+    await reqEntered.promise
+    controller.abort(new Error('Request canceled'))
+    await assert.rejects(canceled, /Request canceled/)
+    assert.equal(fake.created[0].closeCalled(), 1)
+
+    const recovered = await runtime.run(
+      home,
+      async ({ transport }) => transport,
+    )
+    assert.equal(recovered, fake.created[1].transport)
+    assert.equal(fake.created.length, 2)
+  } finally {
+    await runtime.close()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('SharedControlRuntime.run canceling one concurrent caller lets sibling finish before closing retired transport', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-shared-cancel-sibling-'))
+  const siblingEntered = deferred<void>()
+  const siblingGate = deferred<string>()
+  const canceledEntered = deferred<void>()
+  const canceledGate = deferred<string>()
+  const fake = createFakeConnect([
+    { init: async () => ({ agentInfo: { version: '1.5.16' } }) },
+    { init: async () => ({ agentInfo: { version: '1.5.16' } }) },
+  ])
+  const runtime = new SharedControlRuntime({
+    launch: { command: 'agy', args: ['acp'], env: isolatedEnv(home) },
+    connectAcp: fake.connect,
+    resolveFingerprint: async () => 'fp-v1',
+  })
+  try {
+    const sibling = runtime.run(home, async () => {
+      siblingEntered.resolve()
+      return siblingGate.promise
+    })
+    await siblingEntered.promise
+
+    const controller = new AbortController()
+    const canceled = runtime.run(
+      home,
+      async () => {
+        canceledEntered.resolve()
+        return canceledGate.promise
+      },
+      { signal: controller.signal },
+    )
+    await canceledEntered.promise
+
+    controller.abort(new Error('Request canceled'))
+    await assert.rejects(canceled, /Request canceled/)
+    // Sibling is still in flight, so the retired transport must stay open until sibling finishes.
+    assert.equal(fake.created[0].closeCalled(), 0)
+
+    siblingGate.resolve('sibling-ok')
+    assert.equal(await sibling, 'sibling-ok')
+    await fake.created[0].closedBarrier.promise
+    assert.equal(fake.created[0].closeCalled(), 1)
+  } finally {
+    await runtime.close()
+    await rm(home, { recursive: true, force: true })
+  }
+})
