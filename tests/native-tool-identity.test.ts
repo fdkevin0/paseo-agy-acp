@@ -4,10 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { isNativeToolName } from '../server/common.ts'
-import {
-  BrainTranscriptProjector,
-  activeChildIdsForTurn,
-} from '../server/brain-projector.ts'
+import { BrainTranscriptProjector } from '../server/brain-projector.ts'
 import { readInboxState, readSubagents } from '../server/brain-io.ts'
 import { SubagentRegistry, isSubagentMessage } from '../server/subagents.ts'
 import { toolDetail } from '../server/mapping.ts'
@@ -101,11 +98,10 @@ function expectSubagentActivation(
   ]
   const projector = new BrainTranscriptProjector('example')
   projector.project(call(10, name, { Recipient: child }))
-  assert.deepEqual([...projector.touchedSubagentIds()], expectedBefore)
-  assert.deepEqual(activeChildIdsForTurn(subs, projector, 9), expectedBefore)
+  assert.deepEqual(projector.activeChildIds(subs, 9), expectedBefore)
   assert.equal(isSubagentMessage(name), expectedIsMessage)
   projector.project(result(11, JSON.stringify({ conversationId: child })))
-  assert.deepEqual(activeChildIdsForTurn(subs, projector, 9), expectedAfter)
+  assert.deepEqual(projector.activeChildIds(subs, 9), expectedAfter)
 }
 
 async function expectBrainSpawnIdentity(

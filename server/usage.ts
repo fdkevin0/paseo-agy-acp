@@ -1,730 +1,354 @@
 /** Subscription quota obtained through agy's local /usage command, without a model turn. */
-import {
-  lstat,
-  open,
-  readdir,
-  realpath,
-  stat,
-  type FileHandle,
-} from 'node:fs/promises'
+import * as fs from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { spawnProcess, terminateProcess } from '@getpaseo/plugin/server'
 import type { ProviderLaunch } from '@getpaseo/plugin/server/provider'
-import {
-  hashAccountKey,
-  unavailable,
-  windowFromReportedDuration,
-  toneFromUsedPct,
-  type UsageAccount,
-  type UsageReport,
-  type UsageScope,
-  type UsageSourceRegistration,
-} from '@getpaseo/plugin/server/usage'
-import {
-  definedProcessEnv,
-  detachString,
-  formatErrorMessage,
-  isContainedIn,
-  mergeEnv,
-  record,
-  setBounded,
-  text,
-} from './common.ts'
-import {
-  dataDirectory,
-  isCwdIndependentLaunch,
-  resolveHome,
-} from './preflight.ts'
+import * as u from '@getpaseo/plugin/server/usage'
+import * as c from './common.ts'
+import * as pre from './preflight.ts'
 
-const FIVE_HOURS_SECONDS = 5 * 3600
-const WEEKLY_SECONDS = 7 * 86_400
-const USAGE_FETCH_TIMEOUT_MS = 15_000
-const LOG_CHUNK_SIZE = 64 * 1024
-const ACCOUNT_CACHE_LIMIT = 100
-const MAX_USAGE_STDOUT_BYTES = 1024 * 1024
-const MAX_USAGE_STDERR_BYTES = 4096
-const AUTH_LOG_PATTERN =
+const LOG_CHUNK = 64 * 1024
+const AUTH_RE =
   /(?:applyAuthResult:\s*email=|OAuth:\s*authenticated successfully as\s+)([^\s,]+)(?=[,\s])/g
-
-function windowOrder(window: string): number {
-  return window === '5h' ? 0 : window === 'weekly' ? 1 : 2
+const NO_QUOTA_RE =
+  /not available with a Gemini API key|no quota summary is available/i
+const STRIP_RE =
+  /^--(?:stdio|worker|process-per-session|dangerously-skip-permissions)$/
+const DUR: Record<string, number> = { '5h': 18_000, weekly: 604_800 }
+const SCOPE_LBL: Record<string, string> = {
+  'Gemini Models': 'Gemini',
+  'Claude and GPT models': 'Claude / GPT',
 }
-
-const usageInputSchema = z.object({
-  dataDir: z.string().min(1),
+const AGY_IDS = ['agy', 'antigravity']
+const S = z.string().nullish()
+const usageInputSchema = z.object({ dataDir: z.string().min(1) })
+const bucket = z.object({
+  id: S,
+  name: S,
+  window: S,
+  disabled: z.boolean().nullish(),
+  remaining_fraction: z.number().finite().nullish(),
+  reset_time: S,
 })
-
+const grp = z.object({ name: z.string().min(1), buckets: z.array(bucket) })
 const groupsSchema = z.object({
-  status: z.string().nullish(),
-  response: z.string().nullish(),
-  command: z
-    .object({
-      data: z.object({
-        groups: z.array(
-          z.object({
-            name: z.string().min(1),
-            buckets: z.array(
-              z.object({
-                id: z.string().nullish(),
-                name: z.string().nullish(),
-                window: z.string().nullish(),
-                disabled: z.boolean().nullish(),
-                remaining_fraction: z.number().finite().nullish(),
-                reset_time: z.string().nullish(),
-              }),
-            ),
-          }),
-        ),
-      }),
-    })
-    .nullish(),
+  status: S,
+  response: S,
+  command: z.object({ data: z.object({ groups: z.array(grp) }) }).nullish(),
 })
-
-/** Validate the CLI envelope before translating its quota groups. */
+const BAD_JSON = 'Unexpected /usage JSON output from agy'
 export function parseUsage(stdout: string) {
-  let parsed: z.infer<typeof groupsSchema>
+  let p: z.infer<typeof groupsSchema>
   try {
-    parsed = groupsSchema.parse(JSON.parse(stdout))
-  } catch (error) {
-    throw new Error('Unexpected /usage JSON output from agy', { cause: error })
+    p = groupsSchema.parse(JSON.parse(stdout))
+  } catch (cause) {
+    throw new Error(BAD_JSON, { cause })
   }
-  if (parsed.status != null && parsed.status !== 'SUCCESS') {
-    const detail = parsed.response?.trim()
+  if (p.status != null && p.status !== 'SUCCESS') {
+    const d = p.response?.trim()
     throw new Error(
-      detail
-        ? `agy /usage returned status ${parsed.status}: ${detail}`
-        : `agy /usage returned status ${parsed.status}`,
+      `agy /usage returned status ${p.status}${d ? `: ${d}` : ''}`,
     )
   }
-  if (!parsed.command) {
-    throw new Error('Unexpected /usage JSON output from agy')
-  }
-  return parsed.command.data.groups.map((group) => ({
-    name: group.name,
-    buckets: group.buckets.flatMap((bucket) => {
-      if (bucket.disabled === true) return []
-      const window = bucket.window?.trim() ?? ''
-      const id = bucket.id?.trim() || window
-      // Drop unidentifiable non-standard buckets (e.g. amount-only entries without id/window)
-      // instead of failing or blocking valid sibling buckets in the same group.
-      if (!id) return []
+  if (!p.command) throw new Error(BAD_JSON)
+  return p.command.data.groups.map(({ name, buckets }) => ({
+    name,
+    buckets: buckets.flatMap((b) => {
+      const w = b.window?.trim() ?? ''
+      const id = b.id?.trim() || w
+      if (b.disabled === true || !id) return []
       return [
         {
           id,
-          name: bucket.name?.trim() || window || id,
-          window,
-          remainingFraction: bucket.remaining_fraction ?? undefined,
-          resetTime: bucket.reset_time?.trim() ?? '',
+          name: b.name?.trim() || w || id,
+          window: w,
+          remainingFraction: b.remaining_fraction ?? undefined,
+          resetTime: b.reset_time?.trim() ?? '',
         },
       ]
     }),
   }))
 }
-
-// agy reports the Unix epoch as the reset time of a window nobody has used yet.
-function normalizeResetTime(value: string): string | null {
-  if (!value) return null
-  const parsed = Date.parse(value)
-  return Number.isFinite(parsed) && parsed <= 0 ? null : value
-}
-
-/** Translate validated `/usage` groups into Paseo quota windows without producing NaN. */
+const clampPct = (r?: number) =>
+  r === undefined ? null : Math.round(Math.max(0, Math.min(1, 1 - r)) * 100)
+const ORD: Record<string, number> = { '5h': 0, weekly: 1 }
 export function usageWindows(stdout: string) {
-  return parseUsage(stdout).flatMap((group) =>
-    group.buckets
-      .toSorted((a, b) => windowOrder(a.window) - windowOrder(b.window))
-      .map((bucket) => {
-        const utilizationPct =
-          bucket.remainingFraction === undefined
-            ? null
-            : Math.round(
-                Math.max(0, Math.min(1, 1 - bucket.remainingFraction)) * 100,
-              )
-        return windowFromReportedDuration({
-          durationSeconds:
-            bucket.window === '5h'
-              ? FIVE_HOURS_SECONDS
-              : bucket.window === 'weekly'
-                ? WEEKLY_SECONDS
-                : null,
-          scope: {
-            id: group.name
-              .toLowerCase()
-              .replace(/[^a-z0-9]+/g, '_')
-              .replace(/^_|_$/g, ''),
-            label:
-              group.name === 'Gemini Models'
-                ? 'Gemini'
-                : group.name === 'Claude and GPT models'
-                  ? 'Claude / GPT'
-                  : group.name,
-          },
-          unknown: {
-            id: bucket.id,
-            label: bucket.name,
-            shortLabel: bucket.window || bucket.id,
-          },
-          utilizationPct,
-          resetsAt: normalizeResetTime(bucket.resetTime),
+  return parseUsage(stdout).flatMap(({ name, buckets }) => {
+    const id = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '')
+    const scope = { id, label: SCOPE_LBL[name] ?? name }
+    return buckets
+      .toSorted((a, b) => (ORD[a.window] ?? 2) - (ORD[b.window] ?? 2))
+      .map((b) => {
+        const pct = clampPct(b.remainingFraction)
+        const resetsAt =
+          !b.resetTime || Date.parse(b.resetTime) <= 0 ? null : b.resetTime
+        return u.windowFromReportedDuration({
+          durationSeconds: DUR[b.window] ?? null,
+          scope,
+          unknown: { id: b.id, label: b.name, shortLabel: b.window || b.id },
+          utilizationPct: pct,
+          resetsAt,
           summary: true,
-          tone: toneFromUsedPct(utilizationPct),
+          tone: u.toneFromUsedPct(pct),
         })
-      }),
-  )
+      })
+  })
 }
-
-async function readChunkEmail(
-  file: FileHandle,
-  offset: number,
-  length: number,
-  atEof: boolean,
-): Promise<string | undefined> {
-  const bytes = Buffer.alloc(length)
-  const { bytesRead } = await file.read(bytes, 0, length, offset)
-  const chunk = `${bytes.toString('utf8', 0, bytesRead)}${atEof ? '\n' : ''}`
-  const matches = [...chunk.matchAll(AUTH_LOG_PATTERN)]
-  const email = matches.at(-1)?.[1]
-  return email === undefined ? undefined : detachString(email)
-}
-
-// shortcut: agy >=1.5 exposes no structured account email or lightweight keychain auth check in /usage JSON or ACP; drop log scanning once upstream adds one.
-/** Read bounded log tail/head chunks, preferring the most recently modified deduplicated login log within dataDir. */
-export async function readLoggedEmail(
-  dataDir: string,
-): Promise<string | undefined> {
-  let base: string
-  try {
-    if (!(await lstat(dataDir)).isDirectory()) return undefined
-    base = await realpath(dataDir)
-  } catch {
-    return undefined
-  }
+const lstat = (p: string) => fs.lstat(p).catch(() => undefined)
+const real = (p: string) => fs.realpath(p).catch(() => undefined)
+const realDir = async (d: string) =>
+  (await lstat(d))?.isDirectory() ? real(d) : undefined
+export async function readLoggedEmail(dataDir: string) {
+  const base = await realDir(dataDir)
+  if (!base) return
   const logDir = join(base, 'log')
-  let names: string[] = []
-  try {
-    if ((await lstat(logDir)).isDirectory()) {
-      names = (await readdir(logDir)).filter((name) =>
-        /^(?:cli|acp-server)-.*\.log$/.test(name),
-      )
-    }
-  } catch {
-    /* Logs are optional. */
+  const list: [string, number][] = []
+  if ((await lstat(logDir))?.isDirectory())
+    for (const n of await fs.readdir(logDir))
+      if (/^(?:cli|acp-server)-.*\.log$/.test(n)) {
+        const p = join(logDir, n)
+        const s = await lstat(p)
+        if (s?.isFile()) list.push([p, s.mtimeMs])
+      }
+  list.sort((a, b) => b[1] - a[1]).splice(10)
+  const cli = join(base, 'cli.log')
+  const ms = await fs.stat(cli).catch(() => undefined)
+  if (ms?.isFile()) list.push([cli, ms.mtimeMs])
+  const seen = new Map<string, number>()
+  for (const [p, mt] of list) {
+    const r = await real(p)
+    if (r && c.isContainedIn(r, base) && mt > (seen.get(r) ?? 0))
+      seen.set(r, mt)
   }
-  const candidates = (
-    await Promise.all(
-      names.map(async (name) => {
-        const path = join(logDir, name)
-        return {
-          path,
-          modified: await lstat(path).then(
-            (s) => (s.isFile() ? s.mtimeMs : 0),
-            () => 0,
-          ),
-        }
-      }),
-    )
-  )
-    .filter((entry) => entry.modified > 0)
-    .sort((a, b) => b.modified - a.modified)
-    .slice(0, 10)
-  const main = join(base, 'cli.log')
-  const mainModified = await stat(main).then(
-    (s) => (s.isFile() ? s.mtimeMs : 0),
-    () => 0,
-  )
-  if (mainModified > 0) {
-    candidates.push({ path: main, modified: mainModified })
-  }
-  const resolved = (
-    await Promise.all(
-      candidates.map(async (entry) => ({
-        path: await realpath(entry.path).then(
-          (p) => (isContainedIn(p, base) ? p : undefined),
-          () => undefined,
-        ),
-        modified: entry.modified,
-      })),
-    )
-  ).filter(
-    (entry): entry is { path: string; modified: number } =>
-      entry.path !== undefined,
-  )
-  const deduped = new Map<string, number>()
-  for (const entry of resolved) {
-    const prev = deduped.get(entry.path) ?? 0
-    if (entry.modified > prev) deduped.set(entry.path, entry.modified)
-  }
-  const ordered = [...deduped.entries()]
-    .map(([path, modified]) => ({ path, modified }))
-    .sort((a, b) => b.modified - a.modified)
-  for (const { path } of ordered) {
+  for (const [path] of [...seen].sort((a, b) => b[1] - a[1])) {
+    const f = await fs.open(path, 'r').catch(() => undefined)
+    if (!f) continue
     try {
-      const file = await open(path, 'r')
-      try {
-        const info = await file.stat()
-        if (!info.isFile() || info.size <= 0) continue
-        const tailLen = Math.min(info.size, LOG_CHUNK_SIZE)
-        const tailHit = await readChunkEmail(
-          file,
-          info.size - tailLen,
-          tailLen,
-          true,
-        )
-        if (tailHit) return tailHit
-        if (info.size > LOG_CHUNK_SIZE) {
-          const headHit = await readChunkEmail(file, 0, LOG_CHUNK_SIZE, false)
-          if (headHit) return headHit
-        }
-      } finally {
-        await file.close()
+      const st = await f.stat()
+      if (!st.isFile() || st.size <= 0) continue
+      for (const off of st.size > LOG_CHUNK ? [st.size - LOG_CHUNK, 0] : [0]) {
+        const buf = Buffer.alloc(Math.min(st.size - off, LOG_CHUNK))
+        const { bytesRead: n } = await f.read(buf, 0, buf.length, off)
+        const s = `${buf.toString('utf8', 0, n)}${off + n >= st.size ? '\n' : ''}`
+        const hit = [...s.matchAll(AUTH_RE)].at(-1)?.[1]
+        if (hit) return c.detachString(hit)
       }
     } catch {
-      /* Missing or unreadable logs do not prevent quota checks. */
+    } finally {
+      await f.close().catch(() => {})
     }
   }
 }
-
-/** agy prefers the OS keychain and falls back to this token file when keychain storage is unavailable. */
-async function hasTokenFile(dataDir: string): Promise<boolean> {
-  try {
-    if (!(await lstat(dataDir)).isDirectory()) return false
-    const base = await realpath(dataDir)
-    const s = await lstat(join(base, 'antigravity-oauth-token'))
-    return s.isFile() && s.size > 0
-  } catch {
-    return false
-  }
+const hasToken = async (dir: string) => {
+  const b = await realDir(dir)
+  const s = b && (await lstat(join(b, 'antigravity-oauth-token')))
+  return Boolean(s && s.isFile() && s.size > 0)
 }
-
-const VALUE_FLAGS = new Set([
-  '--gemini-dir',
-  '--gemini_dir',
-  '--app-data-dir',
-  '--app_data_dir',
-])
-
-const STRIPPED_ACP_FLAGS = new Set([
-  '--stdio',
-  '--worker',
-  '--process-per-session',
-  '--dangerously-skip-permissions',
-])
-
-function usageArgs(args: readonly string[]): string[] {
-  const result: string[] = []
-  let removedAcp = false
+function usageArgs(args: readonly string[]) {
+  const out: string[] = []
+  let droppedAcp = false
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]
-    if (VALUE_FLAGS.has(arg)) {
-      result.push(arg)
-      if (i + 1 < args.length && !args[i + 1].startsWith('-'))
-        result.push(args[++i])
-      continue
-    }
-    if (!removedAcp && arg === 'acp') {
-      removedAcp = true
-      continue
-    }
-    if (STRIPPED_ACP_FLAGS.has(arg)) continue
-    result.push(arg)
+    const a = args[i]
+    if (pre.DATA_DIR_FLAGS.has(a)) {
+      out.push(a)
+      if (args[i + 1] && !args[i + 1].startsWith('-')) out.push(args[++i])
+    } else if (!droppedAcp && a === 'acp') droppedAcp = true
+    else if (!STRIP_RE.test(a)) out.push(a)
   }
-  return result
+  return [...out, '-p', '/usage', '--output-format', 'json']
 }
-
-const NO_QUOTA_ERROR_PATTERN =
-  /not available with a Gemini API key|no quota summary is available/i
-
-class UsageCommandError extends Error {
-  readonly code: number | null
-  readonly signal: NodeJS.Signals | null
-  readonly stdout: string
-  readonly stderr: string
-
-  constructor(
-    message: string,
-    details: {
-      code: number | null
-      signal: NodeJS.Signals | null
-      stdout: string
-      stderr: string
-    },
-  ) {
-    super(message)
-    this.name = 'UsageCommandError'
-    this.code = details.code
-    this.signal = details.signal
-    this.stdout = details.stdout
-    this.stderr = details.stderr
-  }
+function extractNoQuota(stdout: string, stderr: string) {
+  let d: string | undefined
+  try {
+    const p = c.record(JSON.parse(stdout.trim()))
+    d = c.text(p.error) ?? c.text(p.response)
+  } catch {}
+  d ??= c.text(stderr)?.replace(/^error:\s*/i, '')
+  return d && NO_QUOTA_RE.test(d) ? d : undefined
 }
-
-/** Extract a user-facing detail when `agy /usage` exits with code 2 because the account has no quota. */
-function extractNoQuotaDetail(error: UsageCommandError): string | undefined {
-  if (error.code !== 2 || error.signal !== null) return undefined
-  let detail: string | undefined
-  const trimmedStdout = error.stdout.trim()
-  if (trimmedStdout) {
-    try {
-      const parsed = record(JSON.parse(trimmedStdout))
-      detail = text(parsed.error) ?? text(parsed.response)
-    } catch {
-      /* Fall back to stderr when stdout is not JSON. */
-    }
-  }
-  detail ??= text(error.stderr)?.replace(/^error:\s*/i, '')
-  if (!detail || !NO_QUOTA_ERROR_PATTERN.test(detail)) return undefined
-  return detail
-}
-
-async function runUsageCommand(
-  cmd: string,
-  args: string[],
-  options: { cwd?: string; env: Record<string, string>; timeoutMs: number },
-): Promise<string> {
+type RunRes =
+  { ok: true; stdout: string } | { ok: false; error: string; noQuota?: string }
+function runUsageCommand(cmd: string, args: string[], env: Env, cwd?: string) {
   const child = spawnProcess(cmd, args, {
-    cwd: options.cwd,
-    env: options.env,
+    cwd,
+    env: { ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
   })
-  return new Promise<string>((resolve, reject) => {
-    let settled = false
-    let aborting = false
-    let stdout = ''
-    let stderr = ''
-    let timer: NodeJS.Timeout | undefined
-
-    child.stdout?.on('error', () => undefined)
-    child.stderr?.on('error', () => undefined)
-
-    const exited =
+  return new Promise<RunRes>((resolve) => {
+    let [done, stdout, stderr] = [false, '', '']
+    const pipes = [child.stdout, child.stderr]
+    const closePipes = () => pipes.forEach((s) => s?.destroy())
+    pipes.forEach((s) => s?.setEncoding('utf8').on('error', () => {}))
+    const exited = new Promise((r) =>
       child.exitCode !== null || child.signalCode !== null
-        ? Promise.resolve()
-        : new Promise<void>((r) => {
-            child.once('exit', () => r())
-            child.once('error', () => r())
-          })
-
-    const finish = (error?: Error, value?: string) => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      if (error) reject(error)
-      else resolve(value ?? '')
-    }
-
-    const abort = (error: Error) => {
-      if (settled || aborting) return
-      aborting = true
-      if (timer) clearTimeout(timer)
-      void (async () => {
-        if (process.platform !== 'win32' && child.pid) {
+        ? r(0)
+        : child.once('exit', r).once('error', r),
+    )
+    const claim = () => (done ? false : ((done = true), clearTimeout(t), true))
+    const finish = (r: RunRes) => claim() && resolve(r)
+    const abort = async (error: string) => {
+      if (!claim()) return
+      if (process.platform === 'win32' || !child.pid)
+        await terminateProcess(child).catch(() => {})
+      else
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {
           try {
-            process.kill(-child.pid, 'SIGKILL')
-          } catch {
-            try {
-              child.kill('SIGKILL')
-            } catch {
-              /* Already exited. */
-            }
-          }
-        } else {
-          await terminateProcess(child).catch(() => undefined)
+            child.kill('SIGKILL')
+          } catch {}
         }
-        child.stdout?.destroy()
-        child.stderr?.destroy()
-        let exitTimer: NodeJS.Timeout | undefined
-        await Promise.race([
-          exited,
-          new Promise<void>((r) => {
-            exitTimer = setTimeout(r, 250)
-            exitTimer.unref()
-          }),
-        ])
-        if (exitTimer) clearTimeout(exitTimer)
-        finish(error)
-      })()
+      closePipes()
+      await Promise.race([
+        exited,
+        new Promise((r) => setTimeout(r, 250).unref()),
+      ])
+      resolve({ ok: false, error })
     }
-
-    timer = setTimeout(() => {
-      abort(new Error(`${cmd} /usage timed out after ${options.timeoutMs}ms`))
-    }, options.timeoutMs)
-
-    child.stdout?.setEncoding('utf8')
-    child.stderr?.setEncoding('utf8')
-
-    child.stdout?.on('data', (chunk: string) => {
-      if (settled || aborting) return
-      stdout += chunk
-      if (stdout.length > MAX_USAGE_STDOUT_BYTES) {
-        abort(new Error('Unexpectedly large /usage output from agy'))
-      }
+    const t = setTimeout(
+      () => void abort(`${cmd} /usage timed out after 15000ms`),
+      15_000,
+    )
+    child.stdout?.on('data', (s: string) => {
+      if (!done && (stdout += s).length > 1024 * 1024)
+        void abort('Unexpectedly large /usage output from agy')
     })
-
-    child.stderr?.on('data', (chunk: string) => {
-      if (settled || aborting) return
-      const next = stderr + chunk
-      stderr = detachString(next.slice(-MAX_USAGE_STDERR_BYTES))
-      if (/Authentication required\b/i.test(next)) {
-        abort(new Error('Authentication required; run agy to sign in'))
-      }
+    child.stderr?.on('data', (s: string) => {
+      if (done) return
+      const next = stderr + s
+      stderr = c.detachString(next.slice(-4096))
+      if (/Authentication required\b/i.test(next))
+        void abort('Authentication required; run agy to sign in')
     })
-
-    child.once('error', (error) => {
-      if (settled || aborting) return
-      child.stdout?.destroy()
-      child.stderr?.destroy()
-      finish(error instanceof Error ? error : new Error(String(error)))
+    child.once('error', (e) => {
+      closePipes()
+      finish({ ok: false, error: c.formatErrorMessage(e) })
     })
-
-    child.once('close', (code, signal) => {
-      if (settled || aborting) return
-      if (code === 0 && !signal) {
-        finish(undefined, stdout)
-        return
-      }
-      const status =
-        code !== null ? `code ${code}` : `signal ${signal ?? 'unknown'}`
-      const detail = stderr.trim()
-      finish(
-        new UsageCommandError(
-          detail
-            ? `${cmd} exited (${status}): ${detail}`
-            : `${cmd} exited (${status})`,
-          { code, signal, stdout, stderr },
-        ),
-      )
+    child.once('close', (code, sig) => {
+      if (code === 0 && !sig) return finish({ ok: true, stdout })
+      const st = code !== null ? `code ${code}` : `signal ${sig ?? 'unknown'}`
+      const d = stderr.trim()
+      const noQuota =
+        code === 2 && !sig ? extractNoQuota(stdout, stderr) : undefined
+      const error = `${cmd} exited (${st})${d ? `: ${d}` : ''}`
+      finish({ ok: false, error, noQuota })
     })
   })
 }
-
-interface AgyUsageOptions {
-  env?: Readonly<Record<string, string>>
-}
-
-/** Share native launch/account observations with Paseo's subscription usage surface. */
+type Env = Readonly<Record<string, string>>
+type Entry = { launch?: ProviderLaunch; env?: Env; cwd?: string }
 export class AgyUsageSource {
-  private readonly tiers = new Map<string, string>()
-  private readonly envOverride?: Readonly<Record<string, string>>
-  private launches = new Map<
-    string,
-    {
-      launch?: ProviderLaunch
-      sessionEnv: Record<string, string>
-      cwd?: string
-    }
-  >()
-  private sessionEnvs = new Map<string, Record<string, string>>()
-  private scopeLaunches = new Map<string, ProviderLaunch>()
-
-  constructor(options?: AgyUsageOptions) {
-    this.envOverride = options?.env
+  private tiers = new Map<string, string>()
+  private remembered = new Map<string, Entry>()
+  private discovered = new Map<string, Entry>()
+  private envOverride?: Env
+  constructor(opts?: { env?: Env }) {
+    this.envOverride = opts?.env
   }
-
-  private baseEnv(): Record<string, string> {
-    return this.envOverride ? { ...this.envOverride } : definedProcessEnv()
-  }
-
-  tier(dir: string): string | undefined {
-    return this.tiers.get(dir)
-  }
-
-  rememberTier(dir: string, tier?: string): void {
-    if (tier === undefined) this.tiers.delete(dir)
-    else setBounded(this.tiers, dir, tier, ACCOUNT_CACHE_LIMIT)
-  }
-
-  remember(
-    launch?: ProviderLaunch,
-    env: Readonly<Record<string, string>> = {},
-    cwd?: string,
-  ): string {
-    const defaultHome = resolveHome(this.baseEnv())
-    const dir = dataDirectory(launch, env, cwd, defaultHome)
-    this.sessionEnvs.delete(dir)
-    this.scopeLaunches.delete(dir)
-    setBounded(
-      this.launches,
-      dir,
-      {
-        launch,
-        sessionEnv: { ...env },
-        cwd,
-      },
-      ACCOUNT_CACHE_LIMIT,
-    )
+  private baseEnv = () =>
+    this.envOverride ? { ...this.envOverride } : c.definedProcessEnv()
+  tier = (dir: string) => this.tiers.get(dir)
+  rememberTier = (dir: string, tier?: string) =>
+    void (tier === undefined
+      ? this.tiers.delete(dir)
+      : c.setBounded(this.tiers, dir, tier, 100))
+  remember(launch?: ProviderLaunch, env: Env = {}, cwd?: string) {
+    const home = pre.resolveHome(this.baseEnv())
+    const dir = pre.dataDirectory(launch, env, cwd, home)
+    this.discovered.delete(dir)
+    c.setBounded(this.remembered, dir, { launch, env: { ...env }, cwd }, 100)
     return dir
   }
-
-  async discover(scope: UsageScope): Promise<UsageAccount[]> {
-    if (
-      scope.kind === 'session' &&
-      scope.provider !== 'agy' &&
-      scope.provider !== 'antigravity'
-    )
-      return []
-    const base = this.baseEnv()
-    const defaultHome = resolveHome(base)
-    const scopeLaunch = scope.launch
-    let scopeLaunchDir: string | undefined
-    let dirs: string[]
-    if (scope.kind === 'global') {
-      scopeLaunchDir = scopeLaunch
-        ? dataDirectory(scopeLaunch, {}, undefined, defaultHome)
-        : undefined
-      dirs = [
-        ...this.launches.keys(),
-        ...(scopeLaunchDir ? [scopeLaunchDir] : []),
-        dataDirectory(undefined, {}, undefined, defaultHome),
-      ]
-    } else if (scopeLaunch) {
-      scopeLaunchDir = dataDirectory(
-        scopeLaunch,
-        scope.env,
-        undefined,
-        defaultHome,
-      )
-      dirs = [scopeLaunchDir]
-    } else {
-      // Sessions without scope.launch (e.g. sibling antigravity provider) match remembered launches.
-      const observed = [...this.launches.entries()]
+  async discover(scope: u.UsageScope): Promise<u.UsageAccount[]> {
+    if (scope.kind === 'session' && !AGY_IDS.includes(scope.provider)) return []
+    const sEnv = scope.kind === 'session' ? scope.env : undefined
+    const home = pre.resolveHome(this.baseEnv())
+    const dirOf = (l?: ProviderLaunch, e: c.EnvMap = {}, cwd?: string) =>
+      pre.dataDirectory(l, e, cwd, home)
+    const sDir = scope.launch ? dirOf(scope.launch, sEnv) : undefined
+    const remHit = () =>
+      [...this.remembered]
         .reverse()
-        .find(
-          ([dir, value]) =>
-            dataDirectory(value.launch, scope.env, value.cwd, defaultHome) ===
-            dir,
-        )
-      dirs = [
-        observed?.[0] ??
-          dataDirectory(undefined, scope.env, undefined, defaultHome),
-      ]
-    }
-    const accounts: UsageAccount[] = []
+        .find(([d, v]) => dirOf(v.launch, sEnv, v.cwd) === d)?.[0]
+    const dirs = sEnv
+      ? [sDir ?? remHit() ?? dirOf(undefined, sEnv)]
+      : [...this.remembered.keys(), ...(sDir ? [sDir] : []), dirOf()]
+    const out: u.UsageAccount[] = []
     for (const dir of new Set(dirs)) {
       const email = await readLoggedEmail(dir)
-      const loggedIn = email !== undefined || (await hasTokenFile(dir))
-      const remembered = this.launches.has(dir)
-      const fromScopeLaunch =
-        scopeLaunch !== undefined && dir === scopeLaunchDir
-      if (!loggedIn && !remembered && !fromScopeLaunch) {
-        this.sessionEnvs.delete(dir)
-        this.scopeLaunches.delete(dir)
+      const rem = this.remembered.has(dir)
+      const inScope = scope.launch !== undefined && dir === sDir
+      if (!email && !rem && !inScope && !(await hasToken(dir))) {
+        this.discovered.delete(dir)
         continue
       }
-      if (scope.kind === 'global') {
-        this.sessionEnvs.delete(dir)
-      } else if (!remembered) {
-        setBounded(this.sessionEnvs, dir, { ...scope.env }, ACCOUNT_CACHE_LIMIT)
+      if (!rem) {
+        const launch = inScope ? scope.launch : this.discovered.get(dir)?.launch
+        const env = sEnv ? { ...sEnv } : undefined
+        launch || env
+          ? c.setBounded(this.discovered, dir, { launch, env }, 100)
+          : this.discovered.delete(dir)
       }
-      if (fromScopeLaunch && !remembered) {
-        setBounded(this.scopeLaunches, dir, scopeLaunch, ACCOUNT_CACHE_LIMIT)
-      }
-      accounts.push({
-        key: hashAccountKey(dir),
+      out.push({
+        key: u.hashAccountKey(dir),
         label: email ?? 'Antigravity',
         harness: 'Antigravity',
         provider: 'agy',
-        input: {
-          dataDir: dir,
-        },
+        input: { dataDir: dir },
       })
     }
-    return accounts
+    return out
   }
-
-  async fetch(rawInput: unknown): Promise<UsageReport> {
-    const { dataDir } = usageInputSchema.parse(rawInput)
+  async fetch(raw: unknown): Promise<u.UsageReport> {
+    const err = (error: string): u.UsageReport => ({ status: 'error', error })
+    const noQ = (detail: string) => u.unavailable({ kind: 'no_quota', detail })
+    const { dataDir: dir } = usageInputSchema.parse(raw)
     const base = this.baseEnv()
-    const defaultHome = resolveHome(base)
-    const defaultDir = dataDirectory(undefined, {}, undefined, defaultHome)
-    const known = this.launches.get(dataDir)
-    const discovered = known ? undefined : this.scopeLaunches.get(dataDir)
-    const sessionEnv = known ? undefined : this.sessionEnvs.get(dataDir)
-    if (!known && !discovered && !sessionEnv && dataDir !== defaultDir) {
-      return {
-        status: 'error',
-        error:
-          'Account launch context is not available; open a session or refresh discovery first',
-      }
-    }
-    const effectiveLaunch = known?.launch ?? discovered
-    const cmd = effectiveLaunch?.command ?? 'agy'
-    const rawArgs = effectiveLaunch?.args ?? []
-    const effectiveEnv =
-      effectiveLaunch?.env !== undefined
-        ? mergeEnv(effectiveLaunch.env, known?.sessionEnv ?? sessionEnv)
-        : mergeEnv(base, known?.sessionEnv ?? sessionEnv)
-    // The CLI is the only reliable auth oracle: keychain logins leave no token file,
-    // and a failed read surfaces as an error report instead of a disappearing account.
+    const home = pre.resolveHome(base)
+    const entry = this.remembered.get(dir) ?? this.discovered.get(dir)
+    if (!entry && dir !== pre.dataDirectory(undefined, {}, undefined, home))
+      return err(
+        'Account launch context is not available; open a session or refresh discovery first',
+      )
+    const { launch, env: eEnv, cwd: eCwd } = entry ?? {}
+    const [cmd, args0] = [launch?.command ?? 'agy', launch?.args ?? []]
+    const env = c.mergeEnv(launch?.env ?? base, eEnv)
     try {
-      let cwd = known?.cwd
-      if (
-        cwd &&
-        !(await stat(cwd).then(
-          (s) => s.isDirectory(),
-          () => false,
-        ))
-      ) {
-        const launch = {
-          command: cmd,
-          args: rawArgs,
-          env: effectiveEnv,
-        }
-        if (!isCwdIndependentLaunch(cwd, defaultHome, launch, {}, defaultHome))
+      let cwd = eCwd
+      if (cwd && !(await pre.isExistingDir(cwd))) {
+        const ctx = { command: cmd, args: args0, env }
+        if (!pre.isCwdIndependentLaunch(cwd, home, ctx, {}, home))
           throw new Error(
             'Remembered workspace is missing and the usage launch depends on relative paths',
           )
-        cwd = defaultHome
+        cwd = home
       }
-      const stdout = await runUsageCommand(
-        cmd,
-        [...usageArgs(rawArgs), '-p', '/usage', '--output-format', 'json'],
-        {
-          timeoutMs: USAGE_FETCH_TIMEOUT_MS,
-          env: effectiveEnv,
-          cwd,
-        },
-      )
-      const windows = usageWindows(stdout)
-      if (!windows.length)
-        return unavailable({
-          kind: 'no_quota',
-          detail: 'No usage quota reported',
-        })
-      return {
-        status: 'available',
-        planLabel: this.tiers
-          .get(dataDir)
-          ?.replace(/^Google AI (Pro|Ultra)$/, '$1'),
-        windows,
-      }
-    } catch (error) {
-      if (error instanceof UsageCommandError) {
-        const detail = extractNoQuotaDetail(error)
-        if (detail) {
-          return unavailable({ kind: 'no_quota', detail })
-        }
-      }
-      return {
-        status: 'error',
-        error: formatErrorMessage(error),
-      }
+      const run = await runUsageCommand(cmd, usageArgs(args0), env, cwd)
+      if (!run.ok) return run.noQuota ? noQ(run.noQuota) : err(run.error)
+      const windows = usageWindows(run.stdout)
+      if (!windows.length) return noQ('No usage quota reported')
+      const planLabel = this.tiers
+        .get(dir)
+        ?.replace(/^Google AI (Pro|Ultra)$/, '$1')
+      return { status: 'available', planLabel, windows }
+    } catch (e) {
+      return err(c.formatErrorMessage(e))
     }
   }
-
-  registration(): UsageSourceRegistration {
-    return {
-      id: 'agy',
-      label: 'Antigravity',
-      icon: 'icon.svg',
-      provider: 'agy',
-      providers: ['agy', 'antigravity'],
-      // Google's CLI maintainers ask callers to run /usage only when the user asks.
-      refresh: 'manual',
-      input: usageInputSchema,
-      discover: (scope) => this.discover(scope),
-      fetch: (input) => this.fetch(input),
-    }
-  }
+  registration = (): u.UsageSourceRegistration => ({
+    id: 'agy',
+    label: 'Antigravity',
+    icon: 'icon.svg',
+    provider: 'agy',
+    providers: AGY_IDS,
+    refresh: 'manual',
+    input: usageInputSchema,
+    discover: (s) => this.discover(s),
+    fetch: (i) => this.fetch(i),
+  })
 }

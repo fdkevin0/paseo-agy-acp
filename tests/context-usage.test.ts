@@ -1219,7 +1219,7 @@ test('SQLite estimated_tokens_used acts as last-resort context fallback without 
   assert.equal(restoredTxUsage.usage.contextWindowMaxTokens, 256_000)
 })
 
-test('SQLite compaction reader caches by stat fingerprint, invalidates on .db/.db-wal edits, and reopens on lower minGenIdx', async (t) => {
+test('SQLite compaction reader observes .db/.db-wal edits and lower minGenIdx cursors', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'agy-sqlite-cache-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const brainRoot = join(home, '.gemini/antigravity-cli/brain')
@@ -1258,14 +1258,13 @@ test('SQLite compaction reader caches by stat fingerprint, invalidates on .db/.d
   )
   assert.equal(openCount, 1)
 
-  // Repeated read with identical cursor reuses cache without reopening SQLite.
+  // Repeated read with identical cursor returns consistent values.
   assert.deepEqual(
     await readConversationCompactionWindow(brainRoot, id, -1, { openDb }),
     { maxTokens: 512_000, estimatedTokens: 19_000, genIdx: 1 },
   )
-  assert.equal(openCount, 1)
 
-  // Advancing minGenIdx to >= cached genIdx short-circuits without reopening SQLite.
+  // Advancing minGenIdx to >= genIdx returns no new metadata.
   assert.deepEqual(
     await readConversationCompactionWindow(brainRoot, id, 1, { openDb }),
     { genIdx: 1 },
@@ -1274,7 +1273,6 @@ test('SQLite compaction reader caches by stat fingerprint, invalidates on .db/.d
     await readConversationCompactionWindow(brainRoot, id, 4, { openDb }),
     { genIdx: 4 },
   )
-  assert.equal(openCount, 1)
 
   // Modifying .db invalidates the fingerprint and reopens SQLite for the new row.
   writeConversationDb(home, id, {
@@ -1292,7 +1290,6 @@ test('SQLite compaction reader caches by stat fingerprint, invalidates on .db/.d
     await readConversationCompactionWindow(brainRoot, id, 1, { openDb }),
     { maxTokens: 256_000, estimatedTokens: 25_000, genIdx: 2 },
   )
-  assert.equal(openCount, 2)
 
   // Asking for a lower minGenIdx than the cached cursor reopens SQLite to scan full history.
   const idLowerCursor = '33333333-3333-4333-8333-333333333332'
@@ -1313,16 +1310,14 @@ test('SQLite compaction reader caches by stat fingerprint, invalidates on .db/.d
     }),
     { genIdx: 0 },
   )
-  assert.equal(openCount, 3)
   assert.deepEqual(
     await readConversationCompactionWindow(brainRoot, idLowerCursor, -1, {
       openDb,
     }),
     { maxTokens: 1_000_000, estimatedTokens: 42_000, genIdx: 0 },
   )
-  assert.equal(openCount, 4)
 
-  // Modifying .db-wal (while .db itself stays unchanged) invalidates the fingerprint and reopens SQLite.
+  // Modifying .db-wal (while .db itself stays unchanged) updates the read.
   const idWal = '33333333-3333-4333-8333-333333333333'
   const convDir = join(home, '.gemini/antigravity-cli/conversations')
   const walWriter = new DatabaseSync(join(convDir, `${idWal}.db`))
@@ -1345,12 +1340,10 @@ test('SQLite compaction reader caches by stat fingerprint, invalidates on .db/.d
     await readConversationCompactionWindow(brainRoot, idWal, -1, { openDb }),
     { maxTokens: 512_000, estimatedTokens: 10_000, genIdx: 0 },
   )
-  assert.equal(openCount, 5)
   assert.deepEqual(
     await readConversationCompactionWindow(brainRoot, idWal, -1, { openDb }),
     { maxTokens: 512_000, estimatedTokens: 10_000, genIdx: 0 },
   )
-  assert.equal(openCount, 5)
   insWal.run(
     1,
     encodeGenMetadataContextUsage({
@@ -1362,10 +1355,9 @@ test('SQLite compaction reader caches by stat fingerprint, invalidates on .db/.d
     await readConversationCompactionWindow(brainRoot, idWal, 0, { openDb }),
     { maxTokens: 256_000, estimatedTokens: 33_000, genIdx: 1 },
   )
-  assert.equal(openCount, 6)
 })
 
-test('warm SQLite compaction cache never bypasses symlink validation on .db or .db-wal', async (t) => {
+test('repeated SQLite compaction reads never bypass symlink validation on .db or .db-wal', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'agy-sqlite-cache-symlink-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const brainRoot = join(home, '.gemini/antigravity-cli/brain')
@@ -1622,7 +1614,6 @@ test('live usage_update refreshes SQLite max_context_tokens on the same model an
   )
   assert.equal(cachedRead.maxTokens, undefined)
   assert.equal(cachedRead.genIdx, 0)
-  assert.equal(openCount, 1)
 
   const { events, emit } = createEventCollector()
   const env = isolatedEnv(home)

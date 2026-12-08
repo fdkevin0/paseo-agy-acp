@@ -1,175 +1,116 @@
 import { z } from 'zod'
-import { resolveMcpToolIdentity } from './mcp.ts'
-import type {
-  ProviderToolCallDetail,
-  ProviderToolPolicy,
-} from '@getpaseo/plugin/server/provider'
-import {
-  classifyPlanModeTool,
-  isAskQuestionName,
-  normalizeToolCandidate,
-  record,
-  str,
-  text,
-  truncateDetached,
-} from './common.ts'
+import type * as p from '@getpaseo/plugin/server/provider'
+import * as c from './common.ts'
 
-/** Validate the permission fields consumed by the bridge before creating pending work. */
+type ToolId = { name?: unknown; title?: string | null; rawInput?: unknown }
+type Strs = readonly string[]
+
+/** Resolve protocol MCP identities only; display labels must never become permission keys. */
+export function resolveMcpToolIdentity(call: ToolId, servers: Strs = []) {
+  const name = c.normalizeToolCandidate(c.str(call.name), call.title)
+  if (name === 'call_mcp_tool') {
+    const inp = c.record(call.rawInput)
+    const server = c.pickStr(inp, 'ServerName', 'serverName', 'server')
+    const tool = c.pickStr(inp, 'ToolName', 'toolName', 'tool')
+    return server && tool ? { server, tool } : undefined
+  }
+  const cands = [...new Set(servers)].flatMap((s) =>
+    s && name.startsWith(`mcp_${s}_`) && name.length > s.length + 5
+      ? [{ server: s, tool: name.slice(s.length + 5) }]
+      : [],
+  )
+  if (!cands.length && name.startsWith('mcp_paseo_') && name.length > 10)
+    cands.push({ server: 'paseo', tool: name.slice(10) })
+  return cands.length === 1 ? cands[0] : undefined
+}
+export const toolDisplayName = (call: ToolId, servers: Strs = []) => {
+  const mcp = resolveMcpToolIdentity(call, servers)
+  return mcp
+    ? `${mcp.server}.${mcp.tool}`
+    : c.cleanToolName(c.str(call.name) ?? call.title ?? 'Tool')
+}
+const m = z.record(z.string(), z.unknown()).nullish()
+const s = z.string().min(1)
+const K = z.enum(['allow_once', 'allow_always', 'reject_once', 'reject_always'])
+const opt = z.object({ optionId: s, name: z.string(), kind: K, _meta: m })
+const tc = z.object({
+  toolCallId: s,
+  title: z.string().nullish(),
+  rawInput: z.json().optional(),
+})
 export const RequestPermissionRequestSchema = z
   .object({
-    sessionId: z.string().min(1),
-    toolCall: z
-      .object({
-        toolCallId: z.string().min(1),
-        title: z.string().nullish(),
-        rawInput: z.json().optional(),
-      })
-      .passthrough(),
-    options: z
-      .array(
-        z
-          .object({
-            optionId: z.string().min(1),
-            name: z.string(),
-            kind: z.enum([
-              'allow_once',
-              'allow_always',
-              'reject_once',
-              'reject_always',
-            ]),
-            _meta: z.record(z.string(), z.unknown()).nullish(),
-          })
-          .passthrough(),
-      )
-      .min(1),
-    _meta: z.record(z.string(), z.unknown()).nullish(),
+    sessionId: s,
+    toolCall: tc.passthrough(),
+    options: z.array(opt.passthrough()).min(1),
+    _meta: m,
   })
   .passthrough()
-
-/** Multiple options of the same allow_* kind represent a multiple-choice question rather than a binary approval. */
-function isChooserRequest(options: ReadonlyArray<{ kind: string }>): boolean {
-  const seen = new Set<string>()
-  for (const option of options) {
-    if (!option.kind.startsWith('allow')) continue
-    if (seen.has(option.kind)) return true
-    seen.add(option.kind)
-  }
-  return false
-}
-
-/** Select the matching ACP permission option for an allow/deny decision, preferring *_once when no optionId is specified. */
 export function pickPermissionOption<
   T extends { optionId: string; kind: string },
->(
-  options: readonly T[],
-  behavior: 'allow' | 'deny',
-  selectedActionId?: string,
-): T | undefined {
-  const prefix = behavior === 'allow' ? 'allow' : 'reject'
-  if (selectedActionId) {
-    return options.find(
-      (o) => o.optionId === selectedActionId && o.kind.startsWith(prefix),
-    )
-  }
-  const preferred = `${prefix}_once`
-  return (
-    options.find((o) => o.kind === preferred) ??
-    options.find((o) => o.kind.startsWith(prefix))
-  )
+>(options: readonly T[], behavior: 'allow' | 'deny', id?: string) {
+  const pf = behavior === 'allow' ? 'allow' : 'reject'
+  return id
+    ? options.find((o) => o.optionId === id && o.kind.startsWith(pf))
+    : (options.find((o) => o.kind === `${pf}_once`) ??
+        options.find((o) => o.kind.startsWith(pf)))
 }
-
-/** Classify an ACP permission request into Paseo's permission kinds. */
 export function permissionKind(
-  request: {
+  req: {
     options: ReadonlyArray<{ kind: string }>
     toolCall: { toolCallId?: string; title?: string | null; kind?: unknown }
   },
-  detail: ProviderToolCallDetail,
+  detail: p.ProviderToolCallDetail,
 ): 'question' | 'mode' | 'plan' | 'tool' {
+  const t = req.toolCall
+  const exp = c.str(c.record(t).name)
+  const allow = req.options
+    .map((o) => o.kind)
+    .filter((k) => k.startsWith('allow'))
   if (
-    typeof request.toolCall.toolCallId === 'string' &&
-    request.toolCall.toolCallId.startsWith('interaction_')
+    t.toolCallId?.startsWith('interaction_') ||
+    new Set(allow).size < allow.length ||
+    c.isAskQuestionName(c.normalizeToolCandidate(exp, t.title))
   )
     return 'question'
-  const explicitRawName = str(record(request.toolCall).name)
-  const identity = normalizeToolCandidate(
-    explicitRawName,
-    request.toolCall.title,
-  )
-  if (isChooserRequest(request.options) || isAskQuestionName(identity))
-    return 'question'
-  if (
-    classifyPlanModeTool(
-      explicitRawName,
-      request.toolCall.title,
-      str(request.toolCall.kind),
-    ) !== undefined
-  )
-    return 'mode'
-  if (detail.type === 'plan') return 'plan'
-  return 'tool'
+  if (c.classifyPlanModeTool(exp, t.title, c.str(t.kind))) return 'mode'
+  return detail.type === 'plan' ? 'plan' : 'tool'
 }
-
-const SECURITY_WARNING_META_KEY = 'agy.security.warning'
-const SECURITY_WARNING_MAX_CHARS = 512
-
-function formatSecurityWarning(raw: unknown): string | undefined {
-  const direct = text(raw)
-  if (direct !== undefined) return direct
-  const obj = record(raw)
-  const title = text(obj.title)
-  const message = text(obj.message)
-  if (title && message) return `${title}: ${message}`
-  return title ?? message
-}
-
-/** Extract deduplicated agy.security.warning metadata across request, toolCall, and options. */
-export function extractSecurityWarning(request: {
+export function extractSecurityWarning(req: {
   _meta?: unknown
   toolCall?: { _meta?: unknown }
   options: ReadonlyArray<{ optionId: string; _meta?: unknown }>
-}): { description: string; warnedOptionIds: ReadonlySet<string> } | undefined {
-  const warnings = new Set<string>()
-  const warnedOptionIds = new Set<string>()
-  const requestWarning = formatSecurityWarning(
-    record(request._meta)[SECURITY_WARNING_META_KEY],
-  )
-  if (requestWarning !== undefined) warnings.add(requestWarning)
-  const toolCallWarning = formatSecurityWarning(
-    record(request.toolCall?._meta)[SECURITY_WARNING_META_KEY],
-  )
-  if (toolCallWarning !== undefined) warnings.add(toolCallWarning)
-  for (const option of request.options) {
-    const optionWarning = formatSecurityWarning(
-      record(option._meta)[SECURITY_WARNING_META_KEY],
-    )
-    if (optionWarning !== undefined) {
-      warnings.add(optionWarning)
-      warnedOptionIds.add(option.optionId)
+}) {
+  const [warnings, warnedOptionIds] = [new Set<string>(), new Set<string>()]
+  const add = (meta: unknown, id?: string) => {
+    const raw = c.record(meta)['agy.security.warning']
+    const o = c.record(raw)
+    const w =
+      c.text(raw) ??
+      [c.text(o.title), c.text(o.message)].filter(Boolean).join(': ')
+    if (!w) return
+    warnings.add(w)
+    if (id !== undefined) warnedOptionIds.add(id)
+  }
+  add(req._meta)
+  add(req.toolCall?._meta)
+  for (const o of req.options) add(o._meta, o.optionId)
+  if (warnings.size)
+    return {
+      description: c.truncateDetached([...warnings].join('\n')),
+      warnedOptionIds: warnedOptionIds as ReadonlySet<string>,
     }
-  }
-  if (warnings.size === 0) return undefined
-  const combined = [...warnings].join('\n')
-  return {
-    description: truncateDetached(combined, SECURITY_WARNING_MAX_CHARS),
-    warnedOptionIds,
-  }
 }
-
-/** Check whether an ACP tool call matches an exact MCP preapproval grant in config.toolPolicy. */
 export function isPreapprovedMcpTool(
-  call: { name?: unknown; title?: string | null; rawInput?: unknown },
-  policy: ProviderToolPolicy | undefined,
-  serverNames: readonly string[] = [],
-): boolean {
-  const identity = resolveMcpToolIdentity(call, serverNames)
-  return (
-    identity !== undefined &&
+  call: ToolId,
+  policy: p.ProviderToolPolicy | undefined,
+  servers: Strs = [],
+) {
+  const id = resolveMcpToolIdentity(call, servers)
+  return Boolean(
+    id &&
     policy?.preapproved.some(
-      (grant) =>
-        grant.kind === 'mcp' &&
-        grant.server === identity.server &&
-        grant.tool === identity.tool,
-    ) === true
+      (g) => g.kind === 'mcp' && g.server === id.server && g.tool === id.tool,
+    ),
   )
 }

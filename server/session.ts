@@ -1,211 +1,155 @@
-import { BrainTurnObservation } from './brain-observer.ts'
-import type { AgyUsageSource } from './usage.ts'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import {
-  type RequestPermissionRequest,
-  type RequestPermissionResponse,
-  type SessionNotification,
-  type ToolCall,
-  type NewSessionResponse,
-  type ContentBlock,
-  type McpServer,
-  type Usage,
-} from '@agentclientprotocol/sdk/unstable'
-import type {
-  ProviderLaunch,
-  ProviderEvent,
-  ProviderInput,
-  ProviderConfigChanges,
-  ProviderSessionConfig,
-  ProviderTimelineItem,
-  ProviderUsage,
-} from '@getpaseo/plugin/server/provider'
-import {
-  RequestPermissionRequestSchema,
-  extractSecurityWarning,
-  isPreapprovedMcpTool,
-  permissionKind,
-  pickPermissionOption,
-} from './permissions.ts'
-import {
-  buildElicitationResponse,
-  formatQuestionAnswersText,
-  normalizeElicitationQuestions,
-  sameNormalizedQuestions,
-  toQuestionPermissionInput,
-  type NormalizedQuestion,
-} from './questions.ts'
-import {
-  BackgroundWorkProbe,
-  captureRuntimeEpoch,
-  computeRuntimeEpoch,
-  hasActiveBackgroundWork,
-  settleBrainTurn,
-  type ForegroundAcpSegment,
-  type RuntimeEpoch,
-} from './brain.ts'
-import {
-  readInboxState,
-  readLastStepIndex,
-  readLatestStepUsage,
-  readSubagents,
-  readTranscriptRows,
-  type TranscriptReader,
-} from './brain-io.ts'
-import {
-  captureConversationStepBaseline,
-  readConversationCompactionWindow,
-  readConversationStepError,
-} from './conversation-db.ts'
-import { toolDisplayName } from './mcp.ts'
+import type * as acp from '@agentclientprotocol/sdk/unstable'
+import type * as P from '@getpaseo/plugin/server/provider'
+import * as bio from './brain-io.ts'
+import * as brain from './brain.ts'
+import * as C from './common.ts'
+import * as db from './conversation-db.ts'
 import { projectReplayHistory, type HistoryEntry } from './history.ts'
+import * as M from './mapping.ts'
+import * as perms from './permissions.ts'
+import * as pf from './preflight.ts'
+import * as Q from './questions.ts'
+import * as rt from './runtime.ts'
 import { SubagentRegistry } from './subagents.ts'
-import {
-  binaryFingerprint,
-  dataDirectory,
-  removeSessionArtifacts,
-  resolveSpawnCwd,
-} from './preflight.ts'
-import {
-  SKIP_PERMISSIONS_FLAG,
-  TransportTracker,
-  abortError,
-  closeDisposableSession,
-  createAttachableTransport,
-  hasSkipPermissionsFlag,
-  initializeAcp,
-  isLaunchCwdIndependent,
-  raceAbort,
-  standbyPoolKey,
-  type AttachableRuntime,
-  type ControlTransport,
-  type InitializedAcp,
-  type StandbyRuntimePool,
-} from './runtime.ts'
 import { connectAcp, type AcpClient } from './transport.ts'
-import {
-  definedProcessEnv,
-  formatErrorMessage,
-  record,
-  sessionIdPattern,
-  setBounded,
-} from './common.ts'
-import {
-  configState,
-  currentModelId,
-  currentNativeMode,
-  FULL_ACCESS_MODE_ID,
-  hasPositivePromptUsage,
-  stripToolSummary,
-  Timeline,
-  toolDetail,
-  promptContent,
-  contextUsage,
-  promptUsage,
-  type SessionMetadata,
-  type StepUsage,
-} from './mapping.ts'
+import type { AgyUsageSource } from './usage.ts'
 
-const childToolCallIdPattern =
-  /^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}):/i
-
-// agy advertises built-in slash commands and invocable skills in one ACP list.
-const BUILT_IN_COMMANDS = new Set([
-  'goal',
-  'compact',
-  'schedule',
-  'browser',
-  'plan',
-  'grill-me',
-  'teamwork',
-  'learn',
-  'boost',
-])
-
-// agy reports an internal executor failure as assistant text framed "\n⚠ <message>\n"
-// while still ending the turn with end_turn (seen on agy 1.5.17 to 1.5.19).
-const TRAILING_EXECUTOR_ERROR =
-  /\n⚠ ((?:agent executor error|failed to construct executor): [^\r\n]+)\n$/
-const STANDALONE_EXECUTOR_ERROR =
-  /^(?:⚠\ufe0f?\s*)?((?:agent executor error|failed to construct executor): [^\r\n]+)\n?$/
-
-export function extractSilentExecutorError(
-  segments: readonly ForegroundAcpSegment[],
-): string | undefined {
-  for (let i = segments.length - 1; i >= 0; i--) {
-    const seg = segments[i]
-    if (seg.type !== 'assistant_message') continue
-    const match =
-      TRAILING_EXECUTOR_ERROR.exec(seg.text) ??
-      STANDALONE_EXECUTOR_ERROR.exec(seg.text)
-    return match?.[1]
-  }
-  return undefined
+const CHILD_RE = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}:/i
+const BUILTIN_CMDS = new Set(
+  'goal compact schedule browser plan grill-me teamwork learn boost'.split(' '),
+)
+const EXEC_ERR_RE =
+  /(?:\n⚠ |^(?:⚠\ufe0f?\s*)?)((?:agent executor error|failed to construct executor): [^\r\n]+)\n?$/
+const BUSY_CFG = 'Wait for the current turn before changing configuration'
+const NO_RELOAD = 'agy cannot reload after interruption; reopen the session'
+const CLOSED = 'Provider connection is closed'
+const CLOSED_BEFORE_OPEN = 'Session closed before open'
+const CANCEL_PERM: acp.RequestPermissionResponse = {
+  outcome: { outcome: 'cancelled' },
 }
+const CANCEL_ELICIT = { action: 'cancel' }
+const NOOP = () => {}
+const UNDEF = () => undefined
+const TRUE = () => true
+const FALSE = () => false
 
-/** Whether a toolCallId is prefixed with a child/workflow conversation UUID distinct from root. */
-function isChildToolCallId(
-  toolCallId: string | undefined,
-  rootNativeId: string,
-): boolean {
-  if (!toolCallId || !rootNativeId) return false
-  const match = childToolCallIdPattern.exec(toolCallId)
-  return match !== null && match[1].toLowerCase() !== rootNativeId.toLowerCase()
+export const extractSilentExecutorError = (text?: string) =>
+  text ? EXEC_ERR_RE.exec(text)?.[1] : undefined
+const isChildCallId = (id: string | undefined, root: string) =>
+  !!id &&
+  !!root &&
+  CHILD_RE.test(id) &&
+  !id.toLowerCase().startsWith(`${root.toLowerCase()}:`)
+const exitedErr = (e?: Error) =>
+  new Error(
+    `ACP runtime has exited; reopen the session${e ? ` (${C.formatErrorMessage(e)})` : ''}`,
+  )
+const isUserCancel = (s?: AbortSignal) =>
+  !!s?.aborted && s.reason instanceof Error && s.reason.name === 'AbortError'
+function raceTimeout<T>(p: Promise<T>, ms: number, fb: () => T, unref = false) {
+  let t!: NodeJS.Timeout
+  const timer = new Promise<T>((r) => {
+    t = setTimeout(() => r(fb()), ms)
+    if (unref) t.unref()
+  })
+  return Promise.race([p, timer]).finally(() => clearTimeout(t))
 }
+function effectiveLaunch(
+  l: P.ProviderLaunch | undefined,
+  skip?: boolean,
+  wrap?: readonly [string, ...string[]],
+) {
+  if (!skip && !wrap?.length) return l
+  const cmd = l?.command ?? 'agy',
+    base = l?.args ?? ['acp']
+  const args =
+    skip && !base.includes(rt.SKIP_PERMISSIONS_FLAG)
+      ? [...base, rt.SKIP_PERMISSIONS_FLAG]
+      : base
+  const env = l?.env ?? C.definedProcessEnv()
+  return wrap?.length
+    ? { command: wrap[0], args: [...wrap.slice(1), cmd, ...args], env }
+    : args === base
+      ? l
+      : { command: cmd, args, env }
+}
+const kv = (o?: Record<string, string>) =>
+  Object.entries(o ?? {}).map(([name, value]) => ({ name, value }))
+const sessionParams = (cwd: string, cfg?: P.ProviderSessionConfig) => ({
+  cwd,
+  mcpServers: Object.entries(cfg?.mcpServers ?? {}).map(
+    ([name, s]): acp.McpServer =>
+      s.type === 'stdio'
+        ? { name, command: s.command, args: s.args ?? [], env: kv(s.env) }
+        : { name, type: s.type, url: s.url, headers: kv(s.headers) },
+  ),
+  ...(cfg?.systemPrompt?.trim()
+    ? { _meta: { antigravity: { systemPrompt: { append: cfg.systemPrompt } } } }
+    : {}),
+})
 
-type SessionPhase =
+type Phase =
   'buffering' | 'loading' | 'ready' | 'reloading' | 'closing' | 'silenced'
-
-interface HandledElicitation {
-  questions: NormalizedQuestion[]
+type TurnStatus = 'completed' | 'canceled' | 'failed'
+type NativeKey = 'model' | 'thought_level' | 'mode'
+type In<T extends P.ProviderInput['type']> = Extract<
+  P.ProviderInput,
+  { type: T }
+>
+type Ev<T extends P.ProviderEvent['type']> = Extract<
+  P.ProviderEvent,
+  { type: T }
+>
+type PermRes = In<'session.permission'>['response']
+type PermReq = Omit<Ev<'session.permission'>['request'], 'id'>
+type OmitSid<T> = T extends { sessionId: string } ? Omit<T, 'sessionId'> : never
+type CfgChanges = Pick<
+  P.ProviderConfigChanges,
+  'model' | 'mode' | 'thinkingOption' | 'settings'
+>
+type SessionReq = Exclude<
+  Extract<P.ProviderInput, { sessionId: string }>,
+  In<'session.open' | 'session.close'>
+>
+type Win = { native?: number; compaction?: number }
+type RpcRes =
+  { ok: true; value: acp.PromptResponse } | { ok: false; error: unknown }
+type Elicit = {
+  questions: Q.NormalizedQuestion[]
   callId?: string
   answerText: string | null
   wokeUp: boolean
   declined: boolean
 }
+const newTurn = (id: string) => ({
+  id,
+  abort: new AbortController(),
+  running: false,
+  finished: false,
+  inSettle: false,
+  gotCtx: false,
+  gotOut: false,
+  postRpc: false,
+  declinedWake: false,
+  est: undefined as number | undefined,
+  lastText: '',
+  fgText: '',
+  elicitations: [] as Elicit[],
+  denied: new Set<string>(),
+  toolCallIds: new Set<string>(),
+  fgTools: new Set<string>(),
+  rpc: null as { t: rt.ControlTransport; done: Promise<void> } | null,
+  watcher: null as brain.ForegroundWatcher | null,
+})
+type ActiveTurn = ReturnType<typeof newTurn>
 
-interface ActiveTurnState {
-  readonly id: string
-  readonly abort: AbortController
-  running: boolean
-  finished: boolean
-  inSettle: boolean
-  hadContextUsage: boolean
-  hadModelOutput: boolean
-  sawPostRpcAcp: boolean
-  estimatedTokens: number | undefined
-  handledElicitations: HandledElicitation[]
-  wakeupQuestionDeclined: boolean
-  readonly deniedToolCallIds: Set<string>
-  readonly toolCallIds: Set<string>
-  foregroundAcp: ForegroundAcpSegment[]
-  activePrompt: {
-    transport: ControlTransport
-    settled: Promise<void>
-  } | null
-  observation: BrainTurnObservation | null
-}
-
-type Open = Extract<ProviderInput, { type: 'session.open' }>
-type Prompt = Extract<ProviderInput, { type: 'session.prompt' }>
-type PermissionResponseInput = Extract<
-  ProviderInput,
-  { type: 'session.permission' }
->['response']
-type PendingPermission =
-  | {
-      type: 'acp'
-      request: RequestPermissionRequest
-      resolve: (r: RequestPermissionResponse) => void
-    }
-  | { type: 'question'; resolve: (r: PermissionResponseInput | null) => void }
-type Session = Awaited<ReturnType<typeof createSession>>
 interface SessionOptions {
   usage: AgyUsageSource
-  launch?: ProviderLaunch
+  launch?: P.ProviderLaunch
   capabilities: readonly string[]
-  emit: (event: ProviderEvent) => void
+  emit: (event: P.ProviderEvent) => void
   stallTimeoutMs?: number
   retryTimeoutMs?: number
   cancelConvergenceTimeoutMs?: number
@@ -213,2419 +157,1300 @@ interface SessionOptions {
   observationPollIntervalMs?: number
   commandWaitTimeoutMs?: number
   connectAcp?: typeof connectAcp
-  standby?: StandbyRuntimePool
-  createObservation?: (
-    ...args: ConstructorParameters<typeof BrainTurnObservation>
-  ) => BrainTurnObservation
-  createTranscriptReader?: () => TranscriptReader
-  readSubagents?: typeof readSubagents
-  hasActiveBackgroundWork?: typeof hasActiveBackgroundWork
+  createTranscriptReader?: () => bio.TranscriptReader
+  readSubagents?: typeof bio.readSubagents
+  hasActiveBackgroundWork?: typeof brain.hasActiveBackgroundWork
 }
 
-const PROMPT_DEDUPE_LIMIT = 1000
-
-function sessionRuntimeExitedError(failureError?: Error): Error {
-  return new Error(
-    failureError
-      ? `ACP runtime has exited; reopen the session (${formatErrorMessage(failureError)})`
-      : 'ACP runtime has exited; reopen the session',
-  )
-}
-
-function isUserCancelAbort(signal: AbortSignal | undefined): boolean {
-  return Boolean(
-    signal?.aborted &&
-    signal.reason instanceof Error &&
-    signal.reason.name === 'AbortError',
-  )
-}
-
-async function raceTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  onTimeout: () => T,
-): Promise<T> {
-  let timer: NodeJS.Timeout | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((resolve) => {
-        timer = setTimeout(() => resolve(onTimeout()), timeoutMs)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-function effectiveLaunch(
-  launch: ProviderLaunch | undefined,
-  skipPermissions?: boolean,
-  wrap?: readonly [string, ...string[]],
-): ProviderLaunch | undefined {
-  const hasWrap = wrap !== undefined && wrap.length > 0
-  if (!skipPermissions && !hasWrap) return launch
-  const baseCmd = launch?.command ?? 'agy'
-  const baseArgs = launch?.args ?? ['acp']
-  const innerArgs =
-    skipPermissions && !baseArgs.includes(SKIP_PERMISSIONS_FLAG)
-      ? [...baseArgs, SKIP_PERMISSIONS_FLAG]
-      : baseArgs
-  if (hasWrap) {
-    return {
-      command: wrap[0],
-      args: [...wrap.slice(1), baseCmd, ...innerArgs],
-      env: launch?.env ?? definedProcessEnv(),
-    }
-  }
-  return innerArgs === baseArgs
-    ? launch
-    : {
-        command: baseCmd,
-        args: innerArgs,
-        env: launch?.env ?? definedProcessEnv(),
-      }
-}
-
-function sessionParams(cwd: string, config?: ProviderSessionConfig) {
-  return {
-    cwd,
-    mcpServers: config ? mcpServers(config) : [],
-    ...(config?.systemPrompt?.trim()
-      ? {
-          _meta: {
-            antigravity: {
-              systemPrompt: { append: config.systemPrompt },
-            },
-          },
-        }
-      : {}),
-  }
-}
-
-/** Error whose `request.failed` event was already emitted before cleanup closed the session. */
 export class ReportedRequestError extends Error {
   override readonly cause: unknown
   constructor(cause: unknown) {
-    super(formatErrorMessage(cause))
+    super(C.formatErrorMessage(cause))
     this.name = 'ReportedRequestError'
     this.cause = cause
-  }
-}
-
-/** Own native runtimes, session identities and their cancellation across a provider connection. */
-export class SessionManager {
-  private sessions = new Map<string, Session>()
-  private opening = new Map<
-    string,
-    { promise: Promise<Session>; abort: AbortController }
-  >()
-  private transports = new TransportTracker()
-  private closed = false
-  private closeController = new AbortController()
-  private options: SessionOptions
-  constructor(options: SessionOptions) {
-    this.options = options
-  }
-
-  async start(
-    id: string,
-    cwd: string,
-    config?: ProviderSessionConfig,
-    startOptions?: { allowMissingCwd?: boolean },
-    signal?: AbortSignal,
-  ) {
-    if (this.closed) throw new Error('Provider connection is closed')
-    return createSession(
-      id,
-      cwd,
-      config,
-      this.options,
-      this.transports,
-      startOptions,
-      signal
-        ? AbortSignal.any([this.closeController.signal, signal])
-        : this.closeController.signal,
-    )
-  }
-
-  private async open(input: Open) {
-    const { emit, capabilities } = this.options
-    if (this.sessions.has(input.sessionId) || this.opening.has(input.sessionId))
-      throw new Error('Session already open')
-    const openAbort = new AbortController()
-    const starting = this.start(
-      input.sessionId,
-      input.config.cwd,
-      input.config,
-      {
-        allowMissingCwd: Boolean(input.persistence),
-      },
-      openAbort.signal,
-    )
-    this.opening.set(input.sessionId, { promise: starting, abort: openAbort })
-    try {
-      const session = await starting
-      if (this.closed || openAbort.signal.aborted || session.isClosing()) {
-        await session.close().catch(() => undefined)
-        throw new Error(
-          this.closed
-            ? 'Provider connection is closed'
-            : 'Session closed before open',
-        )
-      }
-      this.sessions.set(input.sessionId, session)
-      try {
-        const data = record(input.persistence?.data)
-        if (
-          input.persistence &&
-          (input.persistence.version !== 1 ||
-            typeof data.sessionId !== 'string')
-        )
-          throw new Error('Invalid agy persistence handle')
-        const params = sessionParams(input.config.cwd, input.config)
-        session.state.persisted = Boolean(input.persistence)
-        session.state.replayHistory = input.history === 'replay'
-        if (input.persistence) {
-          const canResume =
-            input.history === 'skip' &&
-            Boolean(
-              session.initialized.agentCapabilities?.sessionCapabilities
-                ?.resume,
-            )
-          if (!canResume && !session.initialized.agentCapabilities?.loadSession)
-            throw new Error('agy does not support session/load')
-          session.state.nativeId = data.sessionId as string
-          session.state.metadata = {
-            ...(await session.transport.request(
-              canResume
-                ? session.transport.rpc.resumeSession({
-                    ...params,
-                    sessionId: session.state.nativeId,
-                  })
-                : session.transport.rpc.loadSession({
-                    ...params,
-                    sessionId: session.state.nativeId,
-                  }),
-              canResume ? undefined : { idleTimeoutMs: 30_000 },
-            )),
-            sessionId: session.state.nativeId,
-          }
-        } else {
-          session.state.metadata = await session.transport.request(
-            session.transport.rpc.newSession(params),
-          )
-          session.state.nativeId = session.state.metadata.sessionId
-        }
-        session.state.metadata.models = session.transport.models
-        const dir = this.options.usage.remember(
-          this.options.launch,
-          input.config.env,
-          session.spawnCwd,
-        )
-        if (session.transport.tier?.name)
-          this.options.usage.rememberTier(dir, session.transport.tier.name)
-        await session.drain()
-        if (this.closed || session.isUnavailable())
-          throw (
-            session.state.failureError ??
-            new Error('Session closed before open')
-          )
-        session.state.opened = true
-        emit({
-          type: 'session.opened',
-          sessionId: input.sessionId,
-          requestId: input.requestId,
-          cwd: input.config.cwd,
-          restoration: 'core',
-          capabilities,
-          ...(input.config.title ? { title: input.config.title } : {}),
-          ...(input.config.persist !== false
-            ? {
-                persistence: {
-                  version: 1,
-                  data: { sessionId: session.state.nativeId },
-                },
-              }
-            : {}),
-        })
-        await session.subagents.refreshSubagents()
-        let persistedEstimatedTokens: number | undefined
-        if (input.persistence) {
-          const persistedModel = currentModelId(session.state.metadata)
-          persistedEstimatedTokens = (
-            await session.refreshCompactionWindow({
-              allowExisting: true,
-              model: persistedModel,
-            })
-          )?.estimatedTokens
-        }
-        await session.flush()
-        if (input.persistence) {
-          if (session.state.replayHistory) {
-            await session.replayTools()
-          } else {
-            await session.updateRuntimeEpoch()
-            session.state.lastKnownStepIndex = Math.max(
-              session.state.lastKnownStepIndex,
-              session.state.runtimeEpoch?.afterStepIndex ?? -1,
-            )
-          }
-        }
-        await configureSession(
-          session,
-          input.config,
-          input.persistence ? 'restore' : 'open',
-        )
-        await session.drain()
-        if (input.persistence)
-          await session.restoreUsage(persistedEstimatedTokens)
-        if (!session.state.commandsReceived && !session.isUnavailable()) {
-          await session.waitForCommands()
-        }
-        if (this.closed || session.isUnavailable())
-          throw (
-            session.state.failureError ??
-            new Error('Session closed before ready')
-          )
-        session.state.phase = 'ready'
-        session.flushDeferredUsage()
-        emit({
-          type: 'session.ready',
-          sessionId: input.sessionId,
-          requestId: input.requestId,
-        })
-        if (input.persistence && !this.closed) {
-          session.replenishStandby()
-        }
-      } catch (error) {
-        const wasOpened = session.state.opened
-        const closedExternally = session.state.closedEmitted
-        this.sessions.delete(input.sessionId)
-        await session.close()
-        if (wasOpened && !closedExternally && !session.state.closedEmitted) {
-          // Reject the open request before session.closed so Paseo surfaces the real error
-          // instead of replacing it with a generic "Provider session <id> closed".
-          emit({
-            type: 'request.failed',
-            requestId: input.requestId,
-            error: { message: formatErrorMessage(error) },
-          })
-          session.state.closedEmitted = true
-          emit({ type: 'session.closed', sessionId: input.sessionId })
-          throw new ReportedRequestError(error)
-        }
-        throw error
-      }
-    } finally {
-      this.opening.delete(input.sessionId)
-    }
-  }
-
-  async handle(input: ProviderInput) {
-    const { emit } = this.options
-    if (input.type === 'session.open') return this.open(input)
-    if (!('sessionId' in input))
-      throw new Error(`Unsupported operation: ${input.type}`)
-    if (input.type === 'session.close') {
-      const existing = this.sessions.get(input.sessionId)
-      const pending = existing ? undefined : this.opening.get(input.sessionId)
-      if (!existing && !pending) throw new Error('Session is not open')
-      pending?.abort.abort(new Error('Session closed before open'))
-      const session =
-        existing ?? (await pending!.promise.catch(() => undefined))
-      if (session) {
-        const wasOpened = session.state.opened
-        await session.close()
-        this.sessions.delete(session.id)
-        if (wasOpened && !session.state.closedEmitted) {
-          session.state.closedEmitted = true
-          emit({ type: 'session.closed', sessionId: session.id })
-        }
-      }
-      emit({ type: 'request.completed', requestId: input.requestId })
-      return
-    }
-    const session = this.sessions.get(input.sessionId)
-    if (!session) throw new Error('Session is not open')
-    if (input.type === 'session.prompt')
-      return promptSession(session, input, emit)
-    if (input.type === 'session.permission') {
-      const permission = session.permissions.get(input.permissionId)
-      if (!permission) throw new Error('Permission is no longer pending')
-      session.permissions.delete(input.permissionId)
-      if (permission.type === 'acp') {
-        const option = pickPermissionOption(
-          permission.request.options,
-          input.response.behavior,
-          input.response.selectedActionId,
-        )
-        if (
-          (!option || option.kind.startsWith('reject')) &&
-          !isChildToolCallId(
-            permission.request.toolCall.toolCallId,
-            session.state.nativeId,
-          )
-        ) {
-          session.state.activeTurn?.deniedToolCallIds.add(
-            permission.request.toolCall.toolCallId,
-          )
-        }
-        permission.resolve({
-          outcome: option
-            ? { outcome: 'selected', optionId: option.optionId }
-            : { outcome: 'cancelled' },
-        })
-      } else {
-        permission.resolve(input.response)
-      }
-      emit({
-        type: 'session.permission_resolved',
-        sessionId: session.id,
-        permissionId: input.permissionId,
-      })
-      if (input.response.behavior === 'deny' && input.response.interrupt)
-        await session.interrupt()
-      return
-    }
-    if (input.type === 'session.configure') {
-      session.assertAlive()
-      if (!session.isReady()) throw new Error('Session is not ready')
-      if (session.state.activeTurn)
-        throw new Error(
-          'Wait for the current turn before changing configuration',
-        )
-      await session.runControl(async () => {
-        if (session.state.activeTurn?.running)
-          throw new Error(
-            'Wait for the current turn before changing configuration',
-          )
-        await configureSession(session, input.changes)
-      })
-    } else if (input.type === 'session.interrupt') {
-      await session.interrupt()
-    } else if (input.type === 'session.can_stop_runtime') {
-      emit({
-        type: input.type,
-        requestId: input.requestId,
-        sessionId: session.id,
-        canStop: await session.canStop(),
-      })
-      return
-    } else throw new Error(`Unsupported operation: ${input.type}`)
-    emit({ type: 'request.completed', requestId: input.requestId })
-  }
-
-  async close() {
-    this.closed = true
-    this.closeController.abort(new Error('Provider connection is closed'))
-    const pendingOpens = await Promise.all(
-      [...this.opening.values()].map(({ promise }) =>
-        promise.catch(() => undefined),
-      ),
-    )
-    for (const s of pendingOpens) {
-      if (s) this.sessions.set(s.id, s)
-    }
-    await Promise.all([...this.sessions.values()].map((s) => s.close()))
-    await this.transports.closeAll()
-    this.sessions.clear()
   }
 }
 
 async function createSession(
   id: string,
   cwd: string,
-  config: ProviderSessionConfig | undefined,
-  options: SessionOptions,
-  transports: TransportTracker,
-  startOptions?: { allowMissingCwd?: boolean },
+  config: P.ProviderSessionConfig | undefined,
+  opts: SessionOptions,
+  transports: rt.TransportTracker,
+  allowMissingCwd?: boolean,
   closeSignal?: AbortSignal,
 ) {
-  const assertManagerOpen = () => {
-    if (closeSignal?.aborted) throw abortError(closeSignal)
-  }
-  assertManagerOpen()
-  const { launch, capabilities, emit } = options
-  const spawnCwd = await resolveSpawnCwd(cwd, launch, {
+  if (closeSignal?.aborted) throw rt.abortError(closeSignal)
+  const spawnCwd = await pf.resolveSpawnCwd(cwd, opts.launch, {
     env: config?.env,
-    allowMissingCwd: startOptions?.allowMissingCwd,
+    allowMissingCwd,
   })
-  assertManagerOpen()
-  const permissions = new Map<string, PendingPermission>()
-  const mcpServerNames = Object.keys(config?.mcpServers ?? {})
-  const timeline = new Timeline(id, mcpServerNames)
-  const appData = dataDirectory(launch, config?.env, spawnCwd)
+  if (closeSignal?.aborted) throw rt.abortError(closeSignal)
+  const mcpServers = Object.keys(config?.mcpServers ?? {})
+  const timeline = new M.Timeline(id, mcpServers)
+  const appData = pf.dataDirectory(opts.launch, config?.env, spawnCwd)
   const brainRoot = join(appData, 'brain')
-  const state = {
+  const permsMap = new Map<string, (res: PermRes | null) => void>()
+  const buffered: acp.SessionNotification[] = []
+  const replayToolIds = new Set<string>()
+  const prompts = new Map<string, true>()
+  const winMap = new Map<string | undefined, Win>()
+  const st = {
     nativeId: '',
-    phase: 'buffering' as SessionPhase,
-    opened: false,
-    persisted: false,
-    replayHistory: true,
-    closedEmitted: false,
-    commandsReceived: false,
-    skipPermissions: config?.mode === FULL_ACCESS_MODE_ID,
     lastKnownStepIndex: -1,
-    activeTurn: null as ActiveTurnState | null,
-    interrupting: null as Promise<void> | null,
-    runtimeEpoch: undefined as RuntimeEpoch | undefined,
-    failureError: undefined as Error | undefined,
-    metadata: { sessionId: '' } as NewSessionResponse & SessionMetadata,
-    prompts: new Map<string, true>(),
-    hasPrompted: false,
+    activeTurn: null as ActiveTurn | null,
+    metadata: { sessionId: '' } as acp.NewSessionResponse & M.SessionMetadata,
   }
-  const isClosing = () =>
-    state.phase === 'closing' || state.phase === 'silenced'
-  const isUnavailable = () => isClosing() || state.failureError !== undefined
-  const isLoading = () =>
-    state.phase === 'buffering' ||
-    state.phase === 'loading' ||
-    state.phase === 'reloading'
-  const isReady = () => state.phase === 'ready' || state.phase === 'reloading'
-  const isReloading = () => state.phase === 'reloading'
-  const isSuppressingReplay = () =>
-    state.phase === 'reloading' ||
-    ((state.phase === 'buffering' || state.phase === 'loading') &&
-      !state.replayHistory)
-  const buffered: SessionNotification[] = []
-  let collectingHistory = true
-  const acpHistory: HistoryEntry[] = []
-  const replayToolCallIds = new Set<string>()
-  const acpToolResults = new Map<
-    string,
-    { rawOutput: boolean; content: boolean }
-  >()
-  const acpToolSnapshots = new Map<string, Readonly<ToolCall>>()
-  const isCollectingReplay = () =>
-    state.phase === 'loading' &&
-    state.persisted &&
-    state.replayHistory &&
-    collectingHistory
-  function acpResultProvided(callId: string): boolean {
-    const result = acpToolResults.get(callId)
-    return result?.rawOutput === true || result?.content === true
+  let phase: Phase = 'buffering'
+  let persisted = false
+  let replayHistory = true
+  let deferredUsage = false
+  let skipPerms = config?.mode === M.FULL_ACCESS_MODE_ID
+  let transportGen = 0
+  let controlActive = 0
+  let sqlGenIdx = -1
+  let acpHistory: HistoryEntry[] | null = null
+  let interrupting: Promise<void> | null = null
+  let cmdWaiter: (() => void) | null = null
+  let runtimeEpoch: brain.RuntimeEpoch | undefined
+  let failure: Error | undefined
+  let emittedCmds: string | undefined
+  let closing: Promise<void> | undefined
+  let notifLane = Promise.resolve()
+  let controlLane = Promise.resolve()
+  let usage: P.ProviderUsage = {}
+  let transport!: rt.ControlTransport
+  let initialized!: rt.InitializedAcp
+
+  const emit = (e: OmitSid<P.ProviderEvent>) =>
+    opts.emit({ ...e, sessionId: id } as P.ProviderEvent)
+  const emitTimeline = (item: P.ProviderTimelineItem, ts?: string) =>
+    emit({ type: 'timeline.item', item, ...(ts ? { timestamp: ts } : {}) })
+  const isClosing = () => phase === 'closing' || phase === 'silenced'
+  const unavail = () => isClosing() || !!failure
+  const isLoading = () => phase !== 'ready' && !isClosing()
+  const isReady = () => phase === 'ready' || phase === 'reloading'
+  const canEmit = () => api.opened && phase !== 'silenced'
+  const suppressing = () =>
+    phase === 'reloading' || (isLoading() && !replayHistory)
+  const modelId = () => M.currentModelId(st.metadata)
+  const cfgState = (m = st.metadata) => M.configState(m)
+  const wakeCmds = () => (cmdWaiter?.(), (cmdWaiter = null))
+  const assertAlive = (strict = true) => {
+    if (isClosing()) {
+      if (strict) throw new Error('Session is closing')
+      return false
+    }
+    if (failure) throw exitedErr(failure)
+    return true
+  }
+  const assertReady = () => {
+    assertAlive()
+    if (!isReady()) throw new Error('Session is not ready')
+  }
+  const recordStep = (i: number, ok?: boolean) =>
+    (st.lastKnownStepIndex = ok ? i : Math.max(st.lastKnownStepIndex, i))
+  const enqueueNotif = (n: acp.SessionNotification) =>
+    (notifLane = notifLane.then(() => onUpdate(n)).catch(NOOP))
+  const drain = async () => (
+    await new Promise((r) => setTimeout(r, 0)),
+    await notifLane
+  )
+  const runControl = <T>(
+    fn: (defer: (bg: Promise<void>) => void) => Promise<T>,
+  ) => {
+    controlActive++
+    let bg: Promise<void> | undefined
+    const run = () => fn((p) => (void p.catch(NOOP), (bg = p)))
+    const fg = controlLane.then(run, run),
+      done = () => void controlActive--
+    const tail = () => (bg ? bg.then(done, done) : done())
+    const settled = (controlLane = fg.then(tail, tail))
+    return fg.finally(() => (bg ? undefined : settled))
   }
   const subagents = new SubagentRegistry({
     sessionId: id,
     cwd,
     brainRoot,
-    capabilities,
-    emit,
-    getNativeId: () => state.nativeId,
-    isParentTurnActive: () => state.activeTurn?.running === true,
+    capabilities: opts.capabilities,
+    emit: opts.emit,
+    getNativeId: () => st.nativeId,
+    isParentTurnActive: () => st.activeTurn?.running === true,
     isLoading,
-    isSuppressingReplay,
-    isUnavailable,
-    retryTimeoutMs: options.retryTimeoutMs,
-    mcpServerNames,
-    readSubagents: options.readSubagents,
-    createTranscriptReader: options.createTranscriptReader,
+    isSuppressingReplay: suppressing,
+    isUnavailable: unavail,
+    retryTimeoutMs: opts.retryTimeoutMs,
+    mcpServerNames: mcpServers,
+    readSubagents: opts.readSubagents,
+    createTranscriptReader: opts.createTranscriptReader,
   })
-  let notificationLane = Promise.resolve()
-  function enqueueNotification(fn: () => Promise<void>): Promise<void> {
-    notificationLane = notificationLane.then(fn, fn).catch(() => undefined)
-    return notificationLane
-  }
-  let controlLane = Promise.resolve()
-  let controlActive = 0
-  function runControl<T>(
-    fn: (defer: (bg: Promise<void>) => void) => Promise<T>,
-  ): Promise<T> {
-    controlActive++
-    let trailing: Promise<void> | undefined
-    const fg = controlLane.then(
-      () =>
-        fn((bg) => {
-          trailing = bg
-        }),
-      () =>
-        fn((bg) => {
-          trailing = bg
-        }),
-    )
-    const finish = () => {
-      controlActive--
-    }
-    const settled = fg.then(
-      () => (trailing ? trailing.then(finish, finish) : finish()),
-      () => (trailing ? trailing.then(finish, finish) : finish()),
-    )
-    controlLane = settled
-    return fg.finally(() => (trailing ? undefined : settled))
-  }
-  const runtimeExitedError = () => sessionRuntimeExitedError(state.failureError)
-  const assertAlive = () => {
-    if (isClosing()) throw new Error('Session is closing')
-    if (state.failureError) throw runtimeExitedError()
-  }
-  const nativeWindowSizes = new Map<string | undefined, number>()
-  const compactionWindowSizes = new Map<string | undefined, number>()
-  let sqlGenIdx = -1
-  function activeModelWindow(): number | undefined {
-    const model = currentModelId(state.metadata)
-    return compactionWindowSizes.get(model) ?? nativeWindowSizes.get(model)
-  }
-  function withActiveWindow(next: ProviderUsage): ProviderUsage {
+  const setWin = (m: string | undefined, p: Win) =>
+    C.setBounded(winMap, m, { ...winMap.get(m), ...p }, 100)
+  const withWin = (next: P.ProviderUsage): P.ProviderUsage => {
     if (next.contextWindowUsedTokens === undefined) return next
-    const maxTokens = activeModelWindow()
-    if (maxTokens !== undefined)
-      return { ...next, contextWindowMaxTokens: maxTokens }
-    if (next.contextWindowMaxTokens === undefined) return next
-    const cleaned = { ...next }
-    delete cleaned.contextWindowMaxTokens
-    return cleaned
+    const e = winMap.get(modelId()),
+      max = e?.compaction ?? e?.native
+    if (max !== undefined) return { ...next, contextWindowMaxTokens: max }
+    const { contextWindowMaxTokens: _, ...rest } = next
+    return rest
   }
-  async function refreshCompactionWindow(options?: {
-    allowExisting?: boolean
-    model?: string
-  }): Promise<{ maxTokens?: number; estimatedTokens?: number } | undefined> {
-    const snapshot = await readConversationCompactionWindow(
-      brainRoot,
-      state.nativeId,
-      options?.allowExisting ? -1 : sqlGenIdx,
-    ).catch((error) => {
-      if (error instanceof Error && error.name === 'BrainEscapeError')
-        throw error
-      return undefined
-    })
-    if (!snapshot) return undefined
-    sqlGenIdx = Math.max(sqlGenIdx, snapshot.genIdx)
-    if (snapshot.estimatedTokens !== undefined && state.activeTurn) {
-      state.activeTurn.estimatedTokens = snapshot.estimatedTokens
-    }
-    if (snapshot.maxTokens !== undefined) {
-      const targetModel =
-        options && 'model' in options
-          ? options.model
-          : currentModelId(state.metadata)
-      setBounded(compactionWindowSizes, targetModel, snapshot.maxTokens, 100)
-    }
-    return {
-      maxTokens: snapshot.maxTokens,
-      estimatedTokens: snapshot.estimatedTokens,
-    }
-  }
-  function syncModelContextWindow() {
-    const prevMax = usage.contextWindowMaxTokens
-    usage = withActiveWindow(usage)
-    if (
-      state.opened &&
-      !isUnavailable() &&
-      usage.contextWindowUsedTokens !== undefined &&
-      usage.contextWindowMaxTokens !== prevMax
-    ) {
-      if (isReady()) publishUsage({})
-      else deferredUsage = true
-    }
-  }
-  let usage: ProviderUsage = {}
-  let deferredUsage = false
-  let emittedCommands: string | undefined
-  let commandWaiter: (() => void) | null = null
-  let closing: Promise<void> | undefined
-  function resolveCommands() {
-    commandWaiter?.()
-    commandWaiter = null
-  }
-  async function waitForCommands(
-    timeoutMs = options.commandWaitTimeoutMs ?? 1000,
-  ) {
-    if (state.commandsReceived || isUnavailable()) return
-    let timer: NodeJS.Timeout | undefined
-    try {
-      await new Promise<void>((resolve) => {
-        commandWaiter = resolve
-        timer = setTimeout(resolve, timeoutMs)
-        timer.unref()
+  const readWin = async (o?: { allowExisting?: boolean; model?: string }) => {
+    const snap = await db
+      .readConversationCompactionWindow(
+        brainRoot,
+        st.nativeId,
+        o?.allowExisting ? -1 : sqlGenIdx,
+      )
+      .catch((e) => {
+        if (e instanceof Error && e.name === 'BrainEscapeError') throw e
       })
-      await drain()
-    } finally {
-      clearTimeout(timer)
-      commandWaiter = null
-    }
+    if (!snap) return
+    sqlGenIdx = Math.max(sqlGenIdx, snap.genIdx)
+    if (snap.estimatedTokens !== undefined && st.activeTurn)
+      st.activeTurn.est = snap.estimatedTokens
+    if (snap.maxTokens !== undefined)
+      setWin(o && 'model' in o ? o.model : modelId(), {
+        compaction: snap.maxTokens,
+      })
+    return snap
   }
-  async function drain() {
-    // ACP dispatches notifications asynchronously relative to response resolution.
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    await notificationLane
-  }
-  function publishUsage(next: ProviderUsage) {
-    if (!state.opened || state.phase === 'silenced') return
-    usage = withActiveWindow({ ...usage, ...next })
+  const publishUsage = (next: P.ProviderUsage) => {
+    if (!canEmit()) return
+    usage = withWin({ ...usage, ...next })
     deferredUsage = false
-    emit({
-      type: 'session.usage',
-      sessionId: id,
-      turnId: state.activeTurn?.id,
-      usage,
-    })
+    emit({ type: 'session.usage', turnId: st.activeTurn?.id, usage })
   }
-  function flushDeferredUsage() {
-    if (!deferredUsage || !state.opened || state.phase === 'silenced') return
-    deferredUsage = false
-    emit({
-      type: 'session.usage',
-      sessionId: id,
-      turnId: state.activeTurn?.id,
-      usage,
-    })
-  }
-  function terminalize(
-    status: 'completed' | 'canceled' | 'failed',
-    error?: string,
-  ) {
-    if (state.phase === 'silenced') return
-    for (const item of timeline.terminalize(
-      status,
-      error,
-      state.activeTurn?.deniedToolCallIds,
-    )) {
-      emit({ type: 'timeline.item', sessionId: id, item })
-    }
-  }
-  function finishTurnOnce(
-    turnId: string,
-    status: 'completed' | 'canceled' | 'failed',
-    error?: string,
-    beforeEmit?: () => void,
-  ) {
-    const turn = state.activeTurn
+  const syncWindow = () => {
+    const prev = usage.contextWindowMaxTokens
+    usage = withWin(usage)
     if (
-      !turn ||
-      turn.id !== turnId ||
-      turn.finished ||
-      state.phase === 'silenced'
+      !api.opened ||
+      unavail() ||
+      usage.contextWindowUsedTokens === undefined ||
+      usage.contextWindowMaxTokens === prev
     )
       return
-    turn.finished = true
-    terminalize(status, error)
-    beforeEmit?.()
+    if (isReady()) publishUsage({})
+    else deferredUsage = true
+  }
+  const pubStep = (u: M.StepUsage) => {
+    const n = M.stepContextTokens(u)
+    return n > 0 ? (publishUsage({ contextWindowUsedTokens: n }), true) : false
+  }
+  const pubCfg = () =>
+    api.opened &&
+    !unavail() &&
+    emit({ type: 'session.config', config: cfgState() })
+  const terminalize = (s: TurnStatus, err?: string) =>
+    phase !== 'silenced' &&
+    timeline
+      .terminalize(s, err, st.activeTurn?.denied)
+      .forEach((it) => emitTimeline(it))
+  const finishTurn = (
+    turnId: string,
+    state: TurnStatus,
+    err?: string,
+    before?: () => void,
+  ) => {
+    const t = st.activeTurn
+    if (!t || t.id !== turnId || t.finished || phase === 'silenced') return
+    t.finished = true
+    terminalize(state, err)
+    before?.()
     emit({
       type: 'session.turn',
-      sessionId: id,
       turnId,
-      state: status,
-      ...(status === 'failed' && error ? { error: { message: error } } : {}),
+      state,
+      ...(state === 'failed' && err ? { error: { message: err } } : {}),
     })
   }
-  function emitItem(
-    item: ProviderTimelineItem,
-    timestamp?: string,
-    toolResult?: { rawOutput: unknown },
-  ) {
-    if (state.phase === 'silenced') return
-    if (item.type === 'tool_call' && toolResult)
-      item = timeline.recoverToolResult(item, toolResult.rawOutput)
+  const emitItem = (
+    item: P.ProviderTimelineItem,
+    ts?: string,
+    res?: { rawOutput: unknown },
+  ) => {
+    if (phase === 'silenced') return
+    if (item.type === 'tool_call' && res)
+      item = timeline.recoverToolResult(item, res.rawOutput)
     timeline.track(item)
-    subagents.linkSubsession(id, state.nativeId, item)
-    emit({
-      type: 'timeline.item',
-      sessionId: id,
-      item,
-      ...(timestamp ? { timestamp } : {}),
-    })
+    subagents.linkSubsession(id, st.nativeId, item)
+    emitTimeline(item, ts)
   }
-  /** Link child sessions and publish an item the timeline already tracks. */
-  function publishItem(item: ProviderTimelineItem, timestamp?: string) {
-    if (state.phase === 'silenced' || isSuppressingReplay()) return
-    subagents.linkSubsession(id, state.nativeId, item)
-    emit({
-      type: 'timeline.item',
-      sessionId: id,
-      item,
-      ...(timestamp ? { timestamp } : {}),
-    })
+  const markDenied = (cid: string) =>
+    !isChildCallId(cid, st.nativeId) && st.activeTurn?.denied.add(cid)
+  const selectPerm = (
+    req: acp.RequestPermissionRequest,
+    behavior: 'allow' | 'deny',
+    actionId?: string,
+  ): acp.RequestPermissionResponse => {
+    const opt = perms.pickPermissionOption(req.options, behavior, actionId)
+    if (!opt || opt.kind.startsWith('reject'))
+      markDenied(req.toolCall.toolCallId)
+    return opt
+      ? { outcome: { outcome: 'selected', optionId: opt.optionId } }
+      : CANCEL_PERM
   }
-  async function update(
-    notification: SessionNotification,
-    foreground = !(state.activeTurn?.inSettle ?? false),
-  ) {
-    if (isUnavailable()) return
-    if (state.nativeId && notification.sessionId !== state.nativeId) return
-    if (state.phase === 'buffering') {
-      buffered.push(notification)
-      return
+  const canPrompt = (sid: unknown) =>
+    st.nativeId &&
+    (typeof sid !== 'string' || sid === st.nativeId) &&
+    !suppressing() &&
+    !unavail()
+      ? st.activeTurn
+      : null
+  const askUser = <T>(req: PermReq, finish: (res: PermRes | null) => T) =>
+    new Promise<T>((resolve) => {
+      const pid = randomUUID()
+      permsMap.set(pid, (r) => resolve(finish(r)))
+      emit({ type: 'session.permission', request: { id: pid, ...req } })
+    })
+  const cancelPerms = () => {
+    for (const [permissionId, done] of [...permsMap]) {
+      ;(permsMap.delete(permissionId), done(null))
+      if (canEmit()) emit({ type: 'session.permission_resolved', permissionId })
     }
-    if (notification.sessionId !== state.nativeId) return
-    const u = notification.update
-    if (u.sessionUpdate === 'config_option_update') {
-      const prevModel = currentModelId(state.metadata)
-      state.metadata.configOptions = u.configOptions
-      if (isReloading()) return
-      if (currentNativeMode(state.metadata) === 'plan')
-        state.metadata.fullAccess = false
-      const nextModel = currentModelId(state.metadata)
-      if (!isLoading() && nextModel !== prevModel) {
-        await refreshCompactionWindow({ model: prevModel }).catch(
-          () => undefined,
-        )
-        if (isUnavailable()) return
-        syncModelContextWindow()
+  }
+  const resolvePerm = async (permissionId: string, response: PermRes) => {
+    const done = permsMap.get(permissionId)
+    if (!done) throw new Error('Permission is no longer pending')
+    ;(permsMap.delete(permissionId), done(response))
+    emit({ type: 'session.permission_resolved', permissionId })
+    if (response.behavior === 'deny' && response.interrupt) await interrupt()
+  }
+  async function onUpdate(n: acp.SessionNotification) {
+    const { nativeId, activeTurn: turn, metadata } = st
+    if (unavail() || (nativeId && n.sessionId !== nativeId)) return
+    if (phase === 'buffering') return void buffered.push(n)
+    if (n.sessionId !== nativeId) return
+    const u = n.update,
+      kind = u.sessionUpdate
+    if (kind === 'config_option_update') {
+      const prev = modelId()
+      metadata.configOptions = u.configOptions
+      if (phase === 'reloading') return
+      if (M.currentNativeMode(metadata) === 'plan') metadata.fullAccess = false
+      if (!isLoading() && modelId() !== prev) {
+        await readWin({ model: prev }).catch(NOOP)
+        if (unavail()) return
+        syncWindow()
       }
-      publishConfig()
-    } else if (u.sessionUpdate === 'available_commands_update') {
-      const next = u.availableCommands.map((c) => ({
-        name: c.name,
-        description: c.description,
-        argumentHint: c.input?.hint,
-        kind: BUILT_IN_COMMANDS.has(c.name)
-          ? ('command' as const)
-          : ('skill' as const),
-      }))
-      const serialized = JSON.stringify(next)
-      if (
-        state.opened &&
-        state.phase !== 'silenced' &&
-        serialized !== emittedCommands
-      ) {
-        emittedCommands = serialized
-        emit({
-          type: 'session.commands',
-          sessionId: id,
-          commands: next,
-        })
-      }
-      state.commandsReceived = true
-      resolveCommands()
-    } else if (u.sessionUpdate === 'usage_update') {
-      const next = contextUsage(u)
+      return void pubCfg()
+    }
+    if (kind === 'available_commands_update') {
+      const commands: Ev<'session.commands'>['commands'] =
+        u.availableCommands.map((c) => ({
+          name: c.name,
+          description: c.description,
+          argumentHint: c.input?.hint,
+          kind: BUILTIN_CMDS.has(c.name) ? 'command' : 'skill',
+        }))
+      const s = JSON.stringify(commands)
+      if (canEmit() && s !== emittedCmds)
+        ((emittedCmds = s), emit({ type: 'session.commands', commands }))
+      return void wakeCmds()
+    }
+    if (kind === 'usage_update') {
+      if (turn?.inSettle) turn.postRpc = true
+      const next = M.contextUsage(u)
       if (!next) return
-      const turn = state.activeTurn
-      if (!isLoading() && turn && !foreground) turn.sawPostRpcAcp = true
-      const model = currentModelId(state.metadata)
-      setBounded(nativeWindowSizes, model, u.size, 100)
-      // agy writes server-issued max_context_tokens to SQLite before/as steps emit usage_update;
-      // readConversationCompactionWindow is O(1) stat-cached on .db/.db-wal, so refreshing on every
-      // live usage_update picks up mid-turn/TUI AGY_CLI_AUTO_COMPACT_OVERRIDE or Orchestrator switches.
-      if (!isLoading() && state.nativeId) {
-        await refreshCompactionWindow({ model }).catch(() => undefined)
-        if (isUnavailable()) return
+      const model = modelId()
+      setWin(model, { native: u.size })
+      if (!isLoading() && nativeId) {
+        await readWin({ model }).catch(NOOP)
+        if (unavail()) return
       }
-      if (!isSuppressingReplay()) {
-        if (turn) turn.hadContextUsage = true
-        publishUsage(next)
-      } else if (!isReady()) {
-        usage = withActiveWindow({ ...usage, ...next })
-        deferredUsage = true
-      }
-    } else {
-      if (isSuppressingReplay()) return
-      const turn = state.activeTurn
-      if (u.sessionUpdate === 'user_message_chunk' && !isLoading()) {
-        if (turn) {
-          turn.toolCallIds.clear()
-          turn.foregroundAcp = []
-        }
-        timeline.boundary()
-        return
-      }
-      // 1.5.16+ forwards child/workflow tool updates on the root session prefixed
-      // with `<childConvUUID>:<origCallId>`; SubagentRegistry Brain watchers render children.
-      if (
-        (u.sessionUpdate === 'tool_call' ||
-          u.sessionUpdate === 'tool_call_update') &&
-        isChildToolCallId(u.toolCallId, state.nativeId)
-      )
-        return
-      if (
-        !isLoading() &&
-        turn &&
-        !foreground &&
-        (u.sessionUpdate === 'agent_message_chunk' ||
-          u.sessionUpdate === 'agent_thought_chunk' ||
-          u.sessionUpdate === 'tool_call' ||
-          u.sessionUpdate === 'tool_call_update')
-      )
-        turn.sawPostRpcAcp = true
-      const isNewToolCall =
-        u.sessionUpdate === 'tool_call' &&
-        (turn
-          ? !turn.toolCallIds.has(u.toolCallId)
-          : isCollectingReplay() && !replayToolCallIds.has(u.toolCallId))
-      if (isNewToolCall) {
-        if (turn) turn.toolCallIds.add(u.toolCallId)
-        else replayToolCallIds.add(u.toolCallId)
-      }
-      if (!isLoading() && turn && foreground) {
-        if (
-          (u.sessionUpdate === 'agent_message_chunk' ||
-            u.sessionUpdate === 'agent_thought_chunk') &&
-          u.content.type === 'text' &&
-          u.content.text.length > 0
-        ) {
-          const segType =
-            u.sessionUpdate === 'agent_message_chunk'
-              ? 'assistant_message'
-              : 'reasoning'
-          const last = turn.foregroundAcp[turn.foregroundAcp.length - 1]
-          if (last && last.type === segType) last.text += u.content.text
-          else
-            turn.foregroundAcp.push({
-              type: segType,
-              text: u.content.text,
-            })
-        } else if (isNewToolCall) {
-          turn.foregroundAcp.push({
-            type: 'tool_call',
-            callId: u.toolCallId,
-          })
-        }
-      }
-      if (
-        turn &&
-        (u.sessionUpdate === 'agent_message_chunk' ||
-          u.sessionUpdate === 'agent_thought_chunk' ||
-          u.sessionUpdate === 'tool_call')
-      )
-        turn.hadModelOutput = true
-      // Timeline.update already tracks the ACP item.
-      const cancelFailed =
-        !state.failureError && isUserCancelAbort(turn?.abort.signal)
-      const item = timeline.update(u, turn?.deniedToolCallIds, cancelFailed)
-      if (item) {
-        if (!(await subagents.prepareMessageItem(item))) return
-        if (isCollectingReplay()) {
-          if (
-            item.type === 'tool_call' &&
-            (u.sessionUpdate === 'tool_call' ||
-              u.sessionUpdate === 'tool_call_update')
-          ) {
-            const result =
-              u.sessionUpdate === 'tool_call'
-                ? { rawOutput: false, content: false }
-                : (acpToolResults.get(item.callId) ?? {
-                    rawOutput: false,
-                    content: false,
-                  })
-            if (u.rawOutput != null) result.rawOutput = true
-            if (u.content != null)
-              result.content = item.status !== 'running' || u.content.length > 0
-            acpToolResults.set(item.callId, result)
-            const snapshot = timeline.toolCallSnapshot(item.callId)
-            if (snapshot) acpToolSnapshots.set(item.callId, snapshot)
-            acpHistory.push({
-              item,
-              resultProvided: acpResultProvided(item.callId),
-            })
-          } else acpHistory.push({ item })
-        } else publishItem(item)
-      }
-    }
-  }
-  function publishConfig() {
-    if (!state.opened || isUnavailable()) return
-    emit({
-      type: 'session.config',
-      sessionId: id,
-      config: configState(state.metadata),
-    })
-  }
-  function cancelPermissions() {
-    const entries = [...permissions]
-    permissions.clear()
-    for (const [permissionId, p] of entries) {
-      if (p.type === 'acp') {
-        if (!isChildToolCallId(p.request.toolCall.toolCallId, state.nativeId)) {
-          state.activeTurn?.deniedToolCallIds.add(p.request.toolCall.toolCallId)
-        }
-        p.resolve({ outcome: { outcome: 'cancelled' } })
-      } else {
-        p.resolve(null)
-      }
-      if (state.opened && state.phase !== 'silenced') {
-        emit({
-          type: 'session.permission_resolved',
-          sessionId: id,
-          permissionId,
-        })
-      }
-    }
-  }
-  const client = {
-    sessionUpdate: (notification: SessionNotification) => {
-      const foreground = !(state.activeTurn?.inSettle ?? false)
-      return enqueueNotification(() => update(notification, foreground))
-    },
-    requestElicitation: async (params: Record<string, unknown>) => {
-      const turn = state.activeTurn
-      if (
-        !state.nativeId ||
-        (typeof params.sessionId === 'string' &&
-          params.sessionId !== state.nativeId) ||
-        !turn ||
-        isSuppressingReplay() ||
-        isUnavailable()
-      )
-        return { action: 'cancel' }
-      const questions = normalizeElicitationQuestions(params)
-      if (!questions.length) return { action: 'cancel' }
-      const input = toQuestionPermissionInput(questions)
-      const permissionId = randomUUID()
-      const response = await new Promise<PermissionResponseInput | null>(
-        (resolve) => {
-          permissions.set(permissionId, { type: 'question', resolve })
-          emit({
-            type: 'session.permission',
-            sessionId: id,
-            request: {
-              id: permissionId,
-              name: 'ask_question',
-              kind: 'question',
-              title:
-                (typeof params.message === 'string' && params.message.trim()) ||
-                questions[0].question,
-              input,
-              detail: toolDetail({ title: 'ask_question', rawInput: input }),
-              actions: [
-                { id: 'allow', label: 'Submit', behavior: 'allow' },
-                { id: 'deny', label: 'Cancel', behavior: 'deny' },
-              ],
-            },
-          })
-        },
-      )
-      if (!response) return { action: 'cancel' }
-      const callId =
-        typeof params.toolCallId === 'string' ? params.toolCallId : undefined
-      if (!isChildToolCallId(callId, state.nativeId)) {
-        if (turn.inSettle && response.behavior === 'deny')
-          turn.wakeupQuestionDeclined = true
-        turn.handledElicitations.push({
-          questions,
-          callId,
-          answerText: formatQuestionAnswersText(questions, response) || null,
-          wokeUp: turn.inSettle,
-          declined: response.behavior === 'deny',
-        })
-      }
-      return buildElicitationResponse(questions, response)
-    },
-    requestPermission: (request: RequestPermissionRequest) => {
-      const parsed = RequestPermissionRequestSchema.safeParse(request)
-      const turn = state.activeTurn
-      if (
-        !parsed.success ||
-        !state.nativeId ||
-        request.sessionId !== state.nativeId ||
-        !turn ||
-        isSuppressingReplay() ||
-        isUnavailable()
-      )
-        return Promise.resolve({ outcome: { outcome: 'cancelled' as const } })
-      const rawInput = parsed.data.toolCall.rawInput
-      const validatedInput =
-        rawInput !== null &&
-        typeof rawInput === 'object' &&
-        !Array.isArray(rawInput)
-          ? rawInput
-          : {}
-      const detail = toolDetail(request.toolCall)
-      const kind = permissionKind(request, detail)
-      const preapproved = isPreapprovedMcpTool(
-        request.toolCall,
-        config?.toolPolicy,
-        mcpServerNames,
-      )
-      if (kind !== 'question' && (state.metadata.fullAccess || preapproved)) {
-        const allow = pickPermissionOption(request.options, 'allow')
-        if (
-          !allow &&
-          !isChildToolCallId(request.toolCall.toolCallId, state.nativeId)
-        )
-          turn.deniedToolCallIds.add(request.toolCall.toolCallId)
-        return Promise.resolve({
-          outcome: allow
-            ? { outcome: 'selected' as const, optionId: allow.optionId }
-            : { outcome: 'cancelled' as const },
-        })
-      }
-      const displayInput = stripToolSummary(
-        validatedInput,
-      ) as typeof validatedInput
-      const securityWarning = extractSecurityWarning(request)
-      return new Promise<RequestPermissionResponse>((resolve) => {
-        const permissionId = randomUUID()
-        permissions.set(permissionId, { type: 'acp', request, resolve })
-        emit({
-          type: 'session.permission',
-          sessionId: id,
-          request: {
-            id: permissionId,
-            name: toolDisplayName(
-              { ...request.toolCall, name: record(request.toolCall).name },
-              mcpServerNames,
-            ),
-            kind,
-            title: request.toolCall.title ?? undefined,
-            ...(securityWarning
-              ? { description: securityWarning.description }
-              : {}),
-            input: displayInput,
-            detail,
-            actions: request.options.map((o) => {
-              const behavior = o.kind.startsWith('allow')
-                ? ('allow' as const)
-                : ('deny' as const)
-              return {
-                id: o.optionId,
-                label: o.name,
-                behavior,
-                ...(behavior === 'allow' &&
-                securityWarning?.warnedOptionIds.has(o.optionId)
-                  ? { variant: 'danger' as const }
-                  : {}),
-              }
-            }),
-          },
-        })
-      })
-    },
-  }
-  const retiring = new WeakSet<ReturnType<typeof connectAcp>>()
-  const onExit = (error: Error) => {
-    if (isUnavailable()) return
-    const message = formatErrorMessage(error)
-    const formatted = message === error.message ? error : new Error(message)
-    state.failureError = formatted
-    state.activeTurn?.abort.abort(formatted)
-    resolveCommands()
-    cancelPermissions()
-    terminalize('failed', message)
-    if (isReady())
-      emit({
-        type: 'session.runtime_failed',
-        sessionId: id,
-        error: { message },
-      })
-  }
-  const sessionEnv = config?.env ?? {}
-  const sessionWrap = config?.wrap
-  function createSessionCallbacks(
-    getTransport: () => ControlTransport | undefined,
-  ): {
-    sessionClient: AcpClient
-    sessionOnExit: (error: Error) => void
-  } {
-    const isStale = () => {
-      const transport = getTransport()
-      return (
-        transport !== undefined &&
-        (transport !== currentTransport || retiring.has(transport))
-      )
-    }
-    return {
-      sessionClient: {
-        sessionUpdate: (notification) =>
-          isStale() ? Promise.resolve() : client.sessionUpdate(notification),
-        requestPermission: (request) =>
-          isStale()
-            ? Promise.resolve({ outcome: { outcome: 'cancelled' as const } })
-            : client.requestPermission(request),
-        requestElicitation: (params) =>
-          isStale()
-            ? Promise.resolve({ action: 'cancel' })
-            : client.requestElicitation(params),
-      },
-      sessionOnExit: (error) => {
-        if (isStale()) return
-        onExit(error)
-      },
-    }
-  }
-  const resolveLaunchFingerprint = (
-    runLaunch: ProviderLaunch | undefined,
-  ): Promise<string | undefined> =>
-    options.standby
-      ? options.standby.resolveBinaryFingerprint(runLaunch, sessionEnv)
-      : binaryFingerprint(runLaunch, { env: sessionEnv }).catch(() => undefined)
-  /** Start an owned ACP runtime; it leaves the connection's transports once it exits and stops. */
-  function startColdRuntime(skipPermissions: boolean, fingerprint?: string) {
-    const runLaunch = effectiveLaunch(launch, skipPermissions, sessionWrap)
-    let boundTransport: ControlTransport | undefined
-    const { sessionClient, sessionOnExit } = createSessionCallbacks(
-      () => boundTransport,
-    )
-    const { transport, bind } = createAttachableTransport(
-      options.connectAcp ?? connectAcp,
-      runLaunch,
-      spawnCwd,
-      sessionEnv,
-      sessionClient,
-      sessionOnExit,
-    )
-    boundTransport = transport
-    transports.track(transport)
-    return {
-      transport,
-      toAttachable: (initialized: InitializedAcp): AttachableRuntime => ({
-        transport,
-        initialized,
-        key: standbyPoolKey(runLaunch, sessionEnv, fingerprint),
-        reusable: isLaunchCwdIndependent(spawnCwd, runLaunch, sessionEnv),
-        attach: (nextClient, nextOnExit) => bind(nextClient, nextOnExit),
-      }),
-    }
-  }
-  async function acquireRuntime(
-    skipPermissions: boolean,
-    checkAlive: () => boolean,
-  ): Promise<
-    | {
-        transport: ControlTransport
-        initialized: InitializedAcp
-        fromStandby: true
-      }
-    | {
-        transport: ControlTransport
-        toAttachable: (initialized: InitializedAcp) => AttachableRuntime
-        fromStandby: false
-      }
-    | undefined
-  > {
-    const targetLaunch = effectiveLaunch(launch, skipPermissions, sessionWrap)
-    const warm = sessionWrap?.length
-      ? undefined
-      : await options.standby?.take(targetLaunch, spawnCwd, sessionEnv)
-    let alive = false
-    try {
-      alive = checkAlive()
-    } catch (error) {
-      if (warm) await warm.transport.close().catch(() => undefined)
-      throw error
-    }
-    if (!alive) {
-      if (warm) await warm.transport.close().catch(() => undefined)
-      return undefined
-    }
-    if (warm && !warm.transport.closed) {
-      currentTransport = warm.transport
-      currentAttachable = warm
-      const { sessionClient, sessionOnExit } = createSessionCallbacks(
-        () => warm.transport,
-      )
-      warm.attach(sessionClient, sessionOnExit)
-      transports.track(warm.transport)
-      return {
-        transport: warm.transport,
-        initialized: warm.initialized,
-        fromStandby: true,
-      }
-    }
-    if (warm) await warm.transport.close().catch(() => undefined)
-    const fingerprint = await resolveLaunchFingerprint(targetLaunch)
-    if (!checkAlive()) return undefined
-    const started = startColdRuntime(skipPermissions, fingerprint)
-    currentTransport = started.transport
-    currentAttachable = undefined
-    return {
-      transport: started.transport,
-      toAttachable: started.toAttachable,
-      fromStandby: false,
-    }
-  }
-  let currentTransport!: ControlTransport
-  let currentAttachable: AttachableRuntime | undefined
-  let currentInitialized!: InitializedAcp
-  const initialAcquired = (await acquireRuntime(state.skipPermissions, () => {
-    assertManagerOpen()
-    return true
-  }))!
-  if (initialAcquired.fromStandby) {
-    currentInitialized = initialAcquired.initialized
-  } else {
-    const onCloseAbort = () => {
-      void currentTransport.close().catch(() => undefined)
-    }
-    closeSignal?.addEventListener('abort', onCloseAbort, { once: true })
-    try {
-      currentInitialized = await initializeAcp(currentTransport, closeSignal)
-      assertManagerOpen()
-      currentAttachable = initialAcquired.toAttachable(currentInitialized)
-    } catch (error) {
-      await currentTransport.close().catch(() => undefined)
-      throw error
-    } finally {
-      closeSignal?.removeEventListener('abort', onCloseAbort)
-    }
-  }
-  function replenishStandby(skipPermissions = state.skipPermissions) {
-    if (
-      isUnavailable() ||
-      skipPermissions ||
-      Boolean(sessionWrap?.length) ||
-      hasSkipPermissionsFlag(launch)
-    )
+      if (!suppressing())
+        return (turn && (turn.gotCtx = true), publishUsage(next))
+      if (!isReady())
+        ((usage = withWin({ ...usage, ...next })), (deferredUsage = true))
       return
-    options.standby?.warm(launch, spawnCwd, sessionEnv)
+    }
+    if (suppressing()) return
+    if (kind === 'user_message_chunk' && !isLoading()) {
+      if (turn)
+        (turn.toolCallIds.clear(),
+          turn.fgTools.clear(),
+          (turn.lastText = turn.fgText = ''))
+      return timeline.boundary()
+    }
+    const isTool = kind === 'tool_call' || kind === 'tool_call_update'
+    if (isTool && isChildCallId(u.toolCallId, nativeId)) return
+    if (kind === 'tool_call') {
+      ;(turn ? turn.toolCallIds : replayToolIds).add(u.toolCallId)
+      if (turn && !turn.inSettle) turn.fgTools.add(u.toolCallId)
+    }
+    const isOut =
+      isTool || kind === 'agent_message_chunk' || kind === 'agent_thought_chunk'
+    if (turn && isOut) {
+      if (kind !== 'tool_call_update') turn.gotOut = true
+      if (turn.inSettle) turn.postRpc = true
+    }
+    const item = timeline.update(
+      u,
+      turn?.denied,
+      !failure && isUserCancel(turn?.abort.signal),
+    )
+    if (turn && !turn.inSettle && item?.type === 'assistant_message') {
+      turn.lastText = item.text
+      if (kind === 'agent_message_chunk' && u.content.type === 'text')
+        turn.fgText += u.content.text
+    }
+    if (!item || !(await subagents.prepareMessageItem(item))) return
+    if (acpHistory)
+      acpHistory.push(
+        item.type === 'tool_call'
+          ? { item, resultProvided: timeline.hasToolResult(item.callId) }
+          : { item },
+      )
+    else if (phase !== 'silenced' && !suppressing())
+      (subagents.linkSubsession(id, nativeId, item), emitTimeline(item))
   }
-  function canReloadSession() {
-    return Boolean(
-      currentInitialized.agentCapabilities?.sessionCapabilities?.resume ||
-      currentInitialized.agentCapabilities?.loadSession,
+  async function onElicit(params: Record<string, unknown>) {
+    const turn = canPrompt(params.sessionId)
+    const qs = turn ? Q.normalizeElicitationQuestions(params) : []
+    if (!turn || !qs.length) return CANCEL_ELICIT
+    const input = Q.toQuestionPermissionInput(qs)
+    const res = await askUser(
+      {
+        name: 'ask_question',
+        kind: 'question',
+        title: C.text(params.message) ?? qs[0].question,
+        input,
+        detail: M.toolDetail({ title: 'ask_question', rawInput: input }),
+        actions: [
+          { id: 'allow', label: 'Submit', behavior: 'allow' },
+          { id: 'deny', label: 'Cancel', behavior: 'deny' },
+        ],
+      },
+      (r) => r,
+    )
+    if (!res) return CANCEL_ELICIT
+    const callId = C.str(params.toolCallId),
+      declined = res.behavior === 'deny'
+    if (!isChildCallId(callId, st.nativeId)) {
+      if (turn.inSettle && declined) turn.declinedWake = true
+      turn.elicitations.push({
+        questions: qs,
+        callId,
+        answerText: Q.formatQuestionAnswersText(qs, res) || null,
+        wokeUp: turn.inSettle,
+        declined,
+      })
+    }
+    return Q.buildElicitationResponse(qs, res)
+  }
+  function onPerm(
+    req: acp.RequestPermissionRequest,
+  ): Promise<acp.RequestPermissionResponse> {
+    const parsed = perms.RequestPermissionRequestSchema.safeParse(req)
+    if (!parsed.success || !canPrompt(req.sessionId))
+      return Promise.resolve(CANCEL_PERM)
+    const tc = req.toolCall,
+      detail = M.toolDetail(tc),
+      kind = perms.permissionKind(req, detail)
+    if (
+      kind !== 'question' &&
+      (st.metadata.fullAccess ||
+        perms.isPreapprovedMcpTool(tc, config?.toolPolicy, mcpServers))
+    )
+      return Promise.resolve(selectPerm(req, 'allow'))
+    const warn = perms.extractSecurityWarning(req)
+    const input = M.stripToolSummary(
+      C.record(parsed.data.toolCall.rawInput),
+    ) as NonNullable<PermReq['input']>
+    return askUser(
+      {
+        name: perms.toolDisplayName(
+          { ...tc, name: C.record(tc).name },
+          mcpServers,
+        ),
+        kind,
+        title: tc.title ?? undefined,
+        ...(warn ? { description: warn.description } : {}),
+        input,
+        detail,
+        actions: req.options.map(({ optionId, name, kind: k }) => ({
+          id: optionId,
+          label: name,
+          behavior: k.startsWith('allow') ? 'allow' : 'deny',
+          ...(k.startsWith('allow') && warn?.warnedOptionIds.has(optionId)
+            ? { variant: 'danger' }
+            : {}),
+        })),
+      },
+      (r) =>
+        r
+          ? selectPerm(req, r.behavior, r.selectedActionId)
+          : (markDenied(tc.toolCallId), CANCEL_PERM),
     )
   }
-  function isReloadAlive(next: ControlTransport): boolean {
-    if (isClosing()) {
-      void next.close().catch(() => undefined)
+  function onExit(error: Error) {
+    if (unavail()) return
+    const message = C.formatErrorMessage(error)
+    failure = message === error.message ? error : new Error(message)
+    st.activeTurn?.abort.abort(failure)
+    ;(wakeCmds(), cancelPerms(), terminalize('failed', message))
+    if (isReady()) emit({ type: 'session.runtime_failed', error: { message } })
+  }
+  function spawnRuntime(skip: boolean) {
+    const gen = ++transportGen,
+      stale = () => gen !== transportGen
+    const client: AcpClient = {
+      sessionUpdate: (n) => (stale() ? Promise.resolve() : enqueueNotif(n)),
+      requestPermission: (r) =>
+        stale() ? Promise.resolve(CANCEL_PERM) : onPerm(r),
+      requestElicitation: (p) =>
+        stale() ? Promise.resolve(CANCEL_ELICIT) : onElicit(p),
+    }
+    const t = (opts.connectAcp ?? connectAcp)(
+      effectiveLaunch(opts.launch, skip, config?.wrap),
+      spawnCwd,
+      config?.env ?? {},
+      client,
+      (err) => !stale() && onExit(err),
+    )
+    return (transports.track(t), t)
+  }
+  const caps = () => initialized.agentCapabilities
+  const canReload = () =>
+    !!(caps()?.sessionCapabilities?.resume || caps()?.loadSession)
+  const updateEpoch = async () => {
+    const minAfterStep = Math.max(
+      st.lastKnownStepIndex,
+      runtimeEpoch?.afterStepIndex ?? -1,
+    )
+    runtimeEpoch = await brain
+      .captureRuntimeEpoch(brainRoot, st.nativeId, {
+        minAfterStep,
+        previous: runtimeEpoch,
+        readSubagents: opts.readSubagents,
+      })
+      .catch(() => runtimeEpoch)
+  }
+  const attach = (t: rt.ControlTransport, preferResume: boolean) => {
+    const resume = preferResume && !!caps()?.sessionCapabilities?.resume
+    if (!resume && !caps()?.loadSession)
+      throw new Error('agy does not support session/load')
+    const p = { ...sessionParams(cwd, config), sessionId: st.nativeId }
+    return t.request(
+      resume ? t.rpc.resumeSession(p) : t.rpc.loadSession(p),
+      resume ? undefined : { idleTimeoutMs: 30_000 },
+    )
+  }
+  const findOpt = (k: NativeKey) =>
+    st.metadata.configOptions?.find((o) => o.id === k || o.category === k)
+  const setOpt = async (
+    k: NativeKey,
+    v?: string,
+    strict = false,
+    t = transport,
+  ) => {
+    const opt = v ? findOpt(k) : undefined
+    if (!opt) {
+      if (v && strict) throw new Error(`agy does not advertise ${k}`)
       return false
     }
-    if (retiring.has(next))
-      throw new Error('ACP runtime superseded during relaunch')
-    if (state.failureError || next.closed)
-      throw (
-        state.failureError ?? new Error('ACP runtime exited during relaunch')
-      )
-    return true
+    if (opt.currentValue === v) return false
+    const { configOptions } = await t.request(
+      t.rpc.setSessionConfigOption({
+        sessionId: st.nativeId,
+        configId: opt.id,
+        value: v!,
+      }),
+    )
+    return ((st.metadata.configOptions = configOptions), true)
   }
-  function isRetireAlive(obsolete: ControlTransport): boolean {
-    if (isClosing()) return false
-    if (currentTransport !== obsolete)
-      throw new Error('ACP runtime superseded during relaunch')
-    if (state.failureError) throw runtimeExitedError()
-    return true
-  }
-  async function updateRuntimeEpoch(): Promise<void> {
-    state.runtimeEpoch = await captureRuntimeEpoch(brainRoot, state.nativeId, {
-      minAfterStep: Math.max(
-        state.lastKnownStepIndex,
-        state.runtimeEpoch?.afterStepIndex ?? -1,
-      ),
-      previous: state.runtimeEpoch,
-      readSubagents: options.readSubagents,
-    }).catch(() => state.runtimeEpoch)
-  }
-  async function reloadIntoRuntime(
-    next: ControlTransport,
-    nextInitialized: InitializedAcp | undefined,
-    toAttachable:
-      ((initialized: InitializedAcp) => AttachableRuntime) | undefined,
-    skipPermissions: boolean,
-    restoreMode: boolean,
-    prevPhase: SessionPhase,
-    prev: ReturnType<typeof configState>,
-    prevModels: SessionMetadata['models'],
-    nativeMode: string | undefined,
-  ): Promise<void> {
-    try {
-      currentInitialized =
-        nextInitialized ?? (await initializeAcp(next, closeSignal))
-      if (toAttachable && currentTransport === next) {
-        currentAttachable = toAttachable(currentInitialized)
-      }
-      if (!isReloadAlive(next)) return
-      if (!canReloadSession())
-        throw new Error(
-          'agy cannot reload after interruption; reopen the session',
-        )
-      state.skipPermissions = skipPermissions
-      const canResume = Boolean(
-        currentInitialized.agentCapabilities?.sessionCapabilities?.resume,
-      )
-      const params = {
-        ...sessionParams(cwd, config),
-        sessionId: state.nativeId,
-      }
-      state.metadata = {
-        ...(await next.request(
-          canResume
-            ? next.rpc.resumeSession(params)
-            : next.rpc.loadSession(params),
-          canResume ? undefined : { idleTimeoutMs: 30_000 },
-        )),
-        sessionId: state.nativeId,
-        models: next.models ?? prevModels,
-        fullAccess: skipPermissions,
-      }
-      await drain()
-      if (!isReloadAlive(next)) return
-      for (const [k, v] of [
-        ['model', prev.model],
-        ['thought_level', prev.thinkingOption],
-        ['mode', restoreMode ? nativeMode : undefined],
-      ] as const) {
-        await applyNativeConfigOption(
-          next,
-          state.nativeId,
-          state.metadata,
-          k,
-          v,
-        )
-      }
-      await drain()
-      if (!isReloadAlive(next)) return
-      await updateRuntimeEpoch()
-    } catch (error) {
-      void next.close().catch(() => undefined)
-      if (isClosing() || retiring.has(next)) return
-      onExit(error instanceof Error ? error : new Error(String(error)))
-      throw error
-    } finally {
-      if (state.phase === 'reloading') state.phase = prevPhase
-      if (restoreMode && !isUnavailable()) publishConfig()
-    }
-  }
-  async function replaceRuntime(opts: {
-    skipPermissions: boolean
-    sendCancel: boolean
-    deferReload?: (bg: Promise<void>) => void
-  }): Promise<void> {
-    if (isClosing()) return
-    if (state.failureError) throw runtimeExitedError()
-    const { skipPermissions, sendCancel, deferReload } = opts
-    const prev = configState(state.metadata)
-    const prevModels = state.metadata.models
-    const nativeMode = currentNativeMode(state.metadata)
-    if (retiring.has(currentTransport))
-      throw new Error('ACP runtime superseded during relaunch')
-    const obsolete = currentTransport
-    retiring.add(obsolete)
-    state.activeTurn?.observation?.stop()
-    const prevPhase = state.phase
-    state.phase = 'reloading'
-    let handedToReload = false
+  const hasBgWork = (includeDaemons?: boolean) =>
+    (opts.hasActiveBackgroundWork ?? brain.hasActiveBackgroundWork)(
+      brainRoot,
+      st.nativeId,
+      { includeDaemons, retryTimeoutMs: opts.retryTimeoutMs, runtimeEpoch },
+    )
+  const sendCancel = (
+    t: rt.ControlTransport,
+    ms: number,
+    after?: () => unknown,
+  ) =>
+    t.request(t.rpc.cancel({ sessionId: st.nativeId }).then(after), {
+      timeoutMs: ms,
+      fatalOnTimeout: false,
+    })
+  async function relaunch(
+    skip: boolean,
+    doCancel: boolean,
+    defer?: (bg: Promise<void>) => void,
+  ) {
+    if (!assertAlive(false)) return
+    const bg = !!defer,
+      prev = cfgState(),
+      prevModels = st.metadata.models
+    const nativeMode = bg ? M.currentNativeMode(st.metadata) : undefined
+    const obsolete = transport,
+      stopGen = ++transportGen
+    const stale = (g: number) => isClosing() || transportGen !== g
+    const fail = (g: number, e: unknown) =>
+      !stale(g) && onExit(e instanceof Error ? e : new Error(String(e)))
+    st.activeTurn?.watcher?.stop()
+    const prevPhase = phase,
+      restore = () => phase === 'reloading' && (phase = prevPhase)
+    phase = 'reloading'
     try {
       await raceTimeout(subagents.cancelAll(), 150, () =>
         subagents.forceStopAll(),
       )
-      if (sendCancel) {
-        await obsolete
-          .request(obsolete.rpc.cancel({ sessionId: state.nativeId }), {
-            timeoutMs: 100,
-            fatalOnTimeout: false,
-          })
-          .catch(() => undefined)
-      }
+      if (doCancel) await sendCancel(obsolete, 100).catch(NOOP)
+      await obsolete.close()
+      if (stale(stopGen)) return
+      if (!canReload()) throw new Error(NO_RELOAD)
+      await updateEpoch()
+      if (stale(stopGen)) return
+    } catch (e) {
+      ;(restore(), fail(stopGen, e))
+      throw e
+    }
+    const next = (transport = spawnRuntime(skip)),
+      nextGen = transportGen
+    const doReload = async () => {
       try {
-        await obsolete.close()
-      } catch (error) {
-        if (isClosing()) return
-        if (currentTransport === obsolete) {
-          onExit(error instanceof Error ? error : new Error(String(error)))
+        initialized = await rt.initializeAcp(next, closeSignal)
+        if (stale(nextGen)) return
+        if (!canReload()) throw new Error(NO_RELOAD)
+        skipPerms = skip
+        st.metadata = {
+          ...(await attach(next, true)),
+          sessionId: st.nativeId,
+          models: next.models ?? prevModels,
+          fullAccess: skip,
         }
-        throw error
+        await drain()
+        if (stale(nextGen)) return
+        await setOpt('model', prev.model, false, next)
+        await setOpt('thought_level', prev.thinkingOption, false, next)
+        await setOpt('mode', nativeMode, false, next)
+        await drain()
+        if (!stale(nextGen)) await updateEpoch()
+      } catch (e) {
+        void next.close().catch(NOOP)
+        if (stale(nextGen)) return
+        fail(nextGen, e)
+        throw e
+      } finally {
+        restore()
+        if (bg && !unavail()) pubCfg()
       }
-      if (!isRetireAlive(obsolete)) return
-      if (!canReloadSession()) {
-        const error = new Error(
-          'agy cannot reload after interruption; reopen the session',
+    }
+    const reload = doReload()
+    if (defer) defer(reload)
+    else return reload
+  }
+  async function waitForCommands(ms = opts.commandWaitTimeoutMs ?? 1000) {
+    if (emittedCmds !== undefined || unavail()) return
+    await raceTimeout(new Promise<void>((r) => (cmdWaiter = r)), ms, NOOP, true)
+    ;((cmdWaiter = null), await drain())
+  }
+  async function waitForRuntimeReady(signal: AbortSignal) {
+    while (interrupting || controlActive > 0) {
+      signal.throwIfAborted()
+      await rt.raceAbort(
+        Promise.all([interrupting?.catch(NOOP), controlLane]),
+        signal,
+      )
+    }
+    ;(signal.throwIfAborted(), assertAlive())
+  }
+  async function interrupt(): Promise<void> {
+    if (!assertAlive(false) || !isReady()) return
+    ;(st.activeTurn?.abort.abort(), cancelPerms())
+    if (interrupting) return interrupting
+    if (controlActive > 0) return
+    const canceling = subagents.cancelRunning()
+    const task = runControl(async (defer) => {
+      const probe = Promise.all([
+        Promise.all(canceling),
+        hasBgWork().catch(TRUE),
+      ]).then(([, bg]) => canceling.length > 0 || bg)
+      const needRelaunch = await raceTimeout(
+        probe,
+        opts.backgroundProbeTimeoutMs ?? 200,
+        TRUE,
+      )
+      if (!assertAlive(false)) return
+      const full = !!st.metadata.fullAccess
+      if (needRelaunch) return relaunch(full, true, defer)
+      const ap = st.activeTurn?.rpc,
+        active = ap?.t === transport ? ap : null
+      try {
+        await sendCancel(
+          transport,
+          opts.cancelConvergenceTimeoutMs ?? 350,
+          () => active?.done,
         )
-        onExit(error)
-        throw error
+      } catch {
+        if (assertAlive(false)) await relaunch(full, false, defer)
       }
-      await updateRuntimeEpoch()
-      if (!isRetireAlive(obsolete)) return
-      const acquired = await acquireRuntime(skipPermissions, () =>
-        isRetireAlive(obsolete),
-      )
-      if (!acquired) return
-      if (acquired.fromStandby) replenishStandby(skipPermissions)
-      handedToReload = true
-      const reload = reloadIntoRuntime(
-        acquired.transport,
-        acquired.fromStandby ? acquired.initialized : undefined,
-        acquired.fromStandby ? undefined : acquired.toAttachable,
-        skipPermissions,
-        Boolean(deferReload),
-        prevPhase,
-        prev,
-        prevModels,
-        nativeMode,
-      )
-      if (deferReload) deferReload(reload)
-      else await reload
-    } catch (error) {
-      if (!handedToReload && !isClosing() && currentTransport === obsolete) {
-        onExit(error instanceof Error ? error : new Error(String(error)))
+    })
+    const s = (interrupting = task.finally(
+      () => interrupting === s && (interrupting = null),
+    ))
+    await s
+  }
+  async function configure(
+    changes: CfgChanges,
+    policy: 'strict' | 'open' | 'restore' = 'strict',
+  ) {
+    assertAlive()
+    if (changes.settings && Object.keys(changes.settings).length)
+      throw new Error('Custom settings are not supported')
+    const { model, thinkingOption, mode } = changes
+    const best = (k: NativeKey) =>
+      policy === 'restore' || (policy === 'open' && k === 'thought_level')
+    const skipUnadv = (k: NativeKey) =>
+      best(k) || (k === 'thought_level' && model != null)
+    const optOf = (k: NativeKey, c = cfgState()) => {
+      const [sel, list] =
+        k === 'model'
+          ? [c.model, c.models]
+          : k === 'mode'
+            ? [c.mode, c.modes]
+            : [c.thinkingOption, c.thinkingOptions]
+      return {
+        sel,
+        list,
+        adv: !!findOpt(k) && (k !== 'thought_level' || list.length > 0),
       }
-      throw error
+    }
+    const checkAdv = (k: NativeKey, o: ReturnType<typeof optOf>) => {
+      if (!o.adv && !skipUnadv(k))
+        throw new Error(`agy does not advertise ${k}`)
+      return o.adv
+    }
+    const entries = [
+      ['model', model],
+      ['thought_level', thinkingOption],
+      ['mode', mode],
+    ] as const
+    const init = cfgState()
+    for (const [k, v] of entries) {
+      if (v == null || (k === 'mode' && v === M.FULL_ACCESS_MODE_ID)) continue
+      const o = optOf(k, init)
+      if (v !== o.sel) checkAdv(k, o)
+    }
+    if (
+      model != null &&
+      model !== init.model &&
+      (!best('model') ||
+        (optOf('model', init).adv && init.models.some((m) => m.id === model)))
+    )
+      await readWin({ model: init.model })
+    let mutated = false,
+      ok = false
+    try {
+      for (const [k, v] of entries) {
+        if (v == null) continue
+        const o = optOf(k)
+        if (v === o.sel) continue
+        const full = k === 'mode' && v === M.FULL_ACCESS_MODE_ID
+        if (
+          !full &&
+          (!checkAdv(k, o) || (best(k) && !o.list.some((x) => x.id === v)))
+        )
+          continue
+        if (k === 'mode') {
+          if (!isClosing() && skipPerms !== full && canReload())
+            await relaunch(full, false)
+          assertAlive()
+          ;((st.metadata.fullAccess = full), (mutated = true))
+          if (full) {
+            const ids = cfgState({
+              ...st.metadata,
+              fullAccess: false,
+            }).modes.map((m) => m.id)
+            await setOpt(
+              k,
+              ['accept-edits', 'default'].find((m) => ids.includes(m)),
+            )
+            continue
+          }
+        }
+        if (await setOpt(k, v, !best(k))) mutated = true
+      }
+      ok = true
     } finally {
-      if (
-        !handedToReload &&
-        currentTransport === obsolete &&
-        state.phase === 'reloading'
-      ) {
-        state.phase = prevPhase
+      if (modelId() !== init.model) (await drain(), syncWindow())
+      if (ok || mutated) pubCfg()
+    }
+  }
+  async function canStop() {
+    if (
+      isClosing() ||
+      isLoading() ||
+      controlActive > 0 ||
+      st.activeTurn ||
+      interrupting
+    )
+      return false
+    return (
+      !!failure ||
+      (!permsMap.size &&
+        !subagents.hasRunningChildren() &&
+        !(await hasBgWork(true).catch(TRUE)))
+    )
+  }
+  async function open(
+    this: typeof api,
+    input: In<'session.open'>,
+    isClosed: () => boolean,
+  ) {
+    const p = input.persistence,
+      cfg = input.config
+    const checkOpen = (stage: string) => {
+      if (isClosed() || unavail())
+        throw failure ?? new Error(`Session closed before ${stage}`)
+    }
+    ;((persisted = !!p), (replayHistory = input.history === 'replay'))
+    if (p) {
+      const sid = C.str(C.record(p.data).sessionId)
+      if (p.version !== 1 || sid === undefined)
+        throw new Error('Invalid agy persistence handle')
+      st.nativeId = sid
+      st.metadata = {
+        ...(await attach(transport, input.history === 'skip')),
+        sessionId: sid,
       }
+    } else {
+      st.metadata = await transport.request(
+        transport.rpc.newSession(sessionParams(cwd, config)),
+      )
+      st.nativeId = st.metadata.sessionId
     }
-  }
-  async function relaunchForPermissions(
-    skipPermissions: boolean,
-  ): Promise<void> {
-    if (isClosing()) return
-    if (state.failureError) throw runtimeExitedError()
-    if (state.skipPermissions === skipPermissions || !canReloadSession()) return
-    await replaceRuntime({
-      skipPermissions,
-      sendCancel: false,
+    st.metadata.models = transport.models
+    const dir = opts.usage.remember(opts.launch, cfg.env, spawnCwd)
+    if (transport.tier?.name) opts.usage.rememberTier(dir, transport.tier.name)
+    ;(await drain(), checkOpen('open'), (api.opened = true))
+    emit({
+      type: 'session.opened',
+      requestId: input.requestId,
+      cwd: cfg.cwd,
+      restoration: 'core',
+      capabilities: opts.capabilities,
+      ...(cfg.title ? { title: cfg.title } : {}),
+      ...(cfg.persist !== false
+        ? { persistence: { version: 1, data: { sessionId: st.nativeId } } }
+        : {}),
     })
-  }
-  const backgroundProbe = new BackgroundWorkProbe()
-  function hasBackgroundWork(probeOptions?: {
-    includeDaemons?: boolean
-  }): Promise<boolean> {
-    const check = options.hasActiveBackgroundWork
-    if (check) {
-      return check(brainRoot, state.nativeId, {
-        includeDaemons: probeOptions?.includeDaemons,
-        retryTimeoutMs: options.retryTimeoutMs,
-        runtimeEpoch: state.runtimeEpoch,
-      })
-    }
-    return backgroundProbe.hasActiveWork(brainRoot, state.nativeId, {
-      includeDaemons: probeOptions?.includeDaemons,
-      retryTimeoutMs: options.retryTimeoutMs,
-      runtimeEpoch: state.runtimeEpoch,
-    })
-  }
-  function syncBackgroundProbe(): Promise<void> {
-    if (options.hasActiveBackgroundWork || isClosing() || !state.nativeId)
-      return Promise.resolve()
-    return backgroundProbe
-      .sync(brainRoot, state.nativeId, state.runtimeEpoch)
-      .catch(() => undefined)
-  }
-  return {
-    id,
-    cwd,
-    spawnCwd,
-    config,
-    mcpServerNames,
-    appData,
-    brainRoot,
-    stallTimeoutMs: options.stallTimeoutMs,
-    retryTimeoutMs: options.retryTimeoutMs,
-    cancelConvergenceTimeoutMs: options.cancelConvergenceTimeoutMs,
-    observationPollIntervalMs: options.observationPollIntervalMs,
-    createObservation: options.createObservation,
-    createTranscriptReader: options.createTranscriptReader,
-    state,
-    subagents,
-    isClosing,
-    isUnavailable,
-    isReady,
-    assertAlive,
-    get initialized() {
-      return currentInitialized
-    },
-    get transport() {
-      return currentTransport
-    },
-    timeline,
-    permissions,
-    cancelPermissions,
-    publishConfig,
-    publishUsage,
-    flushDeferredUsage,
-    finishTurnOnce,
-    emitItem,
-    drain,
-    waitForCommands,
-    refreshCompactionWindow,
-    syncModelContextWindow,
-    publishStepContext(lastStep: StepUsage) {
-      const { contextWindowUsedTokens } = promptUsage(null, { lastStep })
-      if (contextWindowUsedTokens !== undefined)
-        publishUsage({ contextWindowUsedTokens })
-    },
-    async restoreUsage(estimatedTokens?: number) {
-      if (usage?.contextWindowUsedTokens !== undefined) return
-      const snapshot = await readLatestStepUsage(
-        brainRoot,
-        state.nativeId,
-      ).catch(() => undefined)
-      if (snapshot?.lastStepUsage)
-        this.publishStepContext(snapshot.lastStepUsage)
-      else if (estimatedTokens !== undefined)
-        publishUsage({ contextWindowUsedTokens: estimatedTokens })
-    },
-    async replayTools() {
-      const [inbox, subagentRecords, rows, tailStep] = await Promise.all([
-        readInboxState(brainRoot, state.nativeId),
-        (options.readSubagents ?? readSubagents)(brainRoot, state.nativeId),
-        readTranscriptRows(brainRoot, state.nativeId),
-        readLastStepIndex(brainRoot, state.nativeId).catch(() => -1),
+    await subagents.syncKilledChildren()
+    const persistedEst = p
+      ? (await readWin({ allowExisting: true, model: modelId() }))
+          ?.estimatedTokens
+      : undefined
+    if (persisted && replayHistory) acpHistory = []
+    if (phase === 'buffering') phase = 'loading'
+    buffered.splice(0).forEach(enqueueNotif)
+    await notifLane
+    if (p && replayHistory) {
+      const sid = st.nativeId
+      const [inbox, subs, rows, tailStep] = await Promise.all([
+        bio.readInboxState(brainRoot, sid),
+        (opts.readSubagents ?? bio.readSubagents)(brainRoot, sid),
+        bio.readTranscriptRows(brainRoot, sid),
+        bio.readLastStepIndex(brainRoot, sid).catch(() => -1),
       ])
-      state.runtimeEpoch = computeRuntimeEpoch(
+      runtimeEpoch = brain.computeRuntimeEpoch(
         rows,
         inbox,
-        subagentRecords,
-        Math.max(state.lastKnownStepIndex, tailStep),
-        state.runtimeEpoch,
+        subs,
+        Math.max(st.lastKnownStepIndex, tailStep),
+        runtimeEpoch,
       )
-      subagents.rememberSubagents(subagentRecords)
-      // Drain ACP session/load notifications first so replayToolCallIds and acpToolSnapshots are complete;
-      // projectReplayHistory() below is purely synchronous and never triggers ACP notifications.
-      await drain()
-      collectingHistory = false
-      const { entries, lastKnownStepIndex } = projectReplayHistory({
+      ;(subagents.rememberSubagents(subs), await drain())
+      const hist = acpHistory ?? []
+      acpHistory = null
+      const snaps = new Map<string, Readonly<acp.ToolCall>>()
+      for (const tid of replayToolIds) {
+        const s = timeline.toolCallSnapshot(tid)
+        if (s) snaps.set(tid, s)
+      }
+      const r = projectReplayHistory({
         sessionId: id,
         rows,
         inbox,
-        subagents: subagentRecords,
-        acpHistory: acpHistory.splice(0),
-        acpToolCallIds: [...replayToolCallIds],
-        acpToolSnapshots,
-        acpResultProvided,
-        mcpServerNames,
+        subagents: subs,
+        acpHistory: hist,
+        acpToolCallIds: [...replayToolIds],
+        acpToolSnapshots: snaps,
+        acpResultProvided: (tid) => timeline.hasToolResult(tid),
+        mcpServerNames: mcpServers,
       })
-      if (lastKnownStepIndex > state.lastKnownStepIndex)
-        state.lastKnownStepIndex = lastKnownStepIndex
-      for (const { item, timestamp } of entries) {
-        await subagents.waitCurrentReady()
-        emitItem(item, timestamp)
-      }
-      replayToolCallIds.clear()
-      acpToolResults.clear()
-      acpToolSnapshots.clear()
-      // A child opened by the last replayed tool must read its history before a historical kill cancels it.
+      recordStep(r.lastKnownStepIndex)
+      for (const e of r.entries)
+        (await subagents.waitCurrentReady(), emitItem(e.item, e.timestamp))
+      replayToolIds.clear()
       await subagents.waitNestedReady()
-      await subagents.syncKilledChildren(subagentRecords)
+      await subagents.syncKilledChildren(subs)
       await Promise.all(subagents.cancelRunning())
-    },
-    async canStop(): Promise<boolean> {
+    } else if (p) {
+      await updateEpoch()
+      recordStep(runtimeEpoch?.afterStepIndex ?? -1)
+    }
+    ;(await configure(cfg, p ? 'restore' : 'open'), await drain())
+    if (p && usage.contextWindowUsedTokens === undefined) {
+      const snap = await bio
+        .readLatestStepUsage(brainRoot, st.nativeId)
+        .catch(UNDEF)
       if (
-        isClosing() ||
-        isLoading() ||
-        controlActive > 0 ||
-        state.activeTurn ||
-        state.interrupting
+        !(snap?.lastStepUsage && pubStep(snap.lastStepUsage)) &&
+        persistedEst !== undefined
       )
-        return false
-      if (state.failureError) return true
-      if (permissions.size > 0 || subagents.hasRunningChildren()) return false
-      return !(await hasBackgroundWork({ includeDaemons: true }).catch(
-        () => true,
-      ))
-    },
-    hasBackgroundWork,
-    syncBackgroundProbe,
-    updateRuntimeEpoch,
-    async waitForRuntimeReady(signal: AbortSignal): Promise<void> {
-      while (state.interrupting || controlActive > 0) {
-        signal.throwIfAborted()
-        await raceAbort(
-          Promise.all([
-            state.interrupting?.catch(() => undefined),
-            controlLane,
-          ]),
-          signal,
-        )
-      }
-      signal.throwIfAborted()
-      assertAlive()
-    },
-    runControl,
-    async flush() {
-      if (state.phase === 'buffering') state.phase = 'loading'
-      for (const item of buffered.splice(0))
-        enqueueNotification(() => update(item))
-      await notificationLane
-    },
-    async interrupt(): Promise<void> {
-      if (isClosing()) return
-      if (state.failureError) throw runtimeExitedError()
-      if (!isReady()) return
-      state.activeTurn?.abort.abort()
-      cancelPermissions()
-      if (state.interrupting) return state.interrupting
-      if (controlActive > 0) return
-      // Children stay registered when canceled so they are neither reopened nor left unclosed.
-      const canceling = subagents.cancelRunning()
-      // agy 1.5.16+ session/cancel (ForceStopTree) uses a 5s CancelGrace (exceeding Paseo's 2s
-      // interrupt budget), can leave detached OS process groups on timeout, and leaves subagent
-      // metadata as SUBAGENT_STATE_ALIVE instead of writing SUBAGENT_STATE_KILLED; retire and
-      // reload the runtime (with a fresh RuntimeEpoch) when children or background work are active.
-      const task = runControl(async (defer) => {
-        const needsRelaunch = await raceTimeout(
-          Promise.all([
-            Promise.all(canceling),
-            hasBackgroundWork().catch(() => true),
-          ]).then(([, activeBg]) => canceling.length > 0 || activeBg),
-          options.backgroundProbeTimeoutMs ?? 200,
-          () => true,
-        )
-        if (isClosing()) return
-        if (state.failureError) throw runtimeExitedError()
-        if (needsRelaunch) {
-          await replaceRuntime({
-            skipPermissions: Boolean(state.metadata.fullAccess),
-            sendCancel: true,
-            deferReload: defer,
-          })
-          return
-        }
-        const active =
-          state.activeTurn?.activePrompt?.transport === currentTransport
-            ? state.activeTurn.activePrompt
-            : null
-        try {
-          await currentTransport.request(
-            (async () => {
-              await currentTransport.rpc.cancel({
-                sessionId: state.nativeId,
-              })
-              if (active) await active.settled
-            })(),
-            {
-              timeoutMs: options.cancelConvergenceTimeoutMs ?? 350,
-              fatalOnTimeout: false,
-            },
-          )
-        } catch {
-          if (isClosing()) return
-          if (state.failureError) throw runtimeExitedError()
-          await replaceRuntime({
-            skipPermissions: Boolean(state.metadata.fullAccess),
-            sendCancel: false,
-            deferReload: defer,
-          })
-        }
-      })
-      const settled = task.finally(() => {
-        if (state.interrupting === settled) state.interrupting = null
-      })
-      state.interrupting = settled
-      await settled
-    },
-    relaunchForPermissions,
-    replenishStandby,
-    close(): Promise<void> {
-      if (closing) return closing
-      const wasReady = state.phase === 'ready'
-      const closingTurn = state.activeTurn
-      state.phase = 'closing'
-      closingTurn?.observation?.stop()
-      closingTurn?.abort.abort()
-      resolveCommands()
-      closing = (async () => {
-        cancelPermissions()
-        subagents.closeAll()
-        if (closingTurn) finishTurnOnce(closingTurn.id, 'canceled')
-        else terminalize('canceled')
-        state.phase = 'silenced'
-        const disposable =
-          !state.persisted &&
-          (config?.persist === false || !state.hasPrompted) &&
-          sessionIdPattern.test(state.nativeId)
-        const closeOk = disposable
-          ? await closeDisposableSession(currentTransport, state.nativeId)
-          : false
-        await closingTurn?.observation?.dispose()
-        const recyclable =
-          disposable &&
-          wasReady &&
-          closeOk &&
-          !state.failureError &&
-          !state.skipPermissions &&
-          !sessionWrap?.length &&
-          !hasSkipPermissionsFlag(launch) &&
-          controlActive === 0 &&
-          !state.interrupting &&
-          !retiring.has(currentTransport) &&
-          !state.hasPrompted &&
-          mcpServerNames.length === 0 &&
-          currentAttachable !== undefined &&
-          currentAttachable.transport === currentTransport &&
-          currentAttachable.reusable &&
-          options.standby !== undefined
-        let recycled = false
-        if (recyclable) {
-          recycled = await options.standby!.recycle(
-            currentAttachable!,
-            effectiveLaunch(launch, state.skipPermissions),
-            spawnCwd,
-            sessionEnv,
-          )
-          if (recycled) transports.untrack(currentTransport)
-        }
-        const cleaned = recycled
-          ? true
-          : await currentTransport.close().then(
-              () => true,
-              () => false,
-            )
-        if (disposable && cleaned)
-          await removeSessionArtifacts(appData, state.nativeId).catch(
-            () => undefined,
-          )
-      })()
-      return closing
-    },
-  }
-}
-
-type NativeConfigKey = 'model' | 'thought_level' | 'mode'
-
-function selectedConfigValue(
-  current: ReturnType<typeof configState>,
-  key: NativeConfigKey,
-): string | undefined {
-  return key === 'model'
-    ? current.model
-    : key === 'mode'
-      ? current.mode
-      : current.thinkingOption
-}
-
-function isAdvertisedConfigOption(
-  metadata: SessionMetadata,
-  current: ReturnType<typeof configState>,
-  key: NativeConfigKey,
-): boolean {
-  return (
-    Boolean(
-      metadata.configOptions?.some((o) => o.id === key || o.category === key),
-    ) &&
-    (key !== 'thought_level' || current.thinkingOptions.length > 0)
-  )
-}
-
-async function applyNativeConfigOption(
-  transport: ReturnType<typeof connectAcp>,
-  nativeId: string,
-  metadata: NewSessionResponse & SessionMetadata,
-  key: NativeConfigKey,
-  value: string | undefined,
-  strict = false,
-): Promise<boolean> {
-  if (!value) return false
-  const option = metadata.configOptions?.find(
-    (o) => o.id === key || o.category === key,
-  )
-  if (!option) {
-    if (strict) throw new Error(`agy does not advertise ${key}`)
-    return false
-  }
-  if (option.currentValue === value) return false
-  const result = await transport.request(
-    transport.rpc.setSessionConfigOption({
-      sessionId: nativeId,
-      configId: option.id,
-      value,
-    }),
-  )
-  metadata.configOptions = result.configOptions
-  return true
-}
-
-type ConfigurePolicy = 'strict' | 'open' | 'restore'
-
-function isKnownConfigChoice(
-  current: ReturnType<typeof configState>,
-  key: NativeConfigKey,
-  value: string,
-): boolean {
-  const choices =
-    key === 'model'
-      ? current.models
-      : key === 'mode'
-        ? current.modes
-        : current.thinkingOptions
-  return choices.some((o) => o.id === value)
-}
-
-async function configureSession(
-  session: Session,
-  changes: Pick<
-    ProviderConfigChanges,
-    'model' | 'mode' | 'thinkingOption' | 'settings'
-  >,
-  policy: ConfigurePolicy = 'strict',
-) {
-  session.assertAlive()
-  if (changes.settings && Object.keys(changes.settings).length)
-    throw new Error('Custom settings are not supported')
-  const isBestEffort = (key: NativeConfigKey) =>
-    policy === 'restore' || (policy === 'open' && key === 'thought_level')
-  const entries = [
-    ['model', changes.model],
-    ['thought_level', changes.thinkingOption],
-    ['mode', changes.mode],
-  ] as const
-  const initial = configState(session.state.metadata)
-  for (const [key, value] of entries) {
-    if (value == null || isBestEffort(key)) continue
-    if (key === 'mode' && value === FULL_ACCESS_MODE_ID) continue
-    // Switching `model` dynamically adds or removes `thought_level`, so re-evaluate it after `model`.
-    if (key === 'thought_level' && changes.model != null) continue
-    if (value === selectedConfigValue(initial, key)) continue
-    if (!isAdvertisedConfigOption(session.state.metadata, initial, key))
-      throw new Error(`agy does not advertise ${key}`)
-  }
-  const willSwitchModel =
-    changes.model != null &&
-    changes.model !== initial.model &&
-    (!isBestEffort('model') ||
-      (isAdvertisedConfigOption(session.state.metadata, initial, 'model') &&
-        isKnownConfigChoice(initial, 'model', changes.model)))
-  if (willSwitchModel) {
-    await session.refreshCompactionWindow({ model: initial.model })
-  }
-  let mutated = false
-  let succeeded = false
-  try {
-    for (const [key, value] of entries) {
-      if (value == null) continue
-      const current = configState(session.state.metadata)
-      if (value === selectedConfigValue(current, key)) continue
-      const isFullAccess = key === 'mode' && value === FULL_ACCESS_MODE_ID
-      if (!isFullAccess) {
-        if (!isAdvertisedConfigOption(session.state.metadata, current, key)) {
-          if (
-            isBestEffort(key) ||
-            (key === 'thought_level' && changes.model != null)
-          )
-            continue
-          throw new Error(`agy does not advertise ${key}`)
-        }
-        if (isBestEffort(key) && !isKnownConfigChoice(current, key, value))
-          continue
-      }
-      if (key === 'mode') {
-        await session.relaunchForPermissions(isFullAccess)
-        session.assertAlive()
-        session.state.metadata.fullAccess = isFullAccess
-        mutated = true
-        if (isFullAccess) {
-          const nativeModes = configState({
-            ...session.state.metadata,
-            fullAccess: false,
-          }).modes.map((m) => m.id)
-          const target = ['accept-edits', 'default'].find((m) =>
-            nativeModes.includes(m),
-          )
-          await applyNativeConfigOption(
-            session.transport,
-            session.state.nativeId,
-            session.state.metadata,
-            key,
-            target,
-          )
-          continue
-        }
-      }
-      const applied = await applyNativeConfigOption(
-        session.transport,
-        session.state.nativeId,
-        session.state.metadata,
-        key,
-        value,
-        !isBestEffort(key),
-      )
-      mutated ||= applied
+        publishUsage({ contextWindowUsedTokens: persistedEst })
     }
-    succeeded = true
-  } finally {
-    if (currentModelId(session.state.metadata) !== initial.model) {
-      await session.drain()
-      session.syncModelContextWindow()
-    }
-    if (succeeded || mutated) session.publishConfig()
+    if (emittedCmds === undefined && !unavail()) await this.waitForCommands()
+    ;(checkOpen('ready'), (phase = 'ready'))
+    if (deferredUsage) publishUsage({})
+    emit({ type: 'session.ready', requestId: input.requestId })
   }
-}
-
-function mcpServers(config: ProviderSessionConfig): McpServer[] {
-  return Object.entries(config.mcpServers).map(([name, server]) =>
-    server.type === 'stdio'
-      ? {
-          name,
-          command: server.command,
-          args: server.args ?? [],
-          env: Object.entries(server.env ?? {}).map(([name, value]) => ({
-            name,
-            value,
-          })),
-        }
-      : {
-          name,
-          type: server.type,
-          url: server.url,
-          headers: Object.entries(server.headers ?? {}).map(
-            ([name, value]) => ({ name, value }),
-          ),
-        },
-  )
-}
-
-async function promptSession(
-  session: Session,
-  input: Prompt,
-  emit: SessionOptions['emit'],
-) {
-  const p = input.prompt
-  if (session.state.prompts.has(p.clientMessageId)) return
-  if (p.clearPendingPermissions) session.cancelPermissions()
-  if (session.isClosing()) throw new Error('Session is closing')
-  if (!session.isReady()) throw new Error('Session is not ready')
-  if (session.state.activeTurn)
-    throw new Error('Session already has an active turn')
-  session.assertAlive()
-  if (p.delivery === 'steer' || p.outputSchema)
-    throw new Error('Steering and output schemas are not supported')
-  if (session.spawnCwd !== session.cwd)
-    throw new Error(`Working directory does not exist: ${session.cwd}`)
-  const blocks: ContentBlock[] =
-    p.input.type === 'command'
-      ? [
-          {
-            type: 'text',
-            text: `/${p.input.name} ${p.input.arguments}`.trim(),
-          },
-        ]
-      : p.input.content.map(promptContent)
-  const turnId = randomUUID()
-  const turnAbort = new AbortController()
-  const turn: ActiveTurnState = {
-    id: turnId,
-    abort: turnAbort,
-    running: false,
-    finished: false,
-    inSettle: false,
-    hadContextUsage: false,
-    hadModelOutput: false,
-    sawPostRpcAcp: false,
-    estimatedTokens: undefined,
-    handledElicitations: [],
-    wakeupQuestionDeclined: false,
-    deniedToolCallIds: new Set(),
-    toolCallIds: new Set(),
-    foregroundAcp: [],
-    activePrompt: null,
-    observation: null,
-  }
-  session.state.activeTurn = turn
-  let started = false
-  const isFirstNewPrompt =
-    !session.state.persisted && !session.state.hasPrompted
-  session.state.hasPrompted = true
-  setBounded(
-    session.state.prompts,
-    p.clientMessageId,
-    true,
-    PROMPT_DEDUPE_LIMIT,
-  )
-  if (isFirstNewPrompt) session.replenishStandby()
-  session.timeline.boundary()
-  emit({
-    type: 'timeline.item',
-    sessionId: session.id,
-    item: {
+  async function prompt(input: In<'session.prompt'>) {
+    const p = input.prompt,
+      cid = p.clientMessageId,
+      pi = p.input
+    if (prompts.has(cid)) return
+    if (p.clearPendingPermissions) cancelPerms()
+    assertReady()
+    if (st.activeTurn) throw new Error('Session already has an active turn')
+    if (p.delivery === 'steer' || p.outputSchema)
+      throw new Error('Steering and output schemas are not supported')
+    if (spawnCwd !== cwd)
+      throw new Error(`Working directory does not exist: ${cwd}`)
+    const blocks: acp.ContentBlock[] =
+      pi.type === 'command'
+        ? [{ type: 'text', text: `/${pi.name} ${pi.arguments}`.trim() }]
+        : pi.content.map(M.promptContent)
+    const turnId = randomUUID(),
+      turn = newTurn(turnId),
+      sig = turn.abort.signal
+    ;((st.activeTurn = turn),
+      C.setBounded(prompts, cid, true, 1000),
+      timeline.boundary())
+    const text = blocks
+      .map((c) => (c.type === 'text' ? c.text : '[image]'))
+      .join('\n')
+    emitTimeline({
       type: 'user_message',
-      id: `${session.id}:user:${p.clientMessageId}`,
-      text: blocks
-        .map((c) => (c.type === 'text' ? c.text : '[image]'))
-        .join('\n'),
-      clientMessageId: p.clientMessageId,
-    },
-  })
-  emit({
-    type: 'session.prompt_result',
-    sessionId: session.id,
-    clientMessageId: p.clientMessageId,
-    result: { type: 'turn', turnId },
-  })
-  emit({
-    type: 'session.turn',
-    sessionId: session.id,
-    turnId,
-    state: 'started',
-  })
-  const nativeId = session.state.nativeId
-  let minStepIndex: number | undefined
-  let observation: BrainTurnObservation | undefined
-  let observationTransport = session.transport
-  let effectiveUsage: Usage | null | undefined
-  let lastStep: StepUsage | undefined
-  let turnEstimatedTokens: number | undefined
-  let turnWokeUp = false
-  let turnWakeupUsage: StepUsage | undefined
-  let pendingFinish:
-    { status: 'completed' | 'canceled' | 'failed'; error?: string } | undefined
-  const isCurrent = () =>
-    session.state.activeTurn === turn &&
-    !session.isClosing() &&
-    session.state.nativeId === nativeId &&
-    session.transport === observationTransport
-  const settleTurnUsage = (isError: boolean) => {
-    if (!started) return
-    const preserveContext = turn.hadContextUsage && !turnWokeUp
-    const fallbackContextUsed =
-      !preserveContext &&
-      !lastStep &&
-      turnEstimatedTokens !== undefined &&
-      (!isError || isCurrent())
-        ? turnEstimatedTokens
-        : undefined
-    if (effectiveUsage || turnWakeupUsage) {
-      const next = promptUsage(effectiveUsage, {
-        preserveContext,
-        lastStep,
-        wakeup: turnWakeupUsage,
-      })
-      if (
-        next.contextWindowUsedTokens === undefined &&
-        fallbackContextUsed !== undefined
-      ) {
-        next.contextWindowUsedTokens = fallbackContextUsed
-      }
-      session.publishUsage(next)
-    } else if (lastStep && !preserveContext && (!isError || isCurrent())) {
-      session.publishStepContext(lastStep)
-    } else if (fallbackContextUsed !== undefined) {
-      session.publishUsage({ contextWindowUsedTokens: fallbackContextUsed })
-    } else if (!isError || isCurrent()) {
-      session.syncModelContextWindow()
-    }
-  }
-  const stopObservation = () => observation?.stop()
-  turnAbort.signal.addEventListener('abort', stopObservation, { once: true })
-  const waitPrompt = async () => {
-    turnAbort.signal.throwIfAborted()
-    const transport = session.transport
-    let settledOutcome:
-      | {
-          ok: true
-          value: Awaited<ReturnType<typeof session.transport.rpc.prompt>>
-        }
-      | { ok: false; error: unknown }
-      | null = null
-    const outcome = transport.rpc
-      .prompt({
-        sessionId: nativeId,
-        prompt: blocks,
-      })
-      .then(
-        (value) => {
-          if (
-            session.state.activeTurn === turn &&
-            session.transport === transport
-          )
-            turn.inSettle = true
-          return (settledOutcome = { ok: true as const, value })
-        },
-        (error) => (settledOutcome = { ok: false as const, error }),
-      )
-    const promptEntry = {
-      transport,
-      settled: outcome.then(() => undefined),
-    }
-    turn.activePrompt = promptEntry
-    let aborted!: () => void
-    const cancellation = new Promise<null>((resolve) => {
-      aborted = () => resolve(null)
+      id: `${id}:user:${cid}`,
+      text,
+      clientMessageId: cid,
     })
-    turnAbort.signal.addEventListener('abort', aborted, { once: true })
+    emit({
+      type: 'session.prompt_result',
+      clientMessageId: cid,
+      result: { type: 'turn', turnId },
+    })
+    emit({ type: 'session.turn', turnId, state: 'started' })
+
+    const { nativeId } = st
+    let minStep = -1,
+      wokeUp = false
+    let watcher: brain.ForegroundWatcher | undefined,
+      tt = transport
+    let rpcUsage: acp.Usage | null | undefined
+    let lastStep: M.StepUsage | undefined, wakeUsage: M.StepUsage | undefined
+    let finish: { status: TurnStatus; error?: string } | undefined
+    const live = () =>
+      st.activeTurn === turn && !isClosing() && st.nativeId === nativeId
+    const cur = () => live() && transport === tt
+    const stopW = () => watcher?.stop()
+    sig.addEventListener('abort', stopW, { once: true })
+    const finalizeUsage = async (isErr: boolean) => {
+      stopW()
+      if (!turn.running || isClosing()) return
+      ;(await interrupting?.catch(NOOP), await drain())
+      if (live()) {
+        await watcher?.drain().catch(NOOP)
+        const tail = await bio
+          .readLatestStepUsage(brainRoot, nativeId, minStep)
+          .catch(UNDEF)
+        if (tail && tail.lastStepIndex >= (watcher?.usage.latestStep ?? -1)) {
+          recordStep(tail.lastStepIndex)
+          if (tail.lastStepUsage) lastStep = tail.lastStepUsage
+        }
+        lastStep ??= watcher?.usage.latest
+      }
+      const est = (await readWin().catch(UNDEF))?.estimatedTokens ?? turn.est
+      const preserve = turn.gotCtx && !wokeUp
+      const fbEst = !preserve && !lastStep ? est : undefined
+      if (rpcUsage || wakeUsage) {
+        const next = M.promptUsage(rpcUsage, {
+          preserveContext: preserve,
+          lastStep,
+          wakeup: wakeUsage,
+        })
+        if (fbEst !== undefined) next.contextWindowUsedTokens ??= fbEst
+        publishUsage(next)
+      } else if (lastStep && !preserve && (!isErr || cur())) pubStep(lastStep)
+      else if (fbEst !== undefined)
+        publishUsage({ contextWindowUsedTokens: fbEst })
+      else if (!isErr || cur()) syncWindow()
+    }
     try {
-      if (turnAbort.signal.aborted) aborted()
-      let result = await Promise.race([outcome, cancellation])
-      if (!result) {
-        if (session.isClosing()) throw turnAbort.signal.reason
-        await session.state.interrupting
-        if (session.isClosing()) throw turnAbort.signal.reason
-        result = settledOutcome
-        if (!result) {
-          if (session.state.failureError) throw session.state.failureError
-          if (transport.closed || session.transport !== transport) {
-            turnAbort.signal.throwIfAborted()
+      ;(await waitForRuntimeReady(sig), sig.throwIfAborted())
+      ;((tt = transport), (turn.running = true))
+      const [readStep, stepBase] = await Promise.all([
+        bio.readLastStepIndex(brainRoot, nativeId).catch(() => -1),
+        db.captureConversationStepBaseline(brainRoot, nativeId),
+      ])
+      st.lastKnownStepIndex = minStep = Math.max(
+        st.lastKnownStepIndex,
+        runtimeEpoch?.afterStepIndex ?? -1,
+        readStep,
+      )
+      sig.throwIfAborted()
+      const obsBase = {
+        minStepIndex: minStep,
+        pollIntervalMs: opts.observationPollIntervalMs,
+        onStep: recordStep,
+      }
+      let settling = false
+      turn.watcher = watcher = brain.watchForegroundTranscript({
+        ...obsBase,
+        root: brainRoot,
+        nativeId,
+        sessionId: id,
+        reader: opts.createTranscriptReader?.(),
+        isCurrent: () => cur() && !settling,
+        onUsage: (u) => (turn.gotCtx ? false : void pubStep(u)),
+        onItem: emitItem,
+      })
+      let rpcRes: RpcRes | null = null
+      const pendingRpc = tt.rpc
+        .prompt({ sessionId: nativeId, prompt: blocks })
+        .then(
+          (v) => (
+            cur() && (turn.inSettle = true),
+            (rpcRes = { ok: true, value: v })
+          ),
+          (error) => (rpcRes = { ok: false, error }),
+        )
+      turn.rpc = { t: tt, done: pendingRpc.then(NOOP) }
+      let res = await rt.raceAbort(pendingRpc, sig).catch(() => null)
+      if (!res) {
+        if (isClosing()) throw sig.reason
+        await interrupting
+        if (isClosing()) throw sig.reason
+        if (!(res = rpcRes)) {
+          if (failure) throw failure
+          if (tt.closed || transport !== tt) {
+            sig.throwIfAborted()
             throw new Error('ACP runtime closed during prompt')
           }
-          result = await outcome
+          res = await pendingRpc
         }
       }
-      if (!result.ok) throw result.error
-      return result.value
-    } finally {
-      if (turn.activePrompt === promptEntry) turn.activePrompt = null
-      turnAbort.signal.removeEventListener('abort', aborted)
-    }
-  }
-  const finalDrain = async () => {
-    observation?.stop()
-    if (session.isClosing()) return
-    await session.state.interrupting
-    await session.drain()
-    if (
-      session.state.activeTurn !== turn ||
-      session.isClosing() ||
-      session.state.nativeId !== nativeId
-    )
-      return
-    if (session.transport !== observationTransport && !turnAbort.signal.aborted)
-      return
-    observationTransport = session.transport
-    await observation?.drain()
-  }
-  let finalSnapshot: Promise<StepUsage | undefined> | undefined
-  const reconcileFinalSnapshot = (fallback?: StepUsage) =>
-    (finalSnapshot ??= (async () => {
-      if (minStepIndex === undefined) return
-      await finalDrain()
-      if (!isCurrent()) return
-      const observed = observation?.usage.latest ?? fallback
-      // A complete EOF can be newer than streamed rows; it is a measurement, not snapshot commit evidence.
-      const snapshot = await readLatestStepUsage(
-        session.brainRoot,
-        nativeId,
-        Math.max(minStepIndex, (observation?.usage.latestStepIndex ?? -1) - 1),
-      ).catch(() => undefined)
-      if (!isCurrent()) return
-      if (snapshot)
-        session.state.lastKnownStepIndex = Math.max(
-          session.state.lastKnownStepIndex,
-          snapshot.lastStepIndex,
+      turn.rpc = null
+      if (!res.ok) throw res.error
+      const result = res.value,
+        sr = result.stopReason
+      ;(watcher.stop(), await drain())
+      if (!cur() && !sig.aborted)
+        throw new Error('ACP runtime replaced during turn')
+      rpcUsage = M.hasPositivePromptUsage(result.usage)
+        ? result.usage
+        : undefined
+      let status: TurnStatus =
+        sr === 'cancelled'
+          ? 'canceled'
+          : sr === 'refusal'
+            ? 'failed'
+            : 'completed'
+      let turnError: string | undefined
+      const readHidden = () =>
+        db.readConversationStepError(brainRoot, nativeId, stepBase, sr)
+      if (sr === 'refusal')
+        turnError = (await readHidden()) ?? 'Request was refused.'
+      else if (status === 'completed') {
+        settling = turn.inSettle = true
+        const el = turn.elicitations
+        const r = await brain.settleBrainTurn(
+          brainRoot,
+          nativeId,
+          id,
+          emitItem,
+          {
+            ...obsBase,
+            signal: sig,
+            reader: opts.createTranscriptReader?.(),
+            seenCheckpoints: watcher.seenCheckpoints,
+            mcpServerNames: mcpServers,
+            onSubagents: subagents.rememberSubagents,
+            foregroundText: turn.fgText,
+            foregroundToolCallIds: turn.fgTools,
+            hasPostRpcAcp: () => turn.postRpc,
+            runtimeEpoch,
+            readHiddenError: readHidden,
+            acpToolCallIds: turn.toolCallIds,
+            drainAcp: drain,
+            toolSnapshot: (k) => timeline.toolCallSnapshot(k),
+            hasToolResult: (k) => timeline.hasToolResult(k),
+            onUsage: (u, w) =>
+              !cur() || (turn.gotCtx && !w) ? false : void pubStep(u),
+            deniedToolCallIds: turn.denied,
+            shouldUpdateTool: ({ id: tid, name, detail }) => {
+              const k =
+                detail.type === 'sub_agent' ? detail.childSessionId : undefined
+              return (
+                timeline.isRunning(tid) ||
+                (k !== undefined &&
+                  subagents.canLinkChild(k, nativeId, name) &&
+                  (!subagents.hasChild(k) || subagents.isChildResumable(k)))
+              )
+            },
+            transcriptGraceMs: turn.gotOut ? 2000 : 0,
+            stallTimeoutMs: opts.stallTimeoutMs,
+            retryTimeoutMs: opts.retryTimeoutMs,
+            isWaitingOnUser: () => permsMap.size > 0,
+            takeQuestionAnswer: (qs, w, k) => {
+              const i = el.findIndex(
+                (e) =>
+                  e.wokeUp === w &&
+                  (!k || !e.callId || e.callId === k) &&
+                  Q.sameNormalizedQuestions(e.questions, qs),
+              )
+              return i >= 0 ? el.splice(i, 1)[0] : undefined
+            },
+            isWakeupQuestionDeclined: () => turn.declinedWake,
+          },
         )
-      return snapshot?.lastStepUsage ?? observed
-    })())
-  const finalizeTurnUsage = async (isError: boolean) => {
-    lastStep = isError
-      ? await reconcileFinalSnapshot(lastStep).catch(
-          () => observation?.usage.latest,
-        )
-      : await reconcileFinalSnapshot(lastStep)
-    if (!session.isClosing() && session.state.nativeId === nativeId) {
-      const refreshed = isError
-        ? await session.refreshCompactionWindow().catch(() => undefined)
-        : await session.refreshCompactionWindow()
-      const estimated = refreshed?.estimatedTokens ?? turn.estimatedTokens
-      turnEstimatedTokens = isError
-        ? (turnEstimatedTokens ?? estimated)
-        : estimated
-    }
-    turnWokeUp ||= observation?.wokeUp === true
-  }
-  try {
-    await session.waitForRuntimeReady(turnAbort.signal)
-    turnAbort.signal.throwIfAborted()
-    observationTransport = session.transport
-    turn.running = true
-    started = true
-    const [readStep, stepErrorBaseline] = await Promise.all([
-      readLastStepIndex(session.brainRoot, session.state.nativeId).catch(
-        () => -1,
-      ),
-      captureConversationStepBaseline(
-        session.brainRoot,
-        session.state.nativeId,
-      ),
-    ])
-    minStepIndex = Math.max(
-      session.state.lastKnownStepIndex,
-      session.state.runtimeEpoch?.afterStepIndex ?? -1,
-      readStep,
-    )
-    session.state.lastKnownStepIndex = minStepIndex
-    turnAbort.signal.throwIfAborted()
-    observation = (
-      session.createObservation ??
-      ((...args: ConstructorParameters<typeof BrainTurnObservation>) =>
-        new BrainTurnObservation(...args))
-    )(
-      session.brainRoot,
-      nativeId,
-      session.id,
-      minStepIndex,
-      {
-        isCurrent,
-        onUsage: (usage) => {
-          if (turn.hadContextUsage && !observation?.wokeUp) return false
-          session.publishStepContext(usage)
-        },
-        onItem: session.emitItem,
-        onBoundary: (index, reconciled) => {
-          if (!isCurrent() || index < 0) return
-          session.state.lastKnownStepIndex = reconciled
-            ? index
-            : Math.max(session.state.lastKnownStepIndex, index)
-        },
-      },
-      session.observationPollIntervalMs,
-      session.createTranscriptReader?.(),
-      session.state.runtimeEpoch?.afterStepIndex ?? -1,
-    )
-    turn.observation = observation
-    observation.start()
-    const result = await waitPrompt()
-    await session.drain()
-    if (!isCurrent() && !turnAbort.signal.aborted)
-      throw new Error('ACP runtime replaced during turn')
-    effectiveUsage = hasPositivePromptUsage(result.usage)
-      ? result.usage
-      : undefined
-    let status: 'completed' | 'canceled' | 'failed' =
-      result.stopReason === 'cancelled'
-        ? 'canceled'
-        : result.stopReason === 'refusal'
-          ? 'failed'
-          : 'completed'
-    let turnError: string | undefined
-    const readHiddenStepError = () =>
-      readConversationStepError(
-        session.brainRoot,
-        session.state.nativeId,
-        stepErrorBaseline,
-        result.stopReason,
-      )
-    if (result.stopReason === 'refusal') {
-      const hiddenError = await readHiddenStepError()
-      turnError = hiddenError?.message ?? 'Request was refused.'
-    } else if (status === 'completed') {
-      turn.inSettle = true
-      const settled = await settleBrainTurn(
-        session.brainRoot,
-        session.state.nativeId,
-        session.id,
-        session.emitItem,
-        {
-          signal: turnAbort.signal,
-          observation,
-          mcpServerNames: session.mcpServerNames,
-          onSubagents: session.subagents.rememberSubagents,
-          minStepIndex,
-          runtimeEpoch: session.state.runtimeEpoch,
-          readHiddenError: async () => (await readHiddenStepError())?.message,
-          // Pass the live Set by reference so post-RPC wakeup tool_call notifications remain visible while settling.
-          acpToolCallIds: turn.toolCallIds,
-          drainAcp: session.drain,
-          toolSnapshot: (id) => session.timeline.toolCallSnapshot(id),
-          hasToolResult: (id) => session.timeline.hasToolResult(id),
-          onWakeupState: (wakeup) => {
-            turnWokeUp = wakeup.wokeUp
-            turnWakeupUsage = wakeup.wakeupUsage
-          },
-          foregroundAcp: [...turn.foregroundAcp],
-          hasPostRpcAcp: () => turn.sawPostRpcAcp,
-          deniedToolCallIds: turn.deniedToolCallIds,
-          shouldUpdateTool: (item) =>
-            session.timeline.isRunning(item.id) ||
-            (item.detail.type === 'sub_agent' &&
-              item.detail.childSessionId !== undefined &&
-              session.subagents.canLinkChild(
-                item.detail.childSessionId,
-                session.state.nativeId,
-                item.name,
-              ) &&
-              // Unknown children open, interrupted ones resume.
-              (!session.subagents.hasChild(item.detail.childSessionId) ||
-                session.subagents.isChildResumable(
-                  item.detail.childSessionId,
-                ))),
-          onStep: (stepIndex) => {
-            if (stepIndex > session.state.lastKnownStepIndex)
-              session.state.lastKnownStepIndex = stepIndex
-          },
-          // A model turn always writes USER_INPUT; give agy a moment to flush it. Native commands may write none.
-          transcriptGraceMs: turn.hadModelOutput ? 2000 : 0,
-          stallTimeoutMs: session.stallTimeoutMs,
-          retryTimeoutMs: session.retryTimeoutMs,
-          isWaitingOnUser: () => session.permissions.size > 0,
-          isWaitingOnQuestion: () =>
-            [...session.permissions.values()].some(
-              (permission) => permission.type === 'question',
-            ),
-          takeQuestionAnswer: (questions, wokeUp, callId) => {
-            const index = turn.handledElicitations.findIndex(
-              (entry) =>
-                entry.wokeUp === wokeUp &&
-                (!callId || !entry.callId || entry.callId === callId) &&
-                sameNormalizedQuestions(entry.questions, questions),
-            )
-            if (index >= 0) return turn.handledElicitations.splice(index, 1)[0]
-          },
-          isWakeupQuestionDeclined: () => turn.wakeupQuestionDeclined,
-        },
-      )
-      await session.subagents.syncKilledChildren()
-      status = settled.status
-      turnError = settled.error
-      lastStep = settled.lastStepUsage
-      turnWokeUp = Boolean(settled.wokeUp)
-      turnWakeupUsage = settled.wakeupUsage
-      if (!turnAbort.signal.aborted && !session.isUnavailable()) {
-        if (settled.status === 'failed') {
-          await session.subagents.flushActive()
-        }
-        const needsFailureCleanup =
-          Boolean(settled.stalled) ||
-          (settled.status === 'failed' &&
-            (session.subagents.hasRunningChildren() ||
-              (await session.hasBackgroundWork().catch(() => false))))
-        if (needsFailureCleanup) {
-          await session.interrupt().catch(() => undefined)
-        }
-      }
-      if (
-        status === 'completed' &&
-        !turnAbort.signal.aborted &&
-        !session.isUnavailable()
-      ) {
-        const hiddenError = await readHiddenStepError()
-        if (hiddenError) {
-          status = 'failed'
-          turnError = hiddenError.message
-        } else if (result.stopReason === 'end_turn') {
-          const silentError = extractSilentExecutorError(turn.foregroundAcp)
-          if (silentError) {
-            status = 'failed'
-            turnError = silentError
+        await subagents.syncKilledChildren()
+        status = r.status
+        turnError = r.error
+        lastStep = r.lastStepUsage
+        wakeUsage = r.wakeupUsage
+        wokeUp = !!r.wokeUp
+        if (!sig.aborted && !unavail()) {
+          if (status === 'failed') await subagents.flushActive()
+          if (
+            r.stalled ||
+            (status === 'failed' &&
+              (subagents.hasRunningChildren() ||
+                (await hasBgWork().catch(FALSE))))
+          )
+            await interrupt().catch(NOOP)
+          if (status === 'completed') {
+            const err =
+              (await readHidden()) ??
+              (sr === 'end_turn'
+                ? extractSilentExecutorError(turn.lastText)
+                : undefined)
+            if (err) ((status = 'failed'), (turnError = err))
           }
         }
       }
+      if (turn.declinedWake && !sig.aborted)
+        (await interrupt(), (status = 'canceled'))
+      await finalizeUsage(false)
+      if (!isClosing() && failure) throw exitedErr(failure)
+      if (sig.aborted) {
+        if (!isUserCancel(sig)) sig.throwIfAborted()
+        if (status !== 'failed') status = 'canceled'
+      }
+      finish = { status, error: turnError }
+    } catch (error) {
+      const restartErr = isClosing()
+        ? undefined
+        : await interrupting?.then(UNDEF, (e: unknown) => e)
+      await finalizeUsage(true)
+      finish =
+        !failure && !restartErr && isUserCancel(sig)
+          ? { status: 'canceled' }
+          : {
+              status: 'failed',
+              error: C.formatErrorMessage(failure ?? restartErr ?? error),
+            }
+    } finally {
+      ;(sig.removeEventListener('abort', stopW), stopW())
+      if (st.activeTurn === turn) {
+        const clear = () =>
+          st.activeTurn === turn &&
+          ((st.activeTurn = null), timeline.boundary())
+        cancelPerms()
+        if (finish) finishTurn(turnId, finish.status, finish.error, clear)
+        clear()
+      }
     }
-    if (turn.wakeupQuestionDeclined && !turnAbort.signal.aborted) {
-      await session.interrupt()
-      status = 'canceled'
-    }
-    await finalizeTurnUsage(false)
-    if (!session.isClosing() && session.state.failureError)
-      throw sessionRuntimeExitedError(session.state.failureError)
-    if (turnAbort.signal.aborted) {
-      if (!isUserCancelAbort(turnAbort.signal))
-        turnAbort.signal.throwIfAborted()
-      // Stall or child failures cancel the runtime for cleanup without changing their terminal status.
-      if (status !== 'failed') status = 'canceled'
-    }
-    settleTurnUsage(false)
-    pendingFinish = { status, error: turnError }
-  } catch (error) {
-    const restartError = session.isClosing()
-      ? undefined
-      : await session.state.interrupting?.then(
-          () => undefined,
-          (err: unknown) => err,
-        )
-    await finalizeTurnUsage(true)
-    settleTurnUsage(true)
-    const failure = session.state.failureError ?? restartError ?? error
-    pendingFinish =
-      !session.state.failureError &&
-      !restartError &&
-      isUserCancelAbort(turnAbort.signal)
-        ? { status: 'canceled' }
-        : { status: 'failed', error: formatErrorMessage(failure) }
+  }
+  function close(): Promise<void> {
+    if (closing) return closing
+    const turn = st.activeTurn
+    ;((phase = 'closing'), transportGen++)
+    ;(turn?.watcher?.stop(), turn?.abort.abort(), wakeCmds())
+    return (closing = (async () => {
+      ;(cancelPerms(), subagents.closeAll())
+      if (turn) finishTurn(turn.id, 'canceled')
+      else terminalize('canceled')
+      phase = 'silenced'
+      const disp =
+        !persisted &&
+        (config?.persist === false || prompts.size === 0) &&
+        C.sessionIdPattern.test(st.nativeId)
+      if (disp) await rt.closeDisposableSession(transport, st.nativeId)
+      const cleaned = await transport.close().then(TRUE, FALSE)
+      if (disp && cleaned)
+        await pf.removeSessionArtifacts(appData, st.nativeId).catch(NOOP)
+    })())
+  }
+  transport = spawnRuntime(skipPerms)
+  const onAbort = () => void transport.close().catch(NOOP)
+  closeSignal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    initialized = await rt.initializeAcp(transport, closeSignal)
+  } catch (e) {
+    await transport.close().catch(NOOP)
+    throw e
   } finally {
-    turnAbort.signal.removeEventListener('abort', stopObservation)
-    const disposing = observation?.dispose()
-    if (session.state.activeTurn === turn) {
-      const clearTurnState = () => {
-        if (session.state.activeTurn !== turn) return
-        session.state.activeTurn = null
-        session.timeline.boundary()
+    closeSignal?.removeEventListener('abort', onAbort)
+  }
+  async function handle(input: SessionReq) {
+    if (input.type === 'session.prompt') return prompt(input)
+    if (input.type === 'session.permission')
+      return resolvePerm(input.permissionId, input.response)
+    if (input.type === 'session.can_stop_runtime')
+      return emit({
+        type: input.type,
+        requestId: input.requestId,
+        canStop: await canStop(),
+      })
+    if (input.type === 'session.configure') {
+      assertReady()
+      if (st.activeTurn) throw new Error(BUSY_CFG)
+      await runControl(async () => {
+        if (st.activeTurn?.running) throw new Error(BUSY_CFG)
+        await configure(input.changes)
+      })
+    } else if (input.type === 'session.interrupt') await interrupt()
+    else throw new Error(`Unsupported operation: ${input.type}`)
+    opts.emit({ type: 'request.completed', requestId: input.requestId })
+  }
+  const api = {
+    id,
+    brainRoot,
+    timeline,
+    state: st,
+    opened: false,
+    closedEmitted: false,
+    get transport() {
+      return transport
+    },
+    isClosing,
+    drain,
+    publishUsage,
+    waitForCommands,
+    waitForRuntimeReady,
+    open,
+    handle,
+    close,
+  }
+  return api
+}
+
+type Session = Awaited<ReturnType<typeof createSession>>
+type Opening = { promise: Promise<Session>; abort: AbortController }
+
+export class SessionManager {
+  private sessions = new Map<string, Session>()
+  private opening = new Map<string, Opening>()
+  private transports = new rt.TransportTracker()
+  private closed = false
+  private ac = new AbortController()
+  private readonly opts: SessionOptions
+  constructor(opts: SessionOptions) {
+    this.opts = opts
+  }
+  start(
+    id: string,
+    cwd: string,
+    config?: P.ProviderSessionConfig,
+    o?: { allowMissingCwd?: boolean },
+    signal?: AbortSignal,
+  ) {
+    if (this.closed) throw new Error(CLOSED)
+    const sig = signal
+      ? AbortSignal.any([this.ac.signal, signal])
+      : this.ac.signal
+    return createSession(
+      id,
+      cwd,
+      config,
+      this.opts,
+      this.transports,
+      o?.allowMissingCwd,
+      sig,
+    )
+  }
+  private emitClosed(s: Session) {
+    if (!s.opened || s.closedEmitted) return
+    s.closedEmitted = true
+    this.opts.emit({ type: 'session.closed', sessionId: s.id })
+  }
+  async handle(input: P.ProviderInput) {
+    const { emit } = this.opts
+    if (input.type === 'session.open') {
+      const sid = input.sessionId,
+        cfg = input.config
+      if (this.sessions.has(sid) || this.opening.has(sid))
+        throw new Error('Session already open')
+      const abort = new AbortController()
+      const promise = this.start(
+        sid,
+        cfg.cwd,
+        cfg,
+        { allowMissingCwd: !!input.persistence },
+        abort.signal,
+      )
+      this.opening.set(sid, { promise, abort })
+      try {
+        const s = await promise
+        if (this.closed || abort.signal.aborted || s.isClosing()) {
+          await s.close().catch(NOOP)
+          throw new Error(this.closed ? CLOSED : CLOSED_BEFORE_OPEN)
+        }
+        this.sessions.set(sid, s)
+        try {
+          await s.open(input, () => this.closed)
+        } catch (err) {
+          ;(this.sessions.delete(sid), await s.close())
+          if (!s.opened || s.closedEmitted) throw err
+          emit({
+            type: 'request.failed',
+            requestId: input.requestId,
+            error: { message: C.formatErrorMessage(err) },
+          })
+          this.emitClosed(s)
+          throw new ReportedRequestError(err)
+        }
+      } finally {
+        this.opening.delete(sid)
       }
-      session.cancelPermissions()
-      if (pendingFinish) {
-        session.finishTurnOnce(
-          turnId,
-          pendingFinish.status,
-          pendingFinish.error,
-          clearTurnState,
-        )
-      }
-      clearTurnState()
+      return
     }
-    await disposing
-    if (!session.isUnavailable()) {
-      await session.syncBackgroundProbe()
+    if (!('sessionId' in input))
+      throw new Error(`Unsupported operation: ${input.type}`)
+    if (input.type === 'session.close') {
+      const existing = this.sessions.get(input.sessionId)
+      const pending = existing ? undefined : this.opening.get(input.sessionId)
+      if (!existing && !pending) throw new Error('Session is not open')
+      pending?.abort.abort(new Error(CLOSED_BEFORE_OPEN))
+      const s = existing ?? (await pending!.promise.catch(UNDEF))
+      if (s) (await s.close(), this.sessions.delete(s.id), this.emitClosed(s))
+      return emit({ type: 'request.completed', requestId: input.requestId })
     }
+    const s = this.sessions.get(input.sessionId)
+    if (!s) throw new Error('Session is not open')
+    return s.handle(input)
+  }
+  async close() {
+    ;((this.closed = true), this.ac.abort(new Error(CLOSED)))
+    for (const s of await Promise.all(
+      [...this.opening.values()].map((o) => o.promise.catch(UNDEF)),
+    ))
+      if (s) this.sessions.set(s.id, s)
+    await Promise.all([...this.sessions.values()].map((s) => s.close()))
+    await this.transports.closeAll()
   }
 }

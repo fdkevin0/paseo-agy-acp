@@ -14,19 +14,19 @@ import {
   watchBrain,
   type BrainWatchHandle,
 } from '../server/brain.ts'
-import { BrainTurnObservation } from '../server/brain-observer.ts'
 import {
   BrainNode,
   BrainTranscriptProjector,
 } from '../server/brain-projector.ts'
 import {
   StepDedupe,
+  TranscriptReader,
   isRetryWarning,
   RETRY_IDLE_TIMEOUT_MS,
   type InboxState,
 } from '../server/brain-io.ts'
 import { Timeline } from '../server/mapping.ts'
-import { flushObs, writeBrainTranscript, writeFileAtomic } from './helpers.ts'
+import { deferred, writeBrainTranscript, writeFileAtomic } from './helpers.ts'
 
 const id = '11111111-1111-4111-8111-111111111111'
 const inbox: InboxState = {
@@ -467,18 +467,18 @@ test('observedAt anchors timestamp-less retry warnings, clamps future mtimeMs, s
   rewriteNode.pruneRetrySteps(new Set([1])) // step 2 was removed in complete snapshot
   rewriteNode.reset(inbox, [])
   rewriteNode.ingest({ step_index: 1, type: 'USER_INPUT' })
-  rewriteNode.ingest(warning(2, 3))
+  rewriteNode.ingest(warning(2, 2))
   assert.equal(
     rewriteNode.failure(),
     undefined,
-    'pruned step index gets a fresh deadline when reused',
+    'pruned step index gets a fresh deadline even when reused with identical warning text',
   )
   t.mock.timers.tick(RETRY_IDLE_TIMEOUT_MS - 1)
   assert.equal(rewriteNode.failure(), undefined)
   t.mock.timers.tick(1)
   assert.match(
     rewriteNode.failure()!,
-    /attempt 3.*No retry recovery was observed/,
+    /attempt 2.*No retry recovery was observed/,
   )
 })
 
@@ -575,7 +575,6 @@ test('initial transcript reads anchor timestamp-less retry warnings to file mtim
       60_000,
       undefined,
       undefined,
-      undefined,
       10_000,
     )
     await handle.ready
@@ -596,69 +595,12 @@ test('initial transcript reads anchor timestamp-less retry warnings to file mtim
   }
 })
 
-test('BrainTurnObservation pre-attach buffering preserves mtimeMs across multi-turn preamble reads', async (t) => {
-  const T0 = 1_700_000_000_000
-  t.mock.timers.enable({ apis: ['Date'], now: T0 })
-  const root = await mkdtemp(join(tmpdir(), 'brain-retry-obs-'))
-  const sessionId = '44444444-4444-4444-8444-444444444444'
-  const writeRows = (rows: readonly Record<string, unknown>[], mtime?: Date) =>
-    writeBrainTranscript(root, sessionId, rows, mtime)
-
-  let observation: BrainTurnObservation | undefined
-  try {
-    // Turn 0 already on disk when Turn 1 observation starts.
-    await writeRows([
-      { step_index: 0, type: 'USER_INPUT', content: 'turn 0' },
-      quiet(1),
-    ])
-    observation = new BrainTurnObservation(
-      root,
-      sessionId,
-      'p',
-      1,
-      {
-        isCurrent: () => true,
-        onUsage: () => {},
-        onItem: () => {},
-      },
-      10,
-    )
-    await observation.poll()
-
-    // Turn 1 arrives and is buffered BEFORE settleBrainTurn calls attach().
-    const expiredDate = new Date(T0 - 20 * 60_000)
-    await writeRows(
-      [
-        { step_index: 0, type: 'USER_INPUT', content: 'turn 0' },
-        quiet(1),
-        { step_index: 2, type: 'USER_INPUT', content: 'turn 1' },
-        warning(3, 1),
-      ],
-      expiredDate,
-    )
-    await observation.poll()
-
-    const settled = await settleBrainTurn(root, sessionId, 'p', () => {}, {
-      minStepIndex: 1,
-      pollIntervalMs: 5,
-      observation,
-    })
-    assert.equal(settled.status, 'failed')
-    assert.equal(settled.stalled, true)
-    assert.match(settled.error ?? '', /attempt 1/)
-  } finally {
-    await observation?.dispose()
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
 test('settleChildren handles ENOENT -> appeared and torn initial reads without prematurely latching initialReadDone', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'brain-retry-torn-'))
   const parentId = '55555555-5555-4555-8555-555555555555'
   const childId = '66666666-6666-4666-8666-666666666666'
   const tornChildId = '77777777-7777-4777-8777-777777777777'
   let handle: BrainWatchHandle | undefined
-  let obs: BrainTurnObservation | undefined
   const abort = new AbortController()
   let settlePromise:
     Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
@@ -703,20 +645,27 @@ test('settleChildren handles ENOENT -> appeared and torn initial reads without p
       }),
     )
 
+    // Gate each settleBrainTurn iteration deterministically on the parent's reader.
+    const arrived = [deferred(), deferred(), deferred(), deferred()]
+    const release = [deferred(), deferred(), deferred(), deferred()]
+    class SteppingReader extends TranscriptReader {
+      private n = 0
+      override async read(r: string, s: string) {
+        const idx = this.n++
+        if (idx > 0 && idx <= arrived.length) {
+          arrived[idx - 1].resolve()
+          await release[idx - 1].promise
+        }
+        return super.read(r, s)
+      }
+    }
     const stepEvents = new EventEmitter()
     const step3Seen = once(stepEvents, '3')
-    obs = new BrainTurnObservation(
-      root,
-      parentId,
-      'p',
-      -1,
-      { isCurrent: () => true, onUsage: () => {}, onItem: () => {} },
-      60_000,
-    )
     settlePromise = settleBrainTurn(root, parentId, 'p', () => {}, {
       minStepIndex: -1,
+      pollIntervalMs: 1,
       retryTimeoutMs: 10_000,
-      observation: obs,
+      reader: new SteppingReader(),
       signal: abort.signal,
       onStep: (step) => {
         stepEvents.emit(String(step))
@@ -724,8 +673,8 @@ test('settleChildren handles ENOENT -> appeared and torn initial reads without p
     })
 
     await step3Seen
-    // First poll runs while childId is ENOENT.
-    await flushObs(obs)
+    // Iteration 1 finished with childId still ENOENT; now waiting before iteration 2.
+    await arrived[0].promise
     const childRows = [
       {
         step_index: 0,
@@ -735,12 +684,17 @@ test('settleChildren handles ENOENT -> appeared and torn initial reads without p
       warning(1, 1),
     ]
     await writeTranscript(childId, childRows)
-    await flushObs(obs)
+    release[0].resolve()
+    // Iteration 2 ingested child warning at T0; waiting before iteration 3.
+    await arrived[1].promise
     t.mock.timers.tick(6_000)
     await writeTranscript(childId, childRows)
-    await flushObs(obs)
+    release[1].resolve()
+    // Iteration 3 saw O_TRUNC rewrite at T0+6s (must preserve T0 deadline); waiting before iteration 4.
+    await arrived[2].promise
     t.mock.timers.tick(4_100)
-    await flushObs(obs)
+    release[2].resolve()
+    release[3].resolve()
 
     const settled = await settlePromise
     settlePromise = undefined
@@ -792,7 +746,6 @@ test('settleChildren handles ENOENT -> appeared and torn initial reads without p
   } finally {
     abort.abort()
     await settlePromise?.catch(() => undefined)
-    await obs?.dispose()
     handle?.()
     await rm(root, { recursive: true, force: true })
   }
@@ -822,218 +775,6 @@ test('StepDedupe.fresh re-delivers steps when error or source mutates in place',
     true,
     'mutating row.source must re-deliver the step',
   )
-})
-
-test('BrainTurnObservation pre-attach buffering tracks observedAt per step without cross-poll contamination', async (t) => {
-  const T0 = 1_700_000_000_000
-  t.mock.timers.enable({ apis: ['Date'], now: T0 })
-  const root = await mkdtemp(join(tmpdir(), 'brain-retry-per-step-'))
-  const s1 = '88888888-8888-4888-8888-888888888888'
-  const s2 = '99999999-9999-4999-8999-999999999999'
-  const writeRows = (
-    sessionId: string,
-    rows: readonly Record<string, unknown>[],
-    mtime?: Date,
-  ) => writeBrainTranscript(root, sessionId, rows, mtime)
-
-  let obs1: BrainTurnObservation | undefined
-  let obs2: BrainTurnObservation | undefined
-  try {
-    const expiredDate = new Date(T0 - 20 * 60_000)
-
-    // Case 1: Poll 1 reads aged USER_INPUT (20m ago); Poll 2 appends fresh warning -> must NOT immediately expire.
-    await writeRows(
-      s1,
-      [{ step_index: 0, type: 'USER_INPUT', content: 'start' }],
-      expiredDate,
-    )
-    obs1 = new BrainTurnObservation(
-      root,
-      s1,
-      'p1',
-      -1,
-      { isCurrent: () => true, onUsage: () => {}, onItem: () => {} },
-      10,
-    )
-    await obs1.poll()
-
-    await writeRows(s1, [
-      { step_index: 0, type: 'USER_INPUT', content: 'start' },
-      warning(1, 1),
-    ])
-    await obs1.poll()
-
-    const stepEvents = new EventEmitter()
-    const step1Seen = once(stepEvents, '1')
-    let settled1: { status: string } | undefined
-    const p1 = settleBrainTurn(root, s1, 'p1', () => {}, {
-      minStepIndex: -1,
-      observation: obs1,
-      onStep: (step) => {
-        stepEvents.emit(String(step))
-      },
-    }).then((res) => {
-      settled1 = res
-      return res
-    })
-    await step1Seen
-    await flushObs(obs1)
-    assert.equal(
-      settled1,
-      undefined,
-      'freshly appended warning must not inherit earlier USER_INPUT aged mtimeMs',
-    )
-    await writeRows(s1, [
-      { step_index: 0, type: 'USER_INPUT', content: 'start' },
-      warning(1, 1),
-      quiet(2),
-    ])
-    await flushObs(obs1)
-    const result1 = await p1
-    assert.equal(result1.status, 'completed')
-
-    // Case 2: Poll 1 reads aged warning (20m ago); Poll 2 appends fresh RUNNING row -> still expires immediately.
-    await writeRows(
-      s2,
-      [{ step_index: 0, type: 'USER_INPUT', content: 'start' }, warning(1, 1)],
-      expiredDate,
-    )
-    obs2 = new BrainTurnObservation(
-      root,
-      s2,
-      'p2',
-      -1,
-      { isCurrent: () => true, onUsage: () => {}, onItem: () => {} },
-      10,
-    )
-    await obs2.poll()
-
-    await writeRows(s2, [
-      { step_index: 0, type: 'USER_INPUT', content: 'start' },
-      warning(1, 1),
-      { ...quiet(2), status: 'RUNNING' },
-    ])
-    await obs2.poll()
-
-    const settled2 = await settleBrainTurn(root, s2, 'p2', () => {}, {
-      minStepIndex: -1,
-      pollIntervalMs: 10,
-      observation: obs2,
-    })
-    assert.equal(settled2.status, 'failed')
-    assert.equal(settled2.stalled, true)
-    assert.match(settled2.error ?? '', /attempt 1/)
-  } finally {
-    await obs1?.dispose()
-    await obs2?.dispose()
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('BrainTurnObservation preserves retry observedAt across pre-attach empty O_TRUNC rewrites and refreshes on in-place mutation', async (t) => {
-  const T0 = 1_700_000_000_000
-  t.mock.timers.enable({ apis: ['Date'], now: T0 })
-  const root = await mkdtemp(join(tmpdir(), 'brain-retry-preattach-otrunc-'))
-  const s1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
-  const s2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
-  const transcriptPath = (sessionId: string) =>
-    join(root, sessionId, '.system_generated/logs/transcript_full.jsonl')
-  const writeRows = (
-    sessionId: string,
-    rows: readonly Record<string, unknown>[],
-    mtime?: Date,
-  ) => writeBrainTranscript(root, sessionId, rows, mtime)
-
-  let obs1: BrainTurnObservation | undefined
-  let obs2: BrainTurnObservation | undefined
-  try {
-    const expiredDate = new Date(T0 - 20 * 60_000)
-
-    // Case 1: Aged warning -> truncated empty -> identical rows restored with fresh mtimeMs -> still expires immediately.
-    const rows1 = [
-      { step_index: 0, type: 'USER_INPUT', content: 'start' },
-      warning(1, 1),
-    ]
-    await writeRows(s1, rows1, expiredDate)
-    obs1 = new BrainTurnObservation(
-      root,
-      s1,
-      'p1',
-      -1,
-      { isCurrent: () => true, onUsage: () => {}, onItem: () => {} },
-      10,
-    )
-    await obs1.poll()
-
-    await writeFile(transcriptPath(s1), '')
-    await obs1.poll()
-
-    await writeRows(s1, rows1)
-    await obs1.poll()
-
-    const settled1 = await settleBrainTurn(root, s1, 'p1', () => {}, {
-      minStepIndex: -1,
-      pollIntervalMs: 10,
-      observation: obs1,
-    })
-    assert.equal(settled1.status, 'failed')
-    assert.equal(settled1.stalled, true)
-    assert.match(settled1.error ?? '', /attempt 1/)
-
-    // Case 2: Aged warning -> truncated empty -> mutated warning at same step -> refreshes deadline.
-    await writeRows(s2, rows1, expiredDate)
-    obs2 = new BrainTurnObservation(
-      root,
-      s2,
-      'p2',
-      -1,
-      { isCurrent: () => true, onUsage: () => {}, onItem: () => {} },
-      10,
-    )
-    await obs2.poll()
-
-    await writeFile(transcriptPath(s2), '')
-    await obs2.poll()
-
-    await writeRows(s2, [
-      { step_index: 0, type: 'USER_INPUT', content: 'start' },
-      warning(1, 2),
-    ])
-    await obs2.poll()
-
-    const stepEvents = new EventEmitter()
-    const step1Seen = once(stepEvents, '1')
-    let settled2: { status: string } | undefined
-    const p2 = settleBrainTurn(root, s2, 'p2', () => {}, {
-      minStepIndex: -1,
-      observation: obs2,
-      onStep: (step) => {
-        stepEvents.emit(String(step))
-      },
-    }).then((res) => {
-      settled2 = res
-      return res
-    })
-    await step1Seen
-    await flushObs(obs2)
-    assert.equal(
-      settled2,
-      undefined,
-      'mutated warning at same step across pre-attach O_TRUNC must refresh observedAt',
-    )
-    await writeRows(s2, [
-      { step_index: 0, type: 'USER_INPUT', content: 'start' },
-      warning(1, 2),
-      quiet(2),
-    ])
-    await flushObs(obs2)
-    const result2 = await p2
-    assert.equal(result2.status, 'completed')
-  } finally {
-    await obs1?.dispose()
-    await obs2?.dispose()
-    await rm(root, { recursive: true, force: true })
-  }
 })
 
 test('turn floors drop replayed retry warnings and terminal failures below them', (t) => {

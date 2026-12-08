@@ -28,16 +28,17 @@ import { SubagentRegistry } from '../server/subagents.ts'
 import { connectAcp } from '../server/transport.ts'
 import { AgyUsageSource } from '../server/usage.ts'
 import { encodeStepErrorPayload } from './brain-fixtures.ts'
+import { TranscriptReader } from '../server/brain-io.ts'
 import {
   collectProviderEvents,
   compactionEvents,
   createEventCollector,
   createSignalGate,
+  deferred,
   flushObs,
   HarnessSessionManager,
   isolatedEnv,
   sequenceDouble,
-  TrackingObservation,
   wrapConnectAcp,
   writeBrainTranscript,
   type PromptHandler,
@@ -1259,8 +1260,7 @@ test(
     const home = await mkdtemp(join(tmpdir(), 'agy-retry-foreground-'))
     const gate = await createSignalGate(home, 'foreground-retry.sock')
     const events: ProviderEvent[] = []
-    let currentObs: TrackingObservation | undefined
-    const m = new SessionManager({
+    const m = new HarnessSessionManager({
       launch: {
         command: process.execPath,
         args: [fileURLToPath(new URL('./interrupt-acp.ts', import.meta.url))],
@@ -1272,10 +1272,6 @@ test(
       stallTimeoutMs: 10,
       retryTimeoutMs: 20,
       observationPollIntervalMs: 60_000,
-      createObservation: (...args) => {
-        currentObs = new TrackingObservation(...args)
-        return currentObs
-      },
     })
     try {
       await m.handle({
@@ -1305,8 +1301,9 @@ test(
       })
       assert.equal(await gate.entered, 'held-foreground')
       // Poll the expired 2020 retry warning while the foreground RPC is still in flight.
-      assert.ok(currentObs)
-      await flushObs(currentObs)
+      const watcher = m.session.state.activeTurn?.watcher
+      assert.ok(watcher)
+      await flushObs(watcher)
       gate.release()
       await firstTurn
       await m.handle({
@@ -3246,7 +3243,7 @@ async function createCommandWaitHarness(
             }
           }
           const value = Reflect.get(target, prop, receiver)
-          return typeof value === 'function' ? value.bind(target) : value
+          return typeof value === 'function' ? value.bind(receiver) : value
         },
       })
     }
@@ -5675,21 +5672,25 @@ test('promptSession surfaces hidden SQLite step_type 17 protobuf errors while an
     },
   ])
 
-  let turn2Obs!: TrackingObservation
-  let turn2ObsReady!: () => void
-  const turn2ObsCreated = new Promise<void>((resolve) => {
-    turn2ObsReady = resolve
-  })
-  const createObservation = sequenceDouble<
-    ConstructorParameters<typeof TrackingObservation>,
-    TrackingObservation
-  >([
-    (...args) => new TrackingObservation(...args),
-    (...args) => {
-      turn2Obs = new TrackingObservation(...args)
-      turn2ObsReady()
-      return turn2Obs
-    },
+  const turn2SecondRead = deferred()
+  const releaseTurn2SecondRead = deferred()
+  class GatedReader extends TranscriptReader {
+    private readCalls = 0
+    override async read(root: string, id: string) {
+      this.readCalls += 1
+      if (this.readCalls === 2) {
+        turn2SecondRead.resolve()
+        await releaseTurn2SecondRead.promise
+      }
+      return super.read(root, id)
+    }
+  }
+  // Readers created in order: Turn 1 foreground watcher, Turn 1 settle, Turn 2 foreground watcher, Turn 2 settle.
+  const createTranscriptReader = sequenceDouble<[], TranscriptReader>([
+    () => new TranscriptReader(),
+    () => new TranscriptReader(),
+    () => new TranscriptReader(),
+    () => new GatedReader(),
   ])
   const manager = new SessionManager({
     launch: { command: 'agy', args: ['acp'], env },
@@ -5698,8 +5699,8 @@ test('promptSession surfaces hidden SQLite step_type 17 protobuf errors while an
     emit: (event) => events.push(event),
     commandWaitTimeoutMs: 50,
     stallTimeoutMs: 120_000,
-    observationPollIntervalMs: 60_000,
-    createObservation,
+    observationPollIntervalMs: 5,
+    createTranscriptReader,
     connectAcp: (_l, _cwd, _e, client) => {
       const closed = new Promise<void>(() => {})
       const rpc = {
@@ -5790,9 +5791,9 @@ test('promptSession surfaces hidden SQLite step_type 17 protobuf errors while an
       input: { type: 'message', content: [{ type: 'text', text: 'two' }] },
     },
   })
-  await turn2ObsCreated
-  // Wait until settleBrainTurn completes its first unsettled iteration (including pollHiddenError on step 4).
-  await turn2Obs.firstWait.promise
+  // Wait until settleBrainTurn completes its first unsettled iteration (including pollHiddenError on step 4)
+  // and enters the second transcript read.
+  await turn2SecondRead.promise
   assert.deepEqual(completedTurnStates(events), ['failed'])
 
   insertStep.run(5, 15, Buffer.from('recovered answer'))
@@ -5806,7 +5807,7 @@ test('promptSession surfaces hidden SQLite step_type 17 protobuf errors while an
       content: 'recovered answer',
     },
   ])
-  await flushObs(turn2Obs)
+  releaseTurn2SecondRead.resolve()
   await turn2Promise
 
   assert.deepEqual(completedTurnStates(events), ['failed', 'completed'])
@@ -5815,36 +5816,21 @@ test('promptSession surfaces hidden SQLite step_type 17 protobuf errors while an
 
 test('extractSilentExecutorError detects framed and standalone executor failures without misclassifying quotes', () => {
   assert.equal(
-    extractSilentExecutorError([
-      {
-        type: 'assistant_message',
-        text: 'Working...\n⚠ agent executor error: model failed\n',
-      },
-    ]),
+    extractSilentExecutorError(
+      'Working...\n⚠ agent executor error: model failed\n',
+    ),
     'agent executor error: model failed',
   )
   assert.equal(
-    extractSilentExecutorError([
-      {
-        type: 'assistant_message',
-        text: '⚠ failed to construct executor: missing credentials',
-      },
-    ]),
+    extractSilentExecutorError(
+      '⚠ failed to construct executor: missing credentials',
+    ),
     'failed to construct executor: missing credentials',
   )
   assert.equal(
-    extractSilentExecutorError([
-      {
-        type: 'assistant_message',
-        text: 'The log said "⚠ agent executor error: boom" earlier.',
-      },
-    ]),
-    undefined,
-  )
-  assert.equal(
-    extractSilentExecutorError([
-      { type: 'reasoning', text: '⚠ agent executor error: ignored' },
-    ]),
+    extractSilentExecutorError(
+      'The log said "⚠ agent executor error: boom" earlier.',
+    ),
     undefined,
   )
 })

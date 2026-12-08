@@ -1,41 +1,25 @@
-import {
-  lstat,
-  open,
-  readdir,
-  readFile,
-  realpath,
-  type FileHandle,
-} from 'node:fs/promises'
 import { createHash } from 'node:crypto'
+import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
-import {
-  isAskQuestionName,
-  isContainedIn,
-  isMissing,
-  isNativeToolName,
-  nonnegative,
-  record,
-  sessionIdPattern,
-  setBounded,
-} from './common.ts'
+import { isDeepStrictEqual } from 'node:util'
+import type { ProviderTimelineItem } from '@getpaseo/plugin/server/provider'
+import * as c from './common.ts'
 import type { StepUsage } from './mapping.ts'
 
+type Row = Record<string, unknown>
+type FileH = Awaited<ReturnType<typeof open>>
 export type SubagentRecord = {
   conversationId: string
-  /** Native lifecycle state; only SUBAGENT_STATE_ALIVE counts as active work. */
   state: string
   spawnStepIndex: number
   spawnCallId?: string
 }
-
-export const SUBAGENT_ALIVE = 'SUBAGENT_STATE_ALIVE'
-
-type BrainMessageRecord = {
+export type BrainMessageRecord = {
   id: string
   sender: string
+  content?: string
   priority?: string
   hideFromUser?: boolean
-  signature: string
   tool?: {
     conversationId?: string
     stepIndex?: number
@@ -43,21 +27,6 @@ type BrainMessageRecord = {
     name?: string
   }
 }
-
-function messageSignature(sender: string, content = ''): string {
-  const firstLine = content.split(/\r?\n/, 1)[0]
-  return `${sender}\0${createHash('sha1').update(firstLine).digest('hex')}`
-}
-
-export function isWakeupMessage(m: BrainMessageRecord): boolean {
-  return (
-    m.sender !== 'user' &&
-    !isNativeToolName(m.tool?.name ?? '', 'invoke_subagent') &&
-    !m.hideFromUser &&
-    m.priority !== 'MESSAGE_PRIORITY_LOW'
-  )
-}
-
 export type InboxState = {
   messages: BrainMessageRecord[]
   readIds: Set<string>
@@ -66,786 +35,406 @@ export type InboxState = {
   stepCallIds: Map<number, string>
 }
 
-const restartNoticePattern =
-  /\bsender=system\b[^\n]*\scontent=\[Notice\] All your (?:subagents and )?background tasks have been stopped/
-
-// agy 1.5.7 cortex/planexecute handoff notices (Brain SYSTEM_MESSAGE rows carry no structured subtype).
-const PLAN_EXECUTE_NOTICE_PREFIXES = [
-  'Plan mode is off: this turn runs on ',
-  '\\[plan review\\] Plan mode is on: this turn runs on ',
-  '\\[plan review due\\] ',
-] as const
-
-const planExecuteNoticePattern = new RegExp(
-  `(?:^|<SYSTEM_MESSAGE>\\s*)(?:${PLAN_EXECUTE_NOTICE_PREFIXES.join('|')})`,
-)
-
-const rowMessageHeaderPattern =
-  /(?:^|\n)(?:\d+\.\s+)?\[Message\][ \t]+(?:timestamp=\S+[ \t]+)?sender=(\S+)(?:[ \t]+priority=(\S+))?(?:[ \t]+content=([^\r\n]*))?/g
-
-/**
- * agy logs a step once it reaches RUNNING, WAITING or DONE (or fails) and never appends it again.
- * Only full O_TRUNC rewrites can contain these earlier statuses, and a later row for the same step
- * always supersedes them, so readers drop them entirely.
- */
-const unloggedStepStatuses = new Set(['PENDING', 'QUEUED', 'GENERATING'])
-
+export const SUBAGENT_ALIVE = 'SUBAGENT_STATE_ALIVE'
+export const RETRY_IDLE_TIMEOUT_MS = 15 * 60_000
+export const sameJson = isDeepStrictEqual
 export class BrainEscapeError extends Error {
+  override name = 'BrainEscapeError'
   constructor() {
     super('Brain artifact escapes its directory')
-    this.name = 'BrainEscapeError'
   }
 }
 
-function isUnloggedStep(row: Record<string, unknown>): boolean {
-  return typeof row.status === 'string' && unloggedStepStatuses.has(row.status)
-}
-
-export function isCompletePlannerResponse(
-  step: Record<string, unknown> | undefined,
-): boolean {
-  return (
-    step?.type === 'PLANNER_RESPONSE' &&
-    step.status === 'DONE' &&
-    (!Array.isArray(step.tool_calls) ||
-      step.tool_calls.length === 0 ||
-      step.tool_calls.every((call) =>
-        isAskQuestionName(String(record(call).name ?? '')),
-      ))
-  )
-}
-
-export function isRestartNotice(
-  row: Record<string, unknown> | undefined,
-): boolean {
-  return (
-    row?.type === 'SYSTEM_MESSAGE' &&
-    restartNoticePattern.test(String(row.content ?? ''))
-  )
-}
-
-export function isPlanExecuteNotice(
-  row: Record<string, unknown> | undefined,
-): boolean {
-  return (
-    row?.type === 'SYSTEM_MESSAGE' &&
-    planExecuteNoticePattern.test(String(row.content ?? ''))
-  )
-}
-
-export function stepErrorMessage(
-  step: Record<string, unknown> | undefined,
-  fallback = 'Turn failed',
-): string {
-  if (typeof step?.content === 'string' && step.content) return step.content
-  if (typeof step?.error === 'string' && step.error) return step.error
-  const errObj = record(step?.error)
-  if (typeof errObj.message === 'string' && errObj.message)
-    return errObj.message
-  return fallback
-}
-
-const RETRY_EXACT_MESSAGES = new Set([
+const restartRe =
+  /\bsender=system\b[^\n]*\scontent=\[Notice\] All your (?:subagents and )?background tasks have been stopped/
+const planExecRe =
+  /(?:^|<SYSTEM_MESSAGE>\s*)(?:Plan mode is off: this turn runs on |\[plan review\] Plan mode is on: this turn runs on |\[plan review due\] )/
+const msgRe =
+  /(?:^|\n)(?:\d+\.\s+)?\[Message\][ \t]+(?:timestamp=\S+[ \t]+)?sender=(\S+)(?:[ \t]+priority=(\S+))?(?:[ \t]+content=([^\r\n]*))?/g
+const unlogged = new Set(['PENDING', 'QUEUED', 'GENERATING'])
+const DEDUPE_KEYS =
+  'type source status content thinking tool_calls error'.split(' ')
+const RETRY_EXACT = new Set([
   'The stream was interrupted. Please continue the task you were working on.',
   'model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again',
 ])
+const nn = (v: unknown) => (c.nonnegative(v) ? v : 0)
+const str = (v: unknown) => (typeof v === 'string' ? v : undefined)
+const nonEmpty = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
+const int = (v: unknown) => (Number.isInteger(v) ? (v as number) : undefined)
 
-const RETRY_COUNTDOWN_PREFIXES = [
-  'Your previous response ',
-  'There was a problem',
-] as const
-
-function hasPositiveRetriesRemaining(message: string): boolean {
-  const lastLine = message.trimEnd().split(/\r?\n/).at(-1) ?? ''
-  return /^Retries remaining: [1-9]\d*$/.test(lastLine)
-}
-
-/** Match observed non-terminal agy retry warning messages (shared by transcript and SQLite readers). */
-export function isRetryWarningMessage(rawMessage: string): boolean {
-  const message = rawMessage.replace(/^Error: /, '')
+export const isWakeupMessage = (m: BrainMessageRecord) =>
+  m.sender !== 'user' &&
+  !c.isNativeToolName(m.tool?.name ?? '', 'invoke_subagent') &&
+  !m.hideFromUser &&
+  m.priority !== 'MESSAGE_PRIORITY_LOW'
+export const isCompletePlannerResponse = (s?: Row) =>
+  s?.type === 'PLANNER_RESPONSE' &&
+  s.status === 'DONE' &&
+  (!Array.isArray(s.tool_calls) ||
+    s.tool_calls.every((x) =>
+      c.isAskQuestionName(String(c.record(x).name ?? '')),
+    ))
+export const isRestartNotice = (r?: Row) =>
+  r?.type === 'SYSTEM_MESSAGE' && restartRe.test(String(r.content ?? ''))
+export const isPlanExecuteNotice = (r?: Row) =>
+  r?.type === 'SYSTEM_MESSAGE' && planExecRe.test(String(r.content ?? ''))
+export const stepErrorMessage = (s?: Row, fb = 'Turn failed') =>
+  String(
+    [s?.content, s?.error, c.record(s?.error).message].find(nonEmpty) ?? fb,
+  )
+export function isRetryWarningMessage(raw: string) {
+  const m = raw.replace(/^Error: /, '')
+  const tail = m.trimEnd().split(/\r?\n/).at(-1) ?? ''
   return (
-    RETRY_EXACT_MESSAGES.has(message) ||
-    /^API error \(attempt [1-9]\d*\): [\s\S]+$/.test(message) ||
-    (RETRY_COUNTDOWN_PREFIXES.some((prefix) => message.startsWith(prefix)) &&
-      hasPositiveRetriesRemaining(message))
+    RETRY_EXACT.has(m) ||
+    /^API error \(attempt [1-9]\d*\): [\s\S]+$/.test(m) ||
+    (/^(?:Your previous response |There was a problem)/.test(m) &&
+      /^Retries remaining: [1-9]\d*$/.test(tail))
   )
 }
+export const isRetryWarning = (s?: Row) =>
+  s?.type === 'ERROR_MESSAGE' &&
+  s.status === 'DONE' &&
+  (s.source == null || s.source === 'SYSTEM') &&
+  isRetryWarningMessage(stepErrorMessage(s))
 
-// shortcut: Brain has no retry outcome; replace these observed warning forms when upstream supplies one.
-export function isRetryWarning(
-  step: Record<string, unknown> | undefined,
-): boolean {
-  if (
-    step?.type !== 'ERROR_MESSAGE' ||
-    step.status !== 'DONE' ||
-    (step.source != null && step.source !== 'SYSTEM')
-  )
-    return false
-  return isRetryWarningMessage(stepErrorMessage(step))
-}
-
-// Brain has no exhaustion event: allow the normal silent model window after the latest retry warning.
-export const RETRY_IDLE_TIMEOUT_MS = 15 * 60_000
-
-export function extractStepUsage(
-  row: Record<string, unknown>,
-): StepUsage | undefined {
-  if (row.type !== 'PLANNER_RESPONSE') return undefined
-  const input = nonnegative(row.input_tokens) ? row.input_tokens : undefined
-  const output = nonnegative(row.output_tokens) ? row.output_tokens : undefined
-  if (
-    input === undefined &&
-    output === undefined &&
-    !nonnegative(row.cache_read_tokens) &&
-    !nonnegative(row.cache_write_tokens)
-  )
-    return undefined
-  const cacheWrite = nonnegative(row.cache_write_tokens)
-    ? row.cache_write_tokens
+export function extractStepUsage(r: Row): StepUsage | undefined {
+  if (r.type !== 'PLANNER_RESPONSE') return
+  const inp = nn(r.input_tokens)
+  const out = nn(r.output_tokens)
+  const cr = nn(r.cache_read_tokens)
+  const cw = c.nonnegative(r.cache_write_tokens)
+    ? r.cache_write_tokens
     : undefined
-  const cachedRead = nonnegative(row.cache_read_tokens)
-    ? row.cache_read_tokens
-    : 0
-  if ((input ?? 0) + (output ?? 0) + cachedRead + (cacheWrite ?? 0) === 0)
-    return undefined
-  return {
-    inputTokens: input ?? 0,
-    outputTokens: output ?? 0,
-    cachedReadTokens: cachedRead,
-    ...(cacheWrite !== undefined ? { cachedWriteTokens: cacheWrite } : {}),
+  if (!(inp + out + cr + (cw ?? 0))) return
+  const u: StepUsage = {
+    inputTokens: inp,
+    outputTokens: out,
+    cachedReadTokens: cr,
   }
+  if (cw !== undefined) u.cachedWriteTokens = cw
+  return u
+}
+export const checkpointItem = (
+  sid: string,
+  r: Row,
+): ProviderTimelineItem | undefined => {
+  if (r.type !== 'CHECKPOINT' || r.status !== 'DONE') return
+  const n =
+    nn(r.input_tokens) + nn(r.cache_read_tokens) + nn(r.cache_write_tokens)
+  const id = `${sid}:step:${Number(r.step_index)}:compaction`
+  return n > 0
+    ? { type: 'compaction', id, status: 'completed', preTokens: n }
+    : { type: 'compaction', id, status: 'completed' }
+}
+export const extractHeaderMessageSenders = (text: string) =>
+  [...text.matchAll(msgRe)].map((m) => m[1])
+export const extractRowMessageSenders = (r: Row) =>
+  r.type === 'SYSTEM_MESSAGE' &&
+  typeof r.content === 'string' &&
+  !isRestartNotice(r)
+    ? [...r.content.matchAll(msgRe)].flatMap((m) =>
+        m[1] !== 'user' && m[2] !== 'MESSAGE_PRIORITY_LOW' ? [m[1]] : [],
+      )
+    : []
+export function countRowMessages(r: Row, allowSpawn = true) {
+  const s = extractRowMessageSenders(r)
+  const drop =
+    allowSpawn &&
+    Number(r.step_index) === 0 &&
+    s.some((x) => c.sessionIdPattern.test(x))
+  return drop ? Math.max(0, s.length - 1) : s.length
 }
 
-/** Pre-compaction context size recorded on CHECKPOINT rows, excluding summary output tokens. */
-export function extractCheckpointPreTokens(
-  row: Record<string, unknown>,
-): number | undefined {
-  if (row.type !== 'CHECKPOINT') return undefined
-  const input = nonnegative(row.input_tokens) ? row.input_tokens : 0
-  const cachedRead = nonnegative(row.cache_read_tokens)
-    ? row.cache_read_tokens
-    : 0
-  const cachedWrite = nonnegative(row.cache_write_tokens)
-    ? row.cache_write_tokens
-    : 0
-  const total = input + cachedRead + cachedWrite
-  return total > 0 ? total : undefined
-}
-
-function collectRowWakeupHeaders<T>(
-  row: Record<string, unknown>,
-  project: (sender: string, content: string) => T,
-): T[] {
-  if (
-    row.type !== 'SYSTEM_MESSAGE' ||
-    typeof row.content !== 'string' ||
-    isRestartNotice(row)
-  )
-    return []
-  const items: T[] = []
-  for (const match of row.content.matchAll(rowMessageHeaderPattern)) {
-    const sender = match[1]
-    const priority = match[2]
-    if (sender !== 'user' && priority !== 'MESSAGE_PRIORITY_LOW') {
-      items.push(project(sender, match[3] ?? ''))
-    }
-  }
-  return items
-}
-
-/** Extract every `sender=<id>` from line-anchored `[Message]` headers (regardless of priority). */
-export function extractHeaderMessageSenders(text: string): string[] {
-  const senders: string[] = []
-  for (const match of text.matchAll(rowMessageHeaderPattern)) {
-    senders.push(match[1])
-  }
-  return senders
-}
-
-export function extractRowMessageSignatures(
-  row: Record<string, unknown>,
-): string[] {
-  return collectRowWakeupHeaders(row, messageSignature)
-}
-
-export function extractRowMessageSenders(
-  row: Record<string, unknown>,
-): string[] {
-  return collectRowWakeupHeaders(row, (sender) => sender)
-}
-
-export function countRowMessages(
-  row: Record<string, unknown>,
-  allowInitialSpawnPrompt = true,
-): number {
-  const senders = extractRowMessageSenders(row)
-  if (senders.length === 0) return 0
-  if (
-    allowInitialSpawnPrompt &&
-    Number(row.step_index) === 0 &&
-    senders.some((sender) => sessionIdPattern.test(sender))
-  ) {
-    return Math.max(0, senders.length - 1)
-  }
-  return senders.length
-}
-
-type CachedMessage = {
-  mtimeMs: number
-  size: number
-  record: BrainMessageRecord
-}
-const messageCache = new Map<string, CachedMessage>()
-const MESSAGE_CACHE_LIMIT = 4096
-
-/** Parse a write-once inbox message into its light record (bodies and signatures are dropped). */
-function parseMessage(raw: Record<string, unknown>, fallbackId: string) {
-  const toolMeta = record(record(raw.sourceMetadata).tool)
-  const toolCall = record(toolMeta.toolCall)
-  const callId =
-    typeof toolCall.id === 'string' && toolCall.id ? toolCall.id : undefined
-  const stepIndex =
-    typeof toolMeta.stepIndex === 'number' &&
-    Number.isInteger(toolMeta.stepIndex)
-      ? toolMeta.stepIndex
-      : undefined
-  const conversationId =
-    typeof toolMeta.conversationId === 'string'
-      ? toolMeta.conversationId
-      : undefined
-  const sender = typeof raw.sender === 'string' ? raw.sender : ''
-  const message: BrainMessageRecord = {
-    id: typeof raw.id === 'string' && raw.id ? raw.id : fallbackId,
-    sender,
-    priority: typeof raw.priority === 'string' ? raw.priority : undefined,
-    hideFromUser: raw.hideFromUser === true,
-    signature: messageSignature(
-      sender,
-      typeof raw.content === 'string' ? raw.content : '',
-    ),
-    ...(conversationId || stepIndex !== undefined || callId
-      ? {
-          tool: {
-            conversationId,
-            stepIndex,
-            callId,
-            name: typeof toolCall.name === 'string' ? toolCall.name : undefined,
-          },
-        }
-      : {}),
-  }
-  return message
-}
-
-async function readSafeJsonFile(
-  path: string,
-): Promise<Record<string, unknown>> {
-  const info = await lstat(path)
-  if (info.isSymbolicLink()) throw new BrainEscapeError()
-  return record(JSON.parse(await readFile(path, 'utf8')))
-}
-
-/** Read a message file, re-parsing it only when its mtime or size changes. */
-async function readMessageCached(path: string, fallbackId: string) {
-  const info = await lstat(path)
-  if (info.isSymbolicLink()) throw new BrainEscapeError()
-  const hit = messageCache.get(path)
-  if (hit && hit.mtimeMs === info.mtimeMs && hit.size === info.size)
-    return hit.record
-  const message = parseMessage(
-    record(JSON.parse(await readFile(path, 'utf8'))),
-    fallbackId,
-  )
-  setBounded(
-    messageCache,
-    path,
-    {
-      mtimeMs: info.mtimeMs,
-      size: info.size,
-      record: message,
-    },
-    MESSAGE_CACHE_LIMIT,
-  )
-  return message
-}
-
-/** A subagent's spawning call never changes once its inbox has been populated. */
-const SPAWN_CACHE_LIMIT = 4096
-const spawnCache = new Map<string, { callId?: string; stepIndex?: number }>()
-
-export async function resolveBrainPath(
-  root: string,
-  nativeId: string,
-  subpath: string,
-): Promise<string> {
+async function resolveBrainPath(root: string, id: string, sub: string) {
   const base = await realpath(root)
-  const path = await realpath(
-    join(base, nativeId, '.system_generated', subpath),
-  )
-  if (!isContainedIn(path, base)) throw new BrainEscapeError()
-  return path
+  const p = await realpath(join(base, id, '.system_generated', sub))
+  if (!c.isContainedIn(p, base)) throw new BrainEscapeError()
+  return p
 }
 
-/** Read structured inbox messages and read.json state from .system_generated/messages. */
+async function readBrainDir(root: string, id: string, sub: string) {
+  if (!c.sessionIdPattern.test(id)) return []
+  try {
+    const dir = await resolveBrainPath(root, id, sub)
+    const out: [string, Row][] = []
+    const files = (await readdir(dir)).filter((n) => n.endsWith('.json'))
+    await Promise.all(
+      files.map(async (name) => {
+        try {
+          const p = join(dir, name)
+          if ((await lstat(p)).isSymbolicLink()) throw new BrainEscapeError()
+          out.push([name, c.record(JSON.parse(await readFile(p, 'utf8')))])
+        } catch (e) {
+          if (e instanceof BrainEscapeError) throw e
+        }
+      }),
+    )
+    return out
+  } catch (e) {
+    if (c.isMissing(e)) return []
+    throw e
+  }
+}
+
 export async function readInboxState(
   root: string,
-  nativeId: string,
+  id: string,
 ): Promise<InboxState> {
-  const empty: InboxState = {
-    messages: [],
-    readIds: new Set(),
-    unconsumedHighPriority: [],
-    consumedNonUserCount: 0,
-    stepCallIds: new Map(),
-  }
-  if (!sessionIdPattern.test(nativeId)) return empty
-  let dir: string
-  let entries: string[]
-  try {
-    dir = await resolveBrainPath(root, nativeId, 'messages')
-    entries = await readdir(dir)
-  } catch (error) {
-    if (isMissing(error)) return empty
-    throw error
-  }
   const readIds = new Set<string>()
-  if (entries.includes('read.json')) {
-    try {
-      const parsed = await readSafeJsonFile(join(dir, 'read.json'))
-      for (const [id, isRead] of Object.entries(parsed))
-        if (isRead === true) readIds.add(id)
-    } catch (error) {
-      if (error instanceof BrainEscapeError) throw error
-      /* Ignore partially written read.json and re-poll on next tick. */
-    }
-  }
-  const messageEntries = entries.filter(
-    (name) => name.endsWith('.json') && name !== 'read.json',
-  )
-  const loaded = await Promise.all(
-    messageEntries.map(async (name) => {
-      try {
-        return await readMessageCached(join(dir, name), name.slice(0, -5))
-      } catch (error) {
-        if (error instanceof BrainEscapeError) throw error
-        /* Ignore partially written message files and re-poll on next tick. */
-        return undefined
-      }
-    }),
-  )
   const messages: BrainMessageRecord[] = []
   const stepCallIds = new Map<number, string>()
-  for (const message of loaded) {
-    if (!message) continue
-    const { tool } = message
-    if (
-      tool?.conversationId === nativeId &&
-      tool.callId &&
-      tool.stepIndex !== undefined
-    ) {
-      stepCallIds.set(tool.stepIndex, tool.callId)
+  for (const [name, raw] of await readBrainDir(root, id, 'messages')) {
+    if (name === 'read.json') {
+      for (const [k, v] of Object.entries(raw)) if (v === true) readIds.add(k)
+      continue
     }
-    messages.push(message)
+    const tm = c.record(c.record(raw.sourceMetadata).tool)
+    const tc = c.record(tm.toolCall)
+    const callId = nonEmpty(tc.id)
+    const stepIndex = int(tm.stepIndex)
+    const cid = str(tm.conversationId)
+    if (cid === id && callId && stepIndex !== undefined)
+      stepCallIds.set(stepIndex, callId)
+    const m: BrainMessageRecord = {
+      id: nonEmpty(raw.id) ?? name.slice(0, -5),
+      sender: str(raw.sender) ?? '',
+      content: str(raw.content),
+      priority: str(raw.priority),
+      hideFromUser: raw.hideFromUser === true,
+    }
+    if (cid || stepIndex !== undefined || callId)
+      m.tool = { conversationId: cid, stepIndex, callId, name: str(tc.name) }
+    messages.push(m)
   }
-  const unconsumedHighPriority = messages.filter(
-    (m) => isWakeupMessage(m) && !readIds.has(m.id),
-  )
-  const consumedNonUserCount = messages.filter(
-    (m) => isWakeupMessage(m) && readIds.has(m.id),
-  ).length
+  const wakeups = messages.filter(isWakeupMessage)
+  const unread = wakeups.filter((m) => !readIds.has(m.id))
+  const consumed = wakeups.length - unread.length
   return {
     messages,
     readIds,
-    unconsumedHighPriority,
-    consumedNonUserCount,
+    unconsumedHighPriority: unread,
+    consumedNonUserCount: consumed,
     stepCallIds,
   }
 }
 
-/** Read structured subagent descriptors from .system_generated/subagents. */
-export async function readSubagents(
-  root: string,
-  nativeId: string,
-): Promise<SubagentRecord[]> {
-  if (!sessionIdPattern.test(nativeId)) return []
-  let dir: string
-  let entries: string[]
-  try {
-    dir = await resolveBrainPath(root, nativeId, 'subagents')
-    entries = await readdir(dir)
-  } catch (error) {
-    if (isMissing(error)) return []
-    throw error
-  }
-  const loaded = await Promise.all(
-    entries
-      .filter((name) => name.endsWith('.json'))
-      .map(async (name): Promise<SubagentRecord | undefined> => {
-        try {
-          const raw = await readSafeJsonFile(join(dir, name))
-          const conversationId =
-            typeof raw.conversationId === 'string'
-              ? raw.conversationId
-              : name.slice(0, -5)
-          if (!sessionIdPattern.test(conversationId)) return undefined
-          // A missing state means the descriptor predates lifecycle tracking; unknown states are not active.
-          const state =
-            typeof raw.state === 'string' && raw.state
-              ? raw.state
-              : SUBAGENT_ALIVE
-          let spawnStepIndex =
-            typeof raw.spawnStepIndex === 'number' &&
-            Number.isInteger(raw.spawnStepIndex)
-              ? raw.spawnStepIndex
-              : 0
-          const spawnKey = `${root}\0${nativeId}\0${conversationId}`
-          let spawn = spawnCache.get(spawnKey)
-          if (!spawn) {
-            const childInbox = await readInboxState(root, conversationId)
-            const init = childInbox.messages.find(
-              (m) =>
-                m.tool?.conversationId === nativeId &&
-                isNativeToolName(m.tool.name ?? '', 'invoke_subagent'),
-            )?.tool
-            if (init) {
-              spawn = { callId: init.callId, stepIndex: init.stepIndex }
-              setBounded(spawnCache, spawnKey, spawn, SPAWN_CACHE_LIMIT)
-            }
-          }
-          const spawnCallId = spawn?.callId
-          if (spawn?.stepIndex !== undefined) spawnStepIndex = spawn.stepIndex
-          return {
-            conversationId,
-            state,
-            spawnStepIndex,
-            spawnCallId,
-          }
-        } catch (error) {
-          if (error instanceof BrainEscapeError) throw error
-          /* Ignore partially written subagent descriptor files. */
-          return undefined
-        }
-      }),
+export async function readSubagents(root: string, id: string) {
+  const out: SubagentRecord[] = []
+  const entries = await readBrainDir(root, id, 'subagents')
+  await Promise.all(
+    entries.map(async ([name, raw]) => {
+      const cid = str(raw.conversationId) ?? name.slice(0, -5)
+      if (!c.sessionIdPattern.test(cid)) return
+      const msgs = (await readInboxState(root, cid)).messages
+      const init = msgs.find(
+        (m) =>
+          m.tool?.conversationId === id &&
+          c.isNativeToolName(m.tool.name ?? '', 'invoke_subagent'),
+      )?.tool
+      out.push({
+        conversationId: cid,
+        state: nonEmpty(raw.state) ?? SUBAGENT_ALIVE,
+        spawnStepIndex: init?.stepIndex ?? int(raw.spawnStepIndex) ?? 0,
+        spawnCallId: init?.callId,
+      })
+    }),
   )
-  return loaded.filter((r): r is SubagentRecord => r !== undefined)
+  return out
 }
 
-async function resolveTranscriptPath(root: string, nativeId: string) {
-  return resolveBrainPath(root, nativeId, 'logs/transcript_full.jsonl')
+const MAX_LINE = 8 * 1024 * 1024
+const TRANSCRIPT = 'logs/transcript_full.jsonl'
+const EMPTY = Buffer.alloc(0)
+const checkLen = (n: number) => {
+  if (n > MAX_LINE) throw new Error('Brain JSONL line exceeds 8 MiB')
 }
+const readChunk = async (f: FileH, size: number, pos: number) => {
+  const b = Buffer.alloc(size)
+  const { bytesRead: n } = await f.read(b, 0, size, pos)
+  return b.subarray(0, n)
+}
+const parseSlice = (buf: Buffer, lenient = false) => {
+  checkLen(buf.length)
+  const line = buf.toString('utf8')
+  if (!line.trim()) return
+  try {
+    return c.record(JSON.parse(line))
+  } catch (e) {
+    if (lenient && e instanceof SyntaxError) return
+    throw e
+  }
+}
+const mkSt = (id = '', snap?: Set<number>) => ({ id, off: 0, hd: EMPTY, snap })
+const mkRes = (
+  rows: Row[],
+  reset: boolean,
+  mtimeMs: number,
+  snapshotStepIndices?: Set<number>,
+) => ({ rows, reset, snapshotStepIndices, mtimeMs })
 
-const REWRITE_PROBE_BYTES = 4096
-
-/**
- * One cursor owns partial records across polls, path replacement and in-place rewrites.
- * agy rewrites transcript_full.jsonl with O_TRUNC on the same inode, so besides inode and size
- * changes the reader re-checks the first bytes and the bytes just before its offset.
- */
 export class TranscriptReader {
   private readonly openFile: typeof open
-  private identity = ''
-  private offset = 0
-  private remainder = Buffer.alloc(0)
-  private snapshotStepIndices?: Set<number>
-  private head = Buffer.alloc(0)
-  private tail = Buffer.alloc(0)
-
+  private st = mkSt()
   constructor(openFile: typeof open = open) {
     this.openFile = openFile
   }
-
-  private clearCursor(identity = '') {
-    this.identity = identity
-    this.offset = 0
-    this.remainder = Buffer.alloc(0)
-    this.snapshotStepIndices = new Set()
-    this.head = Buffer.alloc(0)
-    this.tail = Buffer.alloc(0)
-  }
-
-  private async matches(file: FileHandle, probe: Buffer, position: number) {
-    if (!probe.length) return true
-    const buffer = Buffer.alloc(probe.length)
-    const { bytesRead } = await file.read(buffer, 0, probe.length, position)
-    return bytesRead === probe.length && buffer.equals(probe)
-  }
-
-  /** Keep the probes equal to bytes actually parsed, so a rewrite racing this read is still noticed. */
-  private remember(chunk: Buffer) {
-    if (this.head.length < REWRITE_PROBE_BYTES)
-      this.head = Buffer.concat([
-        this.head,
-        chunk.subarray(0, REWRITE_PROBE_BYTES - this.head.length),
-      ])
-    this.tail =
-      chunk.length >= REWRITE_PROBE_BYTES
-        ? Buffer.from(chunk.subarray(chunk.length - REWRITE_PROBE_BYTES))
-        : Buffer.concat([this.tail, chunk]).subarray(-REWRITE_PROBE_BYTES)
-  }
-
-  async read(
-    root: string,
-    nativeId: string,
-  ): Promise<{
-    rows: Record<string, unknown>[]
-    reset: boolean
-    /** Complete replacement identities, separate from immediately deliverable records. */
-    snapshotStepIndices?: ReadonlySet<number>
-    mtimeMs?: number
-  }> {
-    const previous = {
-      identity: this.identity,
-      offset: this.offset,
-      remainder: this.remainder,
-      snapshotStepIndices: this.snapshotStepIndices,
-      head: this.head,
-      tail: this.tail,
-    }
+  async read(root: string, nativeId: string) {
+    const prev = { ...this.st }
+    let file: FileH | undefined
     try {
-      return await this.readOnce(root, nativeId)
-    } catch (error) {
-      // Nothing was delivered: cursor bytes, probes and pending snapshot evidence must all roll back.
-      Object.assign(this, previous)
-      throw error
-    }
-  }
-
-  private async readOnce(root: string, nativeId: string) {
-    const path = await resolveTranscriptPath(root, nativeId)
-    const file = await this.openFile(path, 'r')
-    const rows: Record<string, unknown>[] = []
-    try {
+      const path = await resolveBrainPath(root, nativeId, TRANSCRIPT)
+      file = await this.openFile(path, 'r')
       const stat = await file.stat()
-      const identity = `${path}:${stat.dev}:${stat.ino}`
+      const id = `${path}:${stat.dev}:${stat.ino}`
+      const headOk = async () => {
+        const h = this.st.hd
+        return !h.length || (await readChunk(file!, h.length, 0)).equals(h)
+      }
       const reset =
-        identity !== this.identity ||
-        stat.size < this.offset ||
-        !(await this.matches(file, this.head, 0)) ||
-        !(await this.matches(file, this.tail, this.offset - this.tail.length))
-      if (reset) {
-        this.clearCursor(identity)
-      }
-      const startedAtZero = this.offset === 0 && this.remainder.length === 0
+        id !== this.st.id || stat.size < this.st.off || !(await headOk())
+      if (reset) this.st = mkSt(id, new Set())
+      const s = this.st
+      const atZero = !s.off
+      const rows: Row[] = []
+      let pos = s.off
+      let pending = EMPTY
+      let res: ReturnType<typeof mkRes> | undefined
       try {
-        while (this.offset < stat.size) {
-          const buffer = Buffer.alloc(
-            Math.min(stat.size - this.offset, 1024 * 1024),
-          )
-          const { bytesRead } = await file.read(
-            buffer,
-            0,
-            buffer.length,
-            this.offset,
-          )
-          if (!bytesRead) break
-          const chunk = buffer.subarray(0, bytesRead)
-          this.offset += bytesRead
-          this.remember(chunk)
-          // Preserve raw bytes until LF so split multi-byte UTF-8 sequences stay intact across chunks.
-          const combined =
-            this.remainder.length > 0
-              ? Buffer.concat([this.remainder, chunk])
-              : chunk
-          let lineStart = 0
-          for (
-            let nl = combined.indexOf(10, lineStart);
-            nl >= 0;
-            nl = combined.indexOf(10, lineStart)
-          ) {
-            const lineBytes = combined.subarray(lineStart, nl)
-            lineStart = nl + 1
-            if (lineBytes.length > 8 * 1024 * 1024)
-              throw new Error('Brain JSONL line exceeds 8 MiB')
-            const line = lineBytes.toString('utf8')
-            if (!line.trim()) continue
-            const row = record(JSON.parse(line))
-            if (!isUnloggedStep(row)) rows.push(row)
+        while (pos < stat.size) {
+          const n = Math.min(stat.size - pos, 1 << 20)
+          const chunk = await readChunk(file, n, pos)
+          if (!chunk.length) break
+          pos += chunk.length
+          const data = pending.length ? Buffer.concat([pending, chunk]) : chunk
+          let start = 0
+          let nl: number
+          while ((nl = data.indexOf(10, start)) >= 0) {
+            const row = parseSlice(data.subarray(start, nl))
+            start = nl + 1
+            if (row && !unlogged.has(String(row.status))) rows.push(row)
           }
-          const trailing = combined.subarray(lineStart)
-          if (trailing.length > 8 * 1024 * 1024)
-            throw new Error('Brain JSONL line exceeds 8 MiB')
-          this.remainder =
-            trailing.length > 0 ? Buffer.from(trailing) : Buffer.alloc(0)
+          if (start) {
+            const rem = Math.min(start, 1024 - s.hd.length)
+            if (rem > 0) s.hd = Buffer.concat([s.hd, data.subarray(0, rem)])
+            s.off += start
+          }
+          checkLen(data.length - start)
+          pending =
+            start < data.length ? Buffer.from(data.subarray(start)) : EMPTY
         }
-      } catch (error) {
-        if (error instanceof SyntaxError) {
-          const latestStat = await file.stat().catch(() => null)
-          const racedRewrite =
-            !startedAtZero ||
-            !latestStat ||
-            latestStat.size !== stat.size ||
-            !(await this.matches(file, this.head, 0).catch(() => false))
-          if (racedRewrite) {
-            this.clearCursor()
-            return {
-              rows: [],
-              reset: true,
-              mtimeMs: latestStat?.mtimeMs ?? stat.mtimeMs,
-            }
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e
+        const cur = await file.stat().catch(() => null)
+        const ok =
+          atZero &&
+          cur?.size === stat.size &&
+          (await headOk().catch(() => false))
+        if (ok) throw e
+        this.st = mkSt('', new Set())
+        res = mkRes([], true, cur?.mtimeMs ?? stat.mtimeMs)
+      }
+      if (!res) {
+        if (s.snap && rows.length) {
+          s.snap = new Set(s.snap)
+          for (const r of rows) {
+            const idx = Number(r.step_index)
+            if (Number.isInteger(idx)) s.snap.add(idx)
           }
         }
-        throw error
+        const snap = !pending.length && s.snap?.size ? s.snap : undefined
+        if (snap) s.snap = undefined
+        res = mkRes(rows, reset, stat.mtimeMs, snap)
       }
-      if (this.snapshotStepIndices && rows.length) {
-        this.snapshotStepIndices = new Set(this.snapshotStepIndices)
-        for (const row of rows) {
-          const step = Number(row.step_index)
-          if (Number.isInteger(step)) this.snapshotStepIndices.add(step)
-        }
-      }
-      // shortcut: observed JSONL has no commit marker; only a nonempty newline-complete snapshot authorizes pruning.
-      const snapshotStepIndices =
-        this.remainder.length === 0 && this.snapshotStepIndices?.size
-          ? this.snapshotStepIndices
-          : undefined
-      if (snapshotStepIndices) this.snapshotStepIndices = undefined
-      return { rows, reset, snapshotStepIndices, mtimeMs: stat.mtimeMs }
-    } finally {
       await file.close()
+      file = undefined
+      return res
+    } catch (e) {
+      this.st = prev
+      await file?.close().catch(() => undefined)
+      throw e
     }
   }
 }
 
-export async function readTranscriptRows(
-  root: string,
-  nativeId: string,
-): Promise<Record<string, unknown>[]> {
-  if (!sessionIdPattern.test(nativeId)) return []
+export async function readTranscriptRows(root: string, id: string) {
+  if (!c.sessionIdPattern.test(id)) return []
   try {
-    const reader = new TranscriptReader()
-    const first = await reader.read(root, nativeId)
-    if (first.reset && first.rows.length === 0)
-      return (await reader.read(root, nativeId)).rows
-    return first.rows
-  } catch (error) {
-    if (isMissing(error)) return []
-    throw error
+    const r = new TranscriptReader()
+    const a = await r.read(root, id)
+    return a.reset && !a.rows.length ? (await r.read(root, id)).rows : a.rows
+  } catch (e) {
+    if (c.isMissing(e)) return []
+    throw e
   }
 }
+export const readLastStepIndex = async (root: string, id: string) =>
+  (await readLatestStepUsage(root, id, Number.MAX_SAFE_INTEGER)).lastStepIndex
 
-/** Walk complete JSONL records backwards without parsing unrelated history or splitting UTF-8. */
-async function* readTranscriptTail(root: string, nativeId: string) {
-  if (!sessionIdPattern.test(nativeId)) return
-  let file
-  try {
-    file = await open(await resolveTranscriptPath(root, nativeId), 'r')
-  } catch (error) {
-    if (isMissing(error)) return
-    throw error
-  }
-  try {
-    let end = (await file.stat()).size
-    let prefix = Buffer.alloc(0)
-    while (end > 0) {
-      const start = Math.max(0, end - 64 * 1024)
-      const chunk = Buffer.alloc(end - start)
-      const { bytesRead } = await file.read(chunk, 0, chunk.length, start)
-      const bytes = Buffer.concat([chunk.subarray(0, bytesRead), prefix])
-      let lineEnd = bytes.length
-      for (
-        let i = bytes.lastIndexOf(10);
-        i >= 0;
-        i = bytes.lastIndexOf(10, i - 1)
-      ) {
-        const line = bytes.subarray(i + 1, lineEnd)
-        lineEnd = i
-        if (line.length > 8 * 1024 * 1024)
-          throw new Error('Brain JSONL line exceeds 8 MiB')
-        // Tail snapshots may end at a complete JSON value without LF; this does not commit a reader snapshot.
-        if (line.length) {
-          try {
-            yield record(JSON.parse(line.toString('utf8')))
-          } catch (error) {
-            if (!(error instanceof SyntaxError)) throw error
-          }
-        }
-        if (i === 0) break
-      }
-      prefix = Buffer.from(bytes.subarray(0, lineEnd))
-      if (prefix.length > 8 * 1024 * 1024)
-        throw new Error('Brain JSONL line exceeds 8 MiB')
-      end = start
-    }
-    if (prefix.length) {
-      try {
-        yield record(JSON.parse(prefix.toString('utf8')))
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error
-      }
-    }
-  } finally {
-    await file.close()
-  }
-}
-
-/** Step index of the newest complete transcript row. */
-export async function readLastStepIndex(
-  root: string,
-  nativeId: string,
-): Promise<number> {
-  for await (const row of readTranscriptTail(root, nativeId)) {
-    const step = Number(row.step_index)
-    if (Number.isInteger(step)) return step
-  }
-  return -1
-}
-
-/** Remembers each step's delivered shape, so a rewrite re-delivers only changed steps. */
-export class StepDedupe {
-  private seen = new Map<number, string>()
-
-  prune(stepIndices: ReadonlySet<number>) {
-    // An empty read can be the O_TRUNC window, not evidence that delivered steps were deleted.
-    if (stepIndices.size === 0) return
-    for (const step of this.seen.keys())
-      if (!stepIndices.has(step)) this.seen.delete(step)
-  }
-
-  /** Whether this row is new or changed since its step was last seen. */
-  fresh(row: Record<string, unknown>): boolean {
-    const step = Number(row.step_index)
-    // A completed checkpoint's summary/status revisions are not another completion.
-    if (row.type === 'CHECKPOINT') {
-      if (this.seen.get(step) === 'checkpoint:completed') return false
-      if (row.status === 'DONE') {
-        this.seen.set(step, 'checkpoint:completed')
-        return true
-      }
-    }
-    // Store a digest, not the payload: long-lived watchers would otherwise retain every step's full text.
-    const signature = createHash('sha1')
-      .update(
-        JSON.stringify([
-          row.type,
-          row.source ?? '',
-          row.status ?? '',
-          row.content ?? '',
-          row.thinking ?? '',
-          row.tool_calls ?? null,
-          row.error ?? null,
-        ]),
-      )
-      .digest('base64')
-    if (this.seen.get(step) === signature) return false
-    this.seen.set(step, signature)
-    return true
-  }
-}
-
-/** Latest positive model snapshot and observed turn boundary; cumulative usage is never context. */
 export async function readLatestStepUsage(
   root: string,
-  nativeId: string,
-  minStepIndex = -1,
+  id: string,
+  minStep = -1,
 ): Promise<{ lastStepUsage?: StepUsage; lastStepIndex: number }> {
+  if (!c.sessionIdPattern.test(id)) return { lastStepIndex: -1 }
+  let file: FileH | undefined
   let lastStepIndex = -1
-  for await (const row of readTranscriptTail(root, nativeId)) {
-    if (!Number.isInteger(row.step_index)) continue
-    const step = Number(row.step_index)
-    lastStepIndex = Math.max(lastStepIndex, step)
-    if (step <= minStepIndex) break
-    const lastStepUsage = extractStepUsage(row)
-    if (lastStepUsage) return { lastStepUsage, lastStepIndex }
+  try {
+    file = await open(await resolveBrainPath(root, id, TRANSCRIPT), 'r')
+    let end = (await file.stat()).size
+    let prefix = EMPTY
+    const visit = (buf: Buffer) => {
+      const row = parseSlice(buf, true)
+      const step = int(row?.step_index)
+      if (step === undefined) return
+      lastStepIndex = Math.max(lastStepIndex, step)
+      if (step <= minStep) return { lastStepIndex }
+      const u = extractStepUsage(row!)
+      return u ? { lastStepUsage: u, lastStepIndex } : undefined
+    }
+    while (end > 0) {
+      const start = Math.max(0, end - 65536)
+      const chunk = await readChunk(file, end - start, start)
+      const bytes = Buffer.concat([chunk, prefix])
+      let lineEnd = bytes.length
+      let i = bytes.lastIndexOf(10)
+      while (i >= 0) {
+        const hit = visit(bytes.subarray(i + 1, lineEnd))
+        if (hit) return hit
+        lineEnd = i
+        i = i ? bytes.lastIndexOf(10, i - 1) : -1
+      }
+      prefix = Buffer.from(bytes.subarray(0, lineEnd))
+      checkLen(prefix.length)
+      end = start
+    }
+    return visit(prefix) ?? { lastStepIndex }
+  } catch (e) {
+    if (c.isMissing(e)) return { lastStepIndex: -1 }
+    throw e
+  } finally {
+    await file?.close()
   }
-  return { lastStepIndex }
+}
+
+export class StepDedupe {
+  private seen = new Map<number, string>()
+  prune(steps: ReadonlySet<number>) {
+    if (steps.size)
+      for (const s of this.seen.keys()) if (!steps.has(s)) this.seen.delete(s)
+  }
+  fresh(r: Row): boolean {
+    const step = Number(r.step_index)
+    if (r.type === 'CHECKPOINT') {
+      if (this.seen.get(step) === 'cp') return false
+      if (r.status === 'DONE') return (this.seen.set(step, 'cp'), true)
+    }
+    const sig = createHash('sha1')
+      .update(JSON.stringify(DEDUPE_KEYS.map((k) => r[k])))
+      .digest('base64')
+    if (this.seen.get(step) === sig) return false
+    this.seen.set(step, sig)
+    return true
+  }
 }

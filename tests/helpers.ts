@@ -20,10 +20,6 @@ import {
   type ProviderTimelineItem,
 } from '@getpaseo/plugin/server/provider'
 import { TranscriptReader } from '../server/brain-io.ts'
-import {
-  BrainTurnObservation,
-  type BrainRead,
-} from '../server/brain-observer.ts'
 import { SessionManager } from '../server/session.ts'
 import { connectAcp } from '../server/transport.ts'
 
@@ -405,36 +401,15 @@ export function wrapConnectAcp(
   }
 }
 
-/** `BrainTurnObservation` subclass exposing `attached` and post-attach `initialPoll` barriers for deterministic handoff tests. */
-export class TrackingObservation extends BrainTurnObservation {
-  readonly attached = deferred<void>()
-  readonly initialPoll = deferred<void>()
-  readonly firstWait = deferred<void>()
-  private isAttached = false
-  override async attach(
-    consumer: Parameters<BrainTurnObservation['attach']>[0],
-  ) {
-    await super.attach(consumer)
-    this.isAttached = true
-    this.attached.resolve()
-  }
-  override poll(): Promise<void> {
-    const pass = super.poll()
-    if (this.isAttached) {
-      void pass.then(
-        () => this.initialPoll.resolve(),
-        () => this.initialPoll.resolve(),
-      )
-    }
-    return pass
-  }
-  override wait(after: number, signal?: AbortSignal): Promise<void> {
-    this.firstWait.resolve()
-    return super.wait(after, signal)
-  }
-}
+type BrainRead = Awaited<ReturnType<TranscriptReader['read']>>
+type ScriptedReadInput = Partial<BrainRead> & Pick<BrainRead, 'rows' | 'reset'>
+type ScriptedReadStep = ScriptedReadInput | (() => Promise<ScriptedReadInput>)
 
-type ScriptedReadStep = BrainRead | (() => Promise<BrainRead>)
+const normalizeRead = (step: ScriptedReadInput): BrainRead => ({
+  snapshotStepIndices: undefined,
+  mtimeMs: 0,
+  ...step,
+})
 
 /** Per-call scripted `TranscriptReader` double for deterministic read-sequence tests. */
 export class ScriptedTranscriptReader extends TranscriptReader {
@@ -445,7 +420,9 @@ export class ScriptedTranscriptReader extends TranscriptReader {
     super()
     this.nextRead = sequenceDouble(
       steps.map((step) =>
-        typeof step === 'function' ? step : async () => step,
+        typeof step === 'function'
+          ? async () => normalizeRead(await step())
+          : async () => normalizeRead(step),
       ),
     )
   }

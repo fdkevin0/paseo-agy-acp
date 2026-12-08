@@ -8,8 +8,7 @@ import { BrainNode } from '../server/brain-projector.ts'
 import {
   readTurnBoundaryBefore,
   resolveChildTurnState,
-  type TurnBoundaryCache,
-} from '../server/brain-turns.ts'
+} from '../server/brain.ts'
 import {
   child,
   done,
@@ -46,7 +45,6 @@ test('resolveChildTurnState correlates tagged Turn 1 and Turn 2 wakeups', () => 
             id: 't1',
             sender: parent,
             priority: 'MESSAGE_PRIORITY_HIGH',
-            signature: 'sig-t1',
             tool: {
               conversationId: parent,
               stepIndex: 4,
@@ -57,7 +55,6 @@ test('resolveChildTurnState correlates tagged Turn 1 and Turn 2 wakeups', () => 
             id: 't2',
             sender: parent,
             priority: 'MESSAGE_PRIORITY_HIGH',
-            signature: 'sig-t2',
             tool: {
               conversationId: parent,
               stepIndex: 7,
@@ -78,8 +75,7 @@ test('resolveChildTurnState correlates tagged Turn 1 and Turn 2 wakeups', () => 
 test('readTurnBoundaryBefore is not ready until the transcript holds readable rows', async () => {
   const f = await fixture()
   try {
-    const cache: TurnBoundaryCache = new Map()
-    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 5, cache), {
+    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 5), {
       boundary: -1,
       ready: false,
     })
@@ -88,13 +84,13 @@ test('readTurnBoundaryBefore is not ready until the transcript holds readable ro
       recursive: true,
     })
     await writeFile(f.path(parent), '')
-    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 5, cache), {
+    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 5), {
       boundary: -1,
       ready: false,
     })
 
     await writeFile(f.path(parent), '\n')
-    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 5, cache), {
+    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 5), {
       boundary: -1,
       ready: false,
     })
@@ -105,11 +101,11 @@ test('readTurnBoundaryBefore is not ready until the transcript holds readable ro
       { step_index: 2, type: 'USER_INPUT', content: 'turn 2' },
       done(3, 't2'),
     ])
-    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 2, cache), {
+    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 2), {
       boundary: 0,
       ready: true,
     })
-    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 4, cache), {
+    assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 4), {
       boundary: 2,
       ready: true,
     })
@@ -121,7 +117,6 @@ test('readTurnBoundaryBefore is not ready until the transcript holds readable ro
 test('readTurnBoundaryBefore re-reads when a message file completes in place', async () => {
   const f = await fixture()
   try {
-    const cache: TurnBoundaryCache = new Map()
     await f.put(parent, [
       { step_index: 0, type: 'USER_INPUT', content: 'turn 1' },
       done(1, 't1'),
@@ -144,7 +139,7 @@ test('readTurnBoundaryBefore re-reads when a message file completes in place', a
     // A torn write: the spawn record is present but unparsable, so its step is unknown.
     await writeFile(join(msgDir, 'init-c.json'), '{')
 
-    assert.deepEqual(await readTurnBoundaryBefore(f.root, child, 2, cache), {
+    assert.deepEqual(await readTurnBoundaryBefore(f.root, child, 2), {
       boundary: -1,
       ready: true,
     })
@@ -156,7 +151,7 @@ test('readTurnBoundaryBefore re-reads when a message file completes in place', a
       name: 'invoke_subagent',
     })
 
-    assert.deepEqual(await readTurnBoundaryBefore(f.root, child, 2, cache), {
+    assert.deepEqual(await readTurnBoundaryBefore(f.root, child, 2), {
       boundary: 1,
       ready: true,
     })
@@ -170,7 +165,6 @@ test('readTurnBoundaryBefore resolves re-woken child boundary against tagged anc
   const rootParent = '44444444-4444-4444-8444-444444444444'
   const reWokenChild = '55555555-5555-4555-8555-555555555555'
   try {
-    const cache: TurnBoundaryCache = new Map()
     await f.put(rootParent, [
       { step_index: 0, type: 'USER_INPUT', content: 'turn 1' },
       done(1, 't1'),
@@ -202,10 +196,10 @@ test('readTurnBoundaryBefore resolves re-woken child boundary against tagged anc
       message(2, rootParent, 'tagged wake t2'),
       done(3, 'child done'),
     ])
-    assert.deepEqual(
-      await readTurnBoundaryBefore(f.root, reWokenChild, 3, cache),
-      { boundary: 2, ready: true },
-    )
+    assert.deepEqual(await readTurnBoundaryBefore(f.root, reWokenChild, 3), {
+      boundary: 2,
+      ready: true,
+    })
   } finally {
     await f.close()
   }
@@ -216,23 +210,17 @@ test('readTurnBoundaryBefore fails closed on corrupt JSONL and symlink escapes w
   t.after(() => f.close())
   const outside = await mkdtemp(join(tmpdir(), 'agy-turn-escape-'))
   t.after(() => rm(outside, { recursive: true, force: true }))
-  const cache: TurnBoundaryCache = new Map()
-
   const logsDir = join(f.root, parent, '.system_generated/logs')
   await mkdir(logsDir, { recursive: true })
   await writeFile(f.path(parent), '{"step_index":0,broken\n')
 
-  await assert.rejects(
-    readTurnBoundaryBefore(f.root, parent, 5, cache),
-    SyntaxError,
-  )
-  assert.equal(cache.size, 0)
+  await assert.rejects(readTurnBoundaryBefore(f.root, parent, 5), SyntaxError)
 
   await f.put(parent, [
     { step_index: 0, type: 'USER_INPUT', content: 'turn 1' },
     done(1, 't1'),
   ])
-  assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 5, cache), {
+  assert.deepEqual(await readTurnBoundaryBefore(f.root, parent, 5), {
     boundary: 0,
     ready: true,
   })
@@ -247,7 +235,7 @@ test('readTurnBoundaryBefore fails closed on corrupt JSONL and symlink escapes w
   await symlink(escapedFile, f.path(child))
 
   await assert.rejects(
-    readTurnBoundaryBefore(f.root, child, 5, cache),
+    readTurnBoundaryBefore(f.root, child, 5),
     BrainEscapeError,
   )
 })

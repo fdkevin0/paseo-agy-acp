@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { BrainTranscriptProjector } from '../server/brain-projector.ts'
+import { watchForegroundTranscript } from '../server/brain.ts'
 import { mergeCompactionHistory } from '../server/history.ts'
-import { BrainTurnObservation } from '../server/brain-observer.ts'
 import { ScriptedTranscriptReader } from './helpers.ts'
 
 const planner = (step_index: number, id?: string) => ({
@@ -21,7 +21,7 @@ const metadata = (step: number, id: string) => ({
   stepCallIds: new Map([[step, id]]),
 })
 
-test('raw checkpoint observation reconciles only confirmed snapshot deletion before step reuse', async () => {
+test('raw checkpoint observation reconciles only confirmed snapshot deletion before step reuse', async (t) => {
   const items: unknown[] = []
   const cp = { step_index: 2, type: 'CHECKPOINT', status: 'DONE' }
   const reader = new ScriptedTranscriptReader([
@@ -31,52 +31,47 @@ test('raw checkpoint observation reconciles only confirmed snapshot deletion bef
     { rows: [], reset: false, snapshotStepIndices: new Set([1]) },
     { rows: [cp], reset: false },
   ])
-  const observer = new BrainTurnObservation(
-    '',
-    '',
-    's',
-    -1,
-    {
-      isCurrent: () => true,
-      onUsage: () => {},
-      onItem: (item) => items.push(item),
-    },
-    200,
+  const watcher = watchForegroundTranscript({
+    root: '',
+    nativeId: '',
+    sessionId: 's',
+    minStepIndex: -1,
+    pollIntervalMs: 60_000,
     reader,
-  )
-  await observer.poll()
-  await observer.poll()
-  await observer.poll()
+    isCurrent: () => true,
+    onUsage: () => {},
+    onItem: (item) => items.push(item),
+  })
+  t.after(() => watcher.stop())
+  await watcher.poll()
+  await watcher.poll()
+  await watcher.poll()
   assert.equal(
     items.length,
     1,
     'unconfirmed empty/torn replay retains identity',
   )
-  await observer.poll()
-  await observer.poll()
+  await watcher.poll()
+  await watcher.poll()
   assert.equal(
     items.length,
     2,
     'confirmed deletion permits a later checkpoint occurrence',
   )
-  await observer.dispose()
 })
 
-function assertDeferredProvenance(spec: {
+function assertVerifiedProvenance(spec: {
   toolId?: string
-  bindIdentity: (p: BrainTranscriptProjector) => void
-  expectedSource: 'tool_id' | 'step_metadata' | 'acp_input'
-  afterCheckpoint: (
-    p: BrainTranscriptProjector,
-    items: ReturnType<BrainTranscriptProjector['project']>,
-    callId: string,
-  ) => void
+  beforePlanner?: (p: BrainTranscriptProjector) => void
+  beforeGeneric?: (p: BrainTranscriptProjector) => void
+  expectedRunningVerified: boolean
   expectedCompactions: number
   expectedNotifications: number
 }) {
   const p = new BrainTranscriptProjector('s')
-  p.bindLiveToolCallIds([], new Set())
+  spec.beforePlanner?.(p)
   const items = p.project(planner(1, spec.toolId))
+  spec.beforeGeneric?.(p)
   items.push(
     ...p.project({
       step_index: 2,
@@ -85,26 +80,25 @@ function assertDeferredProvenance(spec: {
       content: 'result',
     }),
   )
-  spec.bindIdentity(p)
-  items.push(...p.resolveToolIdentities())
   const tools = items.filter((item) => item.type === 'tool_call')
   assert.deepEqual(
     tools.map((item) => item.status),
     ['running', 'completed'],
   )
+  assert.equal(tools[1].callId, 'native')
   assert.deepEqual(
-    tools.map((item) => p.nativeToolIdentitySource(item)),
-    [spec.expectedSource, spec.expectedSource],
+    tools.map((item) => p.isVerifiedItem(item)),
+    [spec.expectedRunningVerified, true],
   )
   items.push(
     ...p.project({ step_index: 3, type: 'CHECKPOINT', status: 'DONE' }),
   )
-  spec.afterCheckpoint(p, items, tools[0].callId)
   const merged = mergeCompactionHistory(
     [{ item: tools[1], resultProvided: true }],
     items.map((item) => ({
       item,
-      nativeToolIdentitySource: p.nativeToolIdentitySource(item),
+      verified: p.isVerifiedItem(item),
+      anchor: item.type !== 'tool_call' || item.status !== 'running',
     })),
   )
   assert.equal(
@@ -117,111 +111,89 @@ function assertDeferredProvenance(spec: {
   )
 }
 
-test('deferred tool_id emissions retain their provenance through compaction history', () => {
-  assertDeferredProvenance({
+test('tool_id emissions retain verified provenance through compaction history', () => {
+  assertVerifiedProvenance({
     toolId: 'native',
-    bindIdentity: () => {},
-    expectedSource: 'tool_id',
-    afterCheckpoint: () => {},
+    expectedRunningVerified: true,
     expectedCompactions: 1,
     expectedNotifications: 0,
   })
 })
 
-test('deferred step_metadata emissions retain their provenance through compaction history', () => {
-  assertDeferredProvenance({
-    bindIdentity: (p) => p.syncMetadata(metadata(2, 'native'), []),
-    expectedSource: 'step_metadata',
-    afterCheckpoint: () => {},
+test('step_metadata emissions retain verified provenance through compaction history', () => {
+  assertVerifiedProvenance({
+    beforeGeneric: (p) => p.syncMetadata(metadata(2, 'native'), []),
+    expectedRunningVerified: false,
     expectedCompactions: 1,
     expectedNotifications: 0,
   })
 })
 
-test('deferred ACP emissions retain verified provenance through compaction history', () => {
-  assertDeferredProvenance({
-    bindIdentity: (p) => p.bindLiveToolCallIds(['native'], new Set(['native'])),
-    expectedSource: 'acp_input',
-    afterCheckpoint: () => {},
+test('verified ACP emissions retain verified provenance through compaction history', () => {
+  assertVerifiedProvenance({
+    beforePlanner: (p) => p.bindToolCallIds(['native'], new Set(['native'])),
+    expectedRunningVerified: true,
     expectedCompactions: 1,
     expectedNotifications: 0,
   })
 })
 
-function assertSupersededSource(spec: {
+function assertSupersededVerified(spec: {
   toolId?: string
-  bindIdentity: (p: BrainTranscriptProjector) => void
-  expectedSource: 'tool_id' | 'step_metadata' | 'acp_input'
+  beforePlanner?: (p: BrainTranscriptProjector) => void
 }) {
   const p = new BrainTranscriptProjector('s')
-  p.bindLiveToolCallIds([], new Set())
+  spec.beforePlanner?.(p)
   const emitted = p.project(planner(1, spec.toolId))
   emitted.push(...p.project(planner(3, 'next')))
-  spec.bindIdentity(p)
-  emitted.push(...p.resolveToolIdentities())
   const canceled = emitted.filter(
-    (item) => item.type === 'tool_call' && item.status === 'canceled',
+    (item): item is Extract<typeof item, { type: 'tool_call' }> =>
+      item.type === 'tool_call' && item.status === 'canceled',
   )
   assert.equal(canceled.length, 1)
-  assert.equal(p.nativeToolIdentitySource(canceled[0]), spec.expectedSource)
+  assert.equal(canceled[0].callId, 'native')
+  assert.equal(p.isVerifiedItem(canceled[0]), true)
 }
 
-test('superseded terminal emissions inherit each pending identity source, including delayed slots', () => {
-  assertSupersededSource({
-    toolId: 'native',
-    bindIdentity: () => {},
-    expectedSource: 'tool_id',
-  })
-  assertSupersededSource({
-    bindIdentity: (p) => p.syncMetadata(metadata(2, 'native'), []),
-    expectedSource: 'step_metadata',
-  })
-  assertSupersededSource({
-    bindIdentity: (p) => p.bindLiveToolCallIds(['native'], new Set(['native'])),
-    expectedSource: 'acp_input',
+test('superseded terminal emissions inherit verified pending identity', () => {
+  assertSupersededVerified({ toolId: 'native' })
+  assertSupersededVerified({
+    beforePlanner: (p) => p.bindToolCallIds(['native'], new Set(['native'])),
   })
 })
 
-function assertDeferredBrainJson(output: unknown) {
+function assertBrainJsonData(output: unknown) {
   const p = new BrainTranscriptProjector('s')
-  p.bindLiveToolCallIds([], new Set())
-  assert.deepEqual(
-    p.project({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [{ name: 'Vendor.custom', args: { nested: null } }],
-    }),
-    [],
-  )
-  assert.deepEqual(
-    p.project({
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: output,
-    }),
-    [],
-  )
-  p.bindLiveToolCallIds(['late-acp-id'], new Set(['late-acp-id']))
-  const items = p.resolveToolIdentities()
-  assert.equal(items.length, 2)
-  const item = items.at(-1)
+  p.bindToolCallIds(['acp-id'], new Set(['acp-id']))
+  const running = p.project({
+    step_index: 1,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    tool_calls: [{ name: 'Vendor.custom', args: { nested: null } }],
+  })
+  const completed = p.project({
+    step_index: 2,
+    type: 'GENERIC',
+    status: 'DONE',
+    content: output,
+  })
+  assert.equal(running.length, 1)
+  assert.equal(completed.length, 1)
+  const item = completed[0]
   assert.ok(item?.type === 'tool_call' && item.detail.type === 'unknown')
-  assert.equal(item.callId, 'late-acp-id')
+  assert.equal(item.callId, 'acp-id')
   assert.equal(item.status, 'completed')
   assert.deepEqual(item.detail.input, { nested: null })
   assert.deepEqual(item.detail.output, output)
-  assert.equal(p.nativeToolIdentitySource(item), 'acp_input')
-  assert.deepEqual(p.resolveToolIdentities(), [])
+  assert.equal(p.isVerifiedItem(item), true)
 }
 
-test('deferred Brain JSON null remains data across late ACP identity', () => {
-  assertDeferredBrainJson(null)
+test('Brain JSON null remains data with verified ACP identity', () => {
+  assertBrainJsonData(null)
 })
 
-test('deferred Brain JSON content remains data across late ACP identity', () => {
-  assertDeferredBrainJson({
+test('Brain JSON content remains data with verified ACP identity', () => {
+  assertBrainJsonData({
     content: [{ type: 'text', text: 'real tool content' }],
     nested: null,
   })

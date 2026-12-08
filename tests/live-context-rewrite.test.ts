@@ -18,10 +18,10 @@ import type {
 import { AgyUsageSource } from '../server/usage.ts'
 import {
   ModelUsageObserver,
-  BrainTurnObservation,
-} from '../server/brain-observer.ts'
+  settleBrainTurn,
+  watchForegroundTranscript,
+} from '../server/brain.ts'
 import { TranscriptReader } from '../server/brain-io.ts'
-import { settleBrainTurn } from '../server/brain.ts'
 import { BrainTranscriptProjector } from '../server/brain-projector.ts'
 import {
   checkpointRow,
@@ -38,7 +38,6 @@ import {
   isolatedEnv,
   ScriptedTranscriptReader,
   sequenceDouble,
-  TrackingObservation,
   wrapConnectAcp,
   type PromptHandler,
   type RpcPrompt,
@@ -64,14 +63,28 @@ class RecordingTranscriptReader extends TranscriptReader {
   }
 }
 
+class GatedTranscriptReader extends RecordingTranscriptReader {
+  private index = 0
+  private readonly beforeReads: readonly (() => Promise<void> | void)[]
+  constructor(
+    rewriteRows: Record<string, unknown>[][],
+    beforeReads: readonly (() => Promise<void> | void)[],
+  ) {
+    super(rewriteRows)
+    this.beforeReads = beforeReads
+  }
+  override async read(root: string, nativeId: string) {
+    const gate = this.beforeReads[this.index++]
+    if (gate) await gate()
+    return super.read(root, nativeId)
+  }
+}
+
 async function harness(
   t: TestContext,
   options?: {
     observationPollIntervalMs?: number
     createTranscriptReader?: () => TranscriptReader
-    createObservation?: (
-      ...args: ConstructorParameters<typeof BrainTurnObservation>
-    ) => BrainTurnObservation
   },
 ) {
   const home = await mkdtemp(join(tmpdir(), 'agy-pr8-repro-'))
@@ -91,7 +104,6 @@ async function harness(
     observationPollIntervalMs: options?.observationPollIntervalMs,
     connectAcp: wrapConnectAcp(() => promptHandler),
     createTranscriptReader: options?.createTranscriptReader,
-    createObservation: options?.createObservation,
   })
   await manager.handle({
     type: 'session.open',
@@ -132,7 +144,7 @@ async function harness(
         events.filter((event) => event.type === 'session.commands').length >=
         target,
     )
-    return { running, observation: session.state.activeTurn!.observation! }
+    return { running, watcher: session.state.activeTurn!.watcher! }
   }
   return {
     home,
@@ -151,12 +163,29 @@ async function harness(
 
 test('wakeup rewrite rebuilds the foreground phase and bills each woken step once across turns', async (t) => {
   const rewriteRows: Record<string, unknown>[][] = []
-  let trackedObs!: TrackingObservation
+  const settleRead1Done = deferred<void>()
+  const wakeAppended = deferred<void>()
+  const wakeReadDone = deferred<void>()
+  const rewriteWritten = deferred<void>()
+  const settleReader = new GatedTranscriptReader(rewriteRows, [
+    () => {},
+    async () => {
+      settleRead1Done.resolve()
+      await wakeAppended.promise
+    },
+    async () => {
+      wakeReadDone.resolve()
+      await rewriteWritten.promise
+    },
+  ])
   const h = await harness(t, {
-    observationPollIntervalMs: 60_000,
-    createTranscriptReader: () => new RecordingTranscriptReader(rewriteRows),
-    createObservation: (...args) =>
-      (trackedObs = new TrackingObservation(...args)),
+    observationPollIntervalMs: 1,
+    createTranscriptReader: sequenceDouble([
+      () => new RecordingTranscriptReader(rewriteRows),
+      () => settleReader,
+      () => new RecordingTranscriptReader(rewriteRows),
+      () => new RecordingTranscriptReader(rewriteRows),
+    ]),
   })
   const rpcDone = deferred<Result>()
   const started = deferred<void>()
@@ -168,7 +197,7 @@ test('wakeup rewrite rebuilds the foreground phase and bills each woken step onc
       },
       async () => {
         await h.append([user(8, 'next'), model(9, 20000, 'next reply')])
-        await trackedObs.poll()
+        await flushObs(h.session.state.activeTurn!.watcher!)
         return {
           stopReason: 'end_turn' as const,
           usage: { inputTokens: 20000, outputTokens: 3, totalTokens: 20003 },
@@ -187,8 +216,8 @@ test('wakeup rewrite rebuilds the foreground phase and bills each woken step onc
     },
   })
   await started.promise
-  const obs = trackedObs
-  await obs.poll()
+  const watcher = h.session.state.activeTurn!.watcher!
+  await flushObs(watcher)
 
   const fgRows: Row[] = [
     user(1),
@@ -207,13 +236,13 @@ test('wakeup rewrite rebuilds the foreground phase and bills each woken step onc
     },
   ]
   await h.write(fgRows)
-  await obs.poll()
+  await flushObs(watcher)
 
   rpcDone.resolve({
     stopReason: 'end_turn',
     usage: { inputTokens: 15000, outputTokens: 1, totalTokens: 15001 },
   })
-  await obs.initialPoll.promise
+  await settleRead1Done.promise
 
   const wakeRows: Row[] = [
     {
@@ -231,7 +260,8 @@ test('wakeup rewrite rebuilds the foreground phase and bills each woken step onc
     },
   ]
   await h.append(wakeRows)
-  await flushObs(obs)
+  wakeAppended.resolve()
+  await wakeReadDone.promise
 
   const rewrittenWakeRows: Row[] = [
     wakeRows[0],
@@ -239,7 +269,7 @@ test('wakeup rewrite rebuilds the foreground phase and bills each woken step onc
     model(7, 40000, 'wakeup final step'),
   ]
   await h.write([...fgRows, ...rewrittenWakeRows])
-  await flushObs(obs)
+  rewriteWritten.resolve()
   await turnPromise
 
   const finalUsage = [...h.events]
@@ -302,30 +332,29 @@ test('historical message deltas delivered after attach do not stall a completed 
     JSON.stringify({ 'msg-hist-1': true }),
   )
 
-  const obs = new TrackingObservation(
-    root,
-    nativeId,
-    's',
-    3,
-    {
-      isCurrent: () => true,
-      onUsage: () => {},
-      onItem: () => {},
-    },
-    60_000,
+  await writeFile(path, encode([user(1, 'turn 1')]))
+  const poll1Done = deferred<void>()
+  const appended = deferred<void>()
+  const reader = new GatedTranscriptReader(
+    [],
+    [
+      () => {},
+      async () => {
+        poll1Done.resolve()
+        await appended.promise
+      },
+    ],
   )
 
-  await writeFile(path, encode([user(1, 'turn 1')]))
-  await obs.poll()
-
   const settlePromise = settleBrainTurn(root, nativeId, 's', () => {}, {
-    observation: obs,
+    reader,
+    pollIntervalMs: 1,
     minStepIndex: 3,
     transcriptGraceMs: 2000,
     stallTimeoutMs: 1000,
   })
 
-  await obs.initialPoll.promise
+  await poll1Done.promise
   await appendFile(
     path,
     encode([
@@ -340,11 +369,9 @@ test('historical message deltas delivered after attach do not stall a completed 
       model(5, 200, 'turn 2 complete'),
     ]),
   )
-  await flushObs(obs)
+  appended.resolve()
 
   const res = await settlePromise
-  await obs.dispose()
-  assert.equal(obs.historicalMessages, 1)
   assert.equal(
     res.status,
     'completed',
@@ -357,13 +384,13 @@ test('historical message deltas delivered after attach do not stall a completed 
 test('appended foreground checkpoint is not pruned by an older staged snapshot on cancel', async (t) => {
   const h = await harness(t)
   const held = await h.holdLive('m-dup')
-  const obs = held.observation
+  const watcher = held.watcher
 
   await h.write([user(1), model(2, 100)])
-  await obs.poll()
+  await flushObs(watcher)
 
   await h.append([checkpoint(3)])
-  await obs.poll()
+  await flushObs(watcher)
 
   await h.manager.handle({
     type: 'session.interrupt',
@@ -400,10 +427,8 @@ test('usage cache guards observed steps independently from publication and inval
     90000,
     'regression: unconfirmed lower partial rewrite must not overwrite observed high step',
   )
-  assert.equal(obs.latestStepIndex, 10)
   obs.observe({ rows: [], reset: false, snapshotStepIndices: new Set([2]) })
   assert.equal(obs.latest?.inputTokens, 5000)
-  assert.equal(obs.latestStepIndex, 2)
 
   const publications: number[] = []
   const obs2 = new ModelUsageObserver(0, (usage) => {
@@ -425,7 +450,6 @@ test('usage cache guards observed steps independently from publication and inval
     undefined,
     'regression: confirmed rewrite back to user(1) must invalidate deleted step 2 usage in obs2.latest',
   )
-  assert.equal(obs2.latestStepIndex, -1)
   assert.deepEqual(
     publications,
     [50000],
@@ -439,7 +463,7 @@ test('usage cache guards observed steps independently from publication and inval
   )
 })
 
-test('native background completion is folded while anonymous identity remains deferred', async () => {
+test('native background completion is folded with verified ACP identity', async () => {
   const rows = (
     await readFile(
       new URL('./fixtures/woken-question-transcript.jsonl', import.meta.url),
@@ -450,38 +474,35 @@ test('native background completion is folded while anonymous identity remains de
     .split('\n')
     .map((line) => JSON.parse(line))
   const p = new BrainTranscriptProjector('s')
-  p.bindLiveToolCallIds([], new Set())
-  assert.deepEqual(p.project(rows[1]), [])
+  p.bindToolCallIds(['bg'], new Set(['bg']))
+  const running = p.project(rows[1])
   assert.deepEqual(p.project(rows[2]), [])
-  assert.equal(
-    p.hasBackground(),
-    true,
-    'a running task is tracked before it has a display identity',
-  )
+  assert.equal(p.hasBackground(), true)
   p.project(rows[3])
-  assert.deepEqual(p.project(rows[4]), [])
+  const completed = p.project(rows[4])
   assert.equal(p.hasBackground(), false)
-  p.bindLiveToolCallIds(['bg'], new Set(['bg']))
-  const items = p.resolveToolIdentities()
+  const items = [...running, ...completed].filter(
+    (item): item is Extract<typeof item, { type: 'tool_call' }> =>
+      item.type === 'tool_call',
+  )
   assert.deepEqual(
-    items.map((item) => item.type === 'tool_call' && item.status),
+    items.map((item) => item.status),
     ['running', 'completed'],
   )
-  assert.equal(
-    p.hasBackground(),
-    false,
-    'identity resolution must not replay task registration',
+  assert.deepEqual(
+    items.map((item) => item.callId),
+    ['bg', 'bg'],
   )
   assert.equal(p.hasPending(), false)
   assert.deepEqual(
-    items.map((item) => p.nativeToolIdentitySource(item)),
-    ['acp_input', 'acp_input'],
+    items.map((item) => p.isVerifiedItem(item)),
+    [true, true],
   )
 })
 
-test('shifted GENERIC compatibility fallback consumes each anonymous slot exactly once', () => {
+test('shifted GENERIC compatibility fallback consumes each tool slot exactly once', () => {
   const p = new BrainTranscriptProjector('s')
-  p.bindLiveToolCallIds([], new Set())
+  p.bindToolCallIds(['a', 'b'], new Set(['a', 'b']))
   p.project({
     step_index: 10,
     type: 'PLANNER_RESPONSE',
@@ -491,30 +512,30 @@ test('shifted GENERIC compatibility fallback consumes each anonymous slot exactl
       { name: 'read_file', args: { Path: '/b' } },
     ],
   })
-  p.project({
-    step_index: 13,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'content-A',
-  })
-  p.project({
-    step_index: 14,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'content-B',
-  })
-  p.bindLiveToolCallIds(['a', 'b'], new Set(['a', 'b']))
-  const completed = p
-    .resolveToolIdentities()
-    .filter((item) => item.type === 'tool_call' && item.status === 'completed')
+  const completed = [
+    ...p.project({
+      step_index: 13,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'content-A',
+    }),
+    ...p.project({
+      step_index: 14,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'content-B',
+    }),
+  ].filter(
+    (item): item is Extract<typeof item, { type: 'tool_call' }> =>
+      item.type === 'tool_call' && item.status === 'completed',
+  )
   assert.deepEqual(
-    completed.map(
-      (item) =>
-        item.type === 'tool_call' &&
-        item.detail.type === 'read' &&
-        item.detail.content,
-    ),
+    completed.map((item) => item.detail.type === 'read' && item.detail.content),
     ['content-A', 'content-B'],
+  )
+  assert.deepEqual(
+    completed.map((item) => item.callId),
+    ['a', 'b'],
   )
   assert.equal(p.hasPending(), false)
 })
@@ -523,12 +544,12 @@ test('confirmed usage deletion invalidates the source cache without fabricating 
   const h = await harness(t)
   h.session.publishUsage({ inputTokens: 1000, outputTokens: 100 })
   const held = await h.holdLive('deletion')
-  const obs = held.observation
+  const watcher = held.watcher
   await h.write([user(1), model(2, 70)])
-  await obs.poll()
+  await flushObs(watcher)
   await h.write([user(1)])
-  await obs.poll()
-  assert.equal(obs.usage.latest, undefined)
+  await flushObs(watcher)
+  assert.equal(watcher.usage.latest, undefined)
   await h.manager.handle({
     type: 'session.interrupt',
     requestId: 'interrupt',
@@ -546,7 +567,7 @@ test('confirmed usage deletion invalidates the source cache without fabricating 
   assert.equal(usage.usage.outputTokens, 100)
 })
 
-test('final drain retains confirmed checkpoint deletion observed while publication is stopped', async () => {
+test('final drain retains confirmed checkpoint deletion observed after stop', async (t) => {
   const items: ProviderTimelineItem[] = []
   const reader = new ScriptedTranscriptReader([
     {
@@ -557,27 +578,25 @@ test('final drain retains confirmed checkpoint deletion observed while publicati
     { rows: [], reset: false, snapshotStepIndices: new Set([1]) },
     { rows: [checkpoint(2)], reset: false, snapshotStepIndices: undefined },
   ])
-  const obs = new BrainTurnObservation(
-    '',
-    '',
-    's',
-    -1,
-    {
-      isCurrent: () => true,
-      onUsage: () => {},
-      onItem: (item) => items.push(item),
-    },
-    200,
+  const watcher = watchForegroundTranscript({
+    root: '',
+    nativeId: '',
+    sessionId: 's',
+    minStepIndex: -1,
+    pollIntervalMs: 60_000,
     reader,
-  )
-  await obs.poll()
-  obs.stop()
-  await obs.poll()
-  await obs.drain()
+    isCurrent: () => true,
+    onUsage: () => {},
+    onItem: (item) => items.push(item),
+  })
+  t.after(() => watcher.stop())
+  await watcher.poll()
+  watcher.stop()
+  await watcher.poll()
+  await watcher.drain()
   assert.equal(
     items.length,
     2,
-    'proven deletion releases identity even when the proof pass could not publish',
+    'proven deletion releases identity even when observed after stop before final drain',
   )
-  await obs.dispose()
 })

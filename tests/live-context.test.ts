@@ -16,10 +16,10 @@ import { SessionManager } from '../server/session.ts'
 import { AgyUsageSource } from '../server/usage.ts'
 import {
   ModelUsageObserver,
-  BrainTurnObservation,
-} from '../server/brain-observer.ts'
+  watchBrain,
+  watchForegroundTranscript,
+} from '../server/brain.ts'
 import { TranscriptReader } from '../server/brain-io.ts'
-import { watchBrain } from '../server/brain.ts'
 import { BrainTranscriptProjector } from '../server/brain-projector.ts'
 import { normalizeAskQuestionInput } from '../server/questions.ts'
 import {
@@ -36,8 +36,8 @@ import {
   flushObs,
   HarnessSessionManager,
   isolatedEnv,
+  sequenceDouble,
   toolCalls as collectToolCalls,
-  TrackingObservation,
   wrapConnectAcp,
   type PromptHandler,
   type RpcPrompt,
@@ -52,16 +52,49 @@ const checkpoint = (step_index: number, content = 'summary'): Row =>
 class SwappableTranscriptReader extends TranscriptReader {
   impl: TranscriptReader['read'] = (root, id) => super.read(root, id)
   private nextFault?: Error
+  private gateIndex = 0
+  private readonly gates: readonly (() => Promise<void> | void)[]
+  private readonly afterGates: readonly (() => void)[]
+  constructor(
+    gates: readonly (() => Promise<void> | void)[] = [],
+    afterGates: readonly (() => void)[] = [],
+  ) {
+    super()
+    this.gates = gates
+    this.afterGates = afterGates
+  }
   injectOnce(error: Error) {
     this.nextFault = error
   }
   override async read(root: string, nativeId: string) {
-    if (this.nextFault) {
-      const error = this.nextFault
-      this.nextFault = undefined
-      throw error
+    const idx = this.gateIndex++
+    const before = this.gates[idx]
+    const after = this.afterGates[idx]
+    if (before) await before()
+    try {
+      if (this.nextFault) {
+        const error = this.nextFault
+        this.nextFault = undefined
+        throw error
+      }
+      return await this.impl(root, nativeId)
+    } finally {
+      after?.()
     }
-    return this.impl(root, nativeId)
+  }
+}
+
+class GatedTranscriptReader extends TranscriptReader {
+  private index = 0
+  private readonly beforeReads: readonly (() => Promise<void> | void)[]
+  constructor(beforeReads: readonly (() => Promise<void> | void)[]) {
+    super()
+    this.beforeReads = beforeReads
+  }
+  override async read(root: string, nativeId: string) {
+    const gate = this.beforeReads[this.index++]
+    if (gate) await gate()
+    return super.read(root, nativeId)
   }
 }
 
@@ -83,8 +116,6 @@ async function harness(
   const { events } = collector
   let promptHandler: PromptHandler | undefined
   let realPrompt!: RpcPrompt
-  let lastObservation!: TrackingObservation
-  let observationCreated = deferred<TrackingObservation>()
   const acpLog = join(home, 'acp.log')
   const env = isolatedEnv(home)
   const manager = new HarnessSessionManager({
@@ -108,11 +139,6 @@ async function harness(
     backgroundProbeTimeoutMs: options?.backgroundProbeTimeoutMs,
     observationPollIntervalMs: options?.observationPollIntervalMs,
     createTranscriptReader: options?.createTranscriptReader,
-    createObservation: (...args) => {
-      lastObservation = new TrackingObservation(...args)
-      observationCreated.resolve(lastObservation)
-      return lastObservation
-    },
     connectAcp: wrapConnectAcp(
       () => promptHandler,
       (fn) => {
@@ -143,9 +169,8 @@ async function harness(
     writeFile(path, encode(rows) + partial)
   const append = (rows: Row[]) => appendFile(path, encode(rows))
   let sequence = 0
-  const prompt = (text = 'work') => {
-    observationCreated = deferred<TrackingObservation>()
-    return manager.handle({
+  const prompt = (text = 'work') =>
+    manager.handle({
       type: 'session.prompt',
       sessionId: 's',
       prompt: {
@@ -154,7 +179,6 @@ async function harness(
         input: { type: 'message', content: [{ type: 'text', text }] },
       },
     })
-  }
   const latest = () => {
     const event = events.findLast((event) => event.type === 'session.usage')
     assert.ok(event?.type === 'session.usage')
@@ -180,13 +204,9 @@ async function harness(
     )
   const wait = (predicate: () => boolean) => collector.waitCondition(predicate)
   const read = async () => {
-    const observation = session.state.activeTurn?.observation
-    assert.ok(observation)
-    await flushObs(observation)
-  }
-  const attached = async () => {
-    const observation = await observationCreated.promise
-    await observation.initialPoll.promise
+    const watcher = session.state.activeTurn?.watcher
+    assert.ok(watcher)
+    await flushObs(watcher)
   }
   const hold = async () => {
     const entered = deferred<void>(),
@@ -198,7 +218,7 @@ async function harness(
     }
     const running = prompt()
     await entered.promise
-    return { running, done, observation: lastObservation }
+    return { running, done, watcher: session.state.activeTurn!.watcher! }
   }
   const holdLive = async (
     mode: 'hold:cancel' | 'hold:cancel-throw' | 'hold:never' = 'hold:cancel',
@@ -211,7 +231,7 @@ async function harness(
         events.filter((event) => event.type === 'session.commands').length >=
         target,
     )
-    return { running, observation: lastObservation }
+    return { running, watcher: session.state.activeTurn!.watcher! }
   }
   return {
     home,
@@ -235,7 +255,6 @@ async function harness(
     permissions,
     wait,
     read,
-    attached,
     hold,
     holdLive,
   }
@@ -289,7 +308,7 @@ test(
     assert.deepEqual(h.turns(), ['completed'])
     assert.equal(h.latest().inputTokens, 5000)
     assert.equal(h.compactions().length, 1)
-    assert.equal(held.observation.phase, 'disposed')
+    assert.equal(h.session.state.activeTurn, null)
   },
 )
 
@@ -305,7 +324,7 @@ test(
     const questions = normalizeAskQuestionInput(args)
     const activeTurn = h.session.state.activeTurn
     assert.ok(activeTurn)
-    activeTurn.handledElicitations.push({
+    activeTurn.elicitations.push({
       questions,
       answerText: 'A',
       wokeUp: false,
@@ -327,7 +346,7 @@ test(
       model(5, 20, ''),
     ])
     await h.read()
-    assert.equal(activeTurn.handledElicitations.length, 1)
+    assert.equal(activeTurn.elicitations.length, 1)
     assert.equal(
       h.events.some(
         (event) =>
@@ -360,7 +379,7 @@ test(
       tools.some((item) => item.callId.startsWith('tool-')),
       false,
     )
-    assert.equal(activeTurn.handledElicitations.length, 0)
+    assert.equal(activeTurn.elicitations.length, 0)
     assert.equal(h.session.state.activeTurn, null)
     assert.equal(
       h.events.some((event) => event.type === 'session.permission'),
@@ -400,7 +419,7 @@ async function runFinalPrefixPassTest(
   assert.equal(h.compactions().length, 1)
   assert.equal(h.session.state.lastKnownStepIndex, 3)
   assert.deepEqual(h.turns(), ['canceled'])
-  assert.equal(held.observation.phase, 'disposed')
+  assert.equal(h.session.state.activeTurn, null)
 }
 
 test(
@@ -426,17 +445,17 @@ test(
     const h = await harness(t),
       held = await h.hold()
     await h.write([user(1), model(2, 100)])
-    const observation = held.observation
-    const read = observation.poll()
+    const watcher = held.watcher
+    const read = watcher.poll()
     await h.manager.close()
     await read
     await held.running
     const count = h.events.length
     held.done.resolve({ stopReason: 'end_turn' })
-    await observation.poll()
+    await watcher.poll()
     assert.equal(h.events.length, count)
     assert.deepEqual(h.turns(), ['canceled'])
-    assert.equal(observation.phase, 'disposed')
+    assert.equal(h.session.state.activeTurn, null)
   },
 )
 
@@ -466,11 +485,10 @@ test('rewrite reconciliation permits a lower eligible snapshot without flashing 
   assert.deepEqual(observed, [101, 13, 14])
 })
 
-test('parallel identical anonymous tools retain their slot identities without emitting a live fallback', () => {
-  const p = new BrainTranscriptProjector('s'),
-    ids: string[] = [],
-    verified = new Set<string>()
-  p.bindLiveToolCallIds(ids, verified)
+test('parallel identical tools retain their slot identities without emitting a fallback', () => {
+  const p = new BrainTranscriptProjector('s')
+  const ids = ['first-native', 'second-native']
+  p.bindToolCallIds(ids, new Set(ids))
   const row = {
     step_index: 1,
     type: 'PLANNER_RESPONSE',
@@ -481,51 +499,37 @@ test('parallel identical anonymous tools retain their slot identities without em
       { name: 'run_command', args: { CommandLine: 'same' } },
     ],
   }
-  assert.deepEqual(
-    p.project(row).map((item) => item.type),
-    ['assistant_message'],
-  )
-  p.project({
+  const started = p.project(row)
+  const first = p.project({
     step_index: 2,
     type: 'GENERIC',
     status: 'DONE',
     content: 'first',
   })
-  p.project({
+  const second = p.project({
     step_index: 3,
     type: 'GENERIC',
     status: 'DONE',
     content: 'second',
   })
-  ids.push('first-native')
-  verified.add('first-native')
-  const first = p.resolveToolIdentities()
-  assert.ok(
-    first.some(
-      (item) =>
-        item.type === 'tool_call' &&
-        item.callId === 'first-native' &&
-        item.status === 'completed',
-    ),
-  )
-  assert.equal(
-    first.some(
-      (item) => item.type === 'tool_call' && item.callId.includes('tool-'),
-    ),
-    false,
-  )
-  assert.deepEqual(p.resolveToolIdentities(), [])
-  ids.push('second-native')
-  verified.add('second-native')
-  const second = p.resolveToolIdentities()
+  const all = [...started, ...first, ...second]
+  const tools = all.filter((item) => item.type === 'tool_call')
   assert.deepEqual(
-    second
-      .filter((item) => item.type === 'tool_call')
-      .map(({ callId, status }) => [callId, status]),
+    tools.map(({ callId, status }) => [callId, status]),
     [
+      ['first-native', 'running'],
       ['second-native', 'running'],
+      ['first-native', 'completed'],
       ['second-native', 'completed'],
     ],
+  )
+  assert.equal(
+    tools.some((item) => item.callId.includes('tool-')),
+    false,
+  )
+  assert.deepEqual(
+    tools.map((item) => p.isVerifiedItem(item)),
+    [true, true, true, true],
   )
 })
 
@@ -533,7 +537,36 @@ test(
   'native foreground priority ends at wakeup, retains same-model capacity and never bills rewritten snapshots twice',
   { timeout: 5000 },
   async (t) => {
-    const h = await harness(t)
+    const settleRead1Done = deferred<void>()
+    const wakeAppended = deferred<void>()
+    const wakeReadDone = deferred<void>()
+    const rewriteWritten = deferred<void>()
+    const rewriteReadDone = deferred<void>()
+    const finalAppended = deferred<void>()
+    const settleReader = new GatedTranscriptReader([
+      () => {},
+      async () => {
+        settleRead1Done.resolve()
+        await wakeAppended.promise
+      },
+      async () => {
+        wakeReadDone.resolve()
+        await rewriteWritten.promise
+      },
+      async () => {
+        rewriteReadDone.resolve()
+        await finalAppended.promise
+      },
+    ])
+    const h = await harness(t, {
+      observationPollIntervalMs: 1,
+      createTranscriptReader: sequenceDouble([
+        () => new TranscriptReader(),
+        () => new TranscriptReader(),
+        () => new TranscriptReader(),
+        () => settleReader,
+      ]),
+    })
     await h.prompt('usage-native')
     const held = await h.hold()
     // The mock native runtime emits a real ACP usage_update into the held logical foreground turn.
@@ -568,7 +601,7 @@ test(
       'same foreground native snapshot remains authoritative',
     )
     held.done.resolve({ stopReason: 'end_turn' })
-    await held.observation.initialPoll.promise
+    await settleRead1Done.promise
     const wake = [
       {
         step_index: 25,
@@ -585,12 +618,15 @@ test(
       },
     ]
     await h.append(wake)
-    await h.read()
+    wakeAppended.resolve()
+    await wakeReadDone.promise
     assert.equal(h.latest().contextWindowUsedTokens, 90001)
     assert.equal(h.latest().contextWindowMaxTokens, 128000)
     await h.write([...rows, ...wake])
-    await h.read()
+    rewriteWritten.resolve()
+    await rewriteReadDone.promise
     await h.append([model(28, 40000, 'compacted response')])
+    finalAppended.resolve()
     await held.running
     assert.equal(h.latest().contextWindowUsedTokens, 40001)
     assert.equal(h.latest().contextWindowMaxTokens, 128000)
@@ -731,12 +767,29 @@ test(
   'recorded result-less ACP completions retain read results Brain recovered first',
   { timeout: 5000 },
   async (t) => {
+    const settleAttached = deferred<void>()
+    const rowsWritten = deferred<void>()
+    const answerReady = deferred<void>()
+    const settleReader = new GatedTranscriptReader([
+      () => {},
+      async () => {
+        settleAttached.resolve()
+        await rowsWritten.promise
+      },
+      async () => {
+        await answerReady.promise
+      },
+    ])
     const h = await harness(t, {
-      observationPollIntervalMs: 60_000,
+      observationPollIntervalMs: 1,
       logAcp: true,
+      createTranscriptReader: sequenceDouble([
+        () => new TranscriptReader(),
+        () => settleReader,
+      ]),
     })
     const running = h.prompt('recorded-wakeup-delayed-reads')
-    await h.attached()
+    await settleAttached.promise
     await h.session.transport.rpc.setSessionConfigOption({
       sessionId: h.session.state.nativeId,
       configId: 'fixture-start-wakeup',
@@ -758,10 +811,13 @@ test(
       configId: 'fixture-write-wakeup-rows',
       value: 'write',
     })
-    await h.read()
-    assert.equal(lastRead('call_2')?.status, 'completed')
+    rowsWritten.resolve()
+    await h.wait(
+      () =>
+        lastRead('call_2')?.status === 'completed' &&
+        lastRead('call_3')?.status === 'completed',
+    )
     assert.match(JSON.stringify(lastRead('call_2')?.detail), /alpha/)
-    assert.equal(lastRead('call_3')?.status, 'completed')
     assert.match(JSON.stringify(lastRead('call_3')?.detail), /beta/)
     const before = h.toolCalls().length
     await h.session.transport.rpc.setSessionConfigOption({
@@ -782,72 +838,98 @@ test(
     )
     assert.match(JSON.stringify(lastRead('call_2')?.detail), /alpha/)
     assert.match(JSON.stringify(lastRead('call_3')?.detail), /beta/)
-    await finishRecordedQuestion(h, question.request.id, running)
+    await answerRecordedQuestion(h, question.request.id)
+    await h.wait(() =>
+      h.events.some(
+        (e) =>
+          e.type === 'timeline.item' &&
+          e.item.type === 'assistant_message' &&
+          e.item.text === '\n\nfinal: one',
+      ),
+    )
+    answerReady.resolve()
+    await running
     assert.deepEqual(h.turns(), ['completed'])
   },
 )
 
-async function finishRecordedQuestion(
-  h: Awaited<ReturnType<typeof harness>>,
-  permissionId: string,
-  running: Promise<void>,
-) {
-  await answerRecordedQuestion(h, permissionId)
-  await h.wait(() =>
-    h.events.some(
-      (e) =>
-        e.type === 'timeline.item' &&
-        e.item.type === 'assistant_message' &&
-        e.item.text === '\n\nfinal: one',
-    ),
-  )
-  await h.read()
-  await running
-}
-
 async function recordedQuestionWithReaderFault(t: TestContext) {
-  const reader = new SwappableTranscriptReader()
+  const readyForFault = deferred<void>()
+  const faultConfigured = deferred<void>()
+  const faultTriggered = deferred<void>()
+  const afterFault = deferred<void>()
+  const reader = new SwappableTranscriptReader(
+    [
+      () => {},
+      async () => {
+        readyForFault.resolve()
+        await faultConfigured.promise
+      },
+      async () => {
+        await afterFault.promise
+      },
+    ],
+    [
+      () => {},
+      () => {
+        faultTriggered.resolve()
+      },
+    ],
+  )
   const setup = await recordedQuestion(t, {
-    createTranscriptReader: () => reader,
-    observationPollIntervalMs: 60_000,
+    createTranscriptReader: sequenceDouble([
+      () => new TranscriptReader(),
+      () => reader,
+    ]),
+    observationPollIntervalMs: 1,
   })
-  const obs = setup.h.session.state.activeTurn
-    ?.observation as TrackingObservation
-  await obs.initialPoll.promise
-  await setup.h.read()
+  await readyForFault.promise
   const error = Object.assign(
     new Error('recorded question reader unavailable'),
     { code: 'EBUSY' },
   )
-  return { ...setup, obs, reader, error }
+  return {
+    ...setup,
+    reader,
+    error,
+    triggerFault: async () => {
+      faultConfigured.resolve()
+      await faultTriggered.promise
+    },
+    releaseNextPoll: () => afterFault.resolve(),
+  }
 }
 
 async function assertFaultedQuestionTerminated(
   h: Awaited<ReturnType<typeof harness>>,
-  obs: BrainTurnObservation,
   running: Promise<void>,
   status: 'failed' | 'canceled',
 ) {
   await running
   assert.deepEqual(h.turns(), [status])
   assert.deepEqual(await promptRequests(h.acpLog), ['prompt:recorded-wakeup'])
-  const count = h.events.length
-  await obs.poll()
-  assert.equal(h.events.length, count)
+  assert.equal(h.session.state.activeTurn, null)
 }
 
 test(
   'a transient reader fault recovers while native elicitation is pending',
   { timeout: 5000 },
   async (t) => {
-    const { h, obs, reader, error, question, running } =
-      await recordedQuestionWithReaderFault(t)
+    const {
+      h,
+      reader,
+      error,
+      question,
+      running,
+      triggerFault,
+      releaseNextPoll,
+    } = await recordedQuestionWithReaderFault(t)
     reader.injectOnce(error)
-    await assert.rejects(obs.poll(), /recorded question reader unavailable/)
-    assert.equal(obs.error, error)
-    await obs.poll()
-    assert.equal(obs.error, undefined)
-    await finishRecordedQuestion(h, question.request.id, running)
+    await triggerFault()
+    assert.deepEqual(h.turns(), [])
+    releaseNextPoll()
+    await answerRecordedQuestion(h, question.request.id)
+    await running
     assert.deepEqual(h.turns(), ['completed'])
     assert.deepEqual(await promptRequests(h.acpLog), ['prompt:recorded-wakeup'])
   },
@@ -857,16 +939,23 @@ test(
   'an unresolved reader fault fails after native elicitation is answered',
   { timeout: 5000 },
   async (t) => {
-    const { h, obs, reader, error, question, running } =
-      await recordedQuestionWithReaderFault(t)
+    const {
+      h,
+      reader,
+      error,
+      question,
+      running,
+      triggerFault,
+      releaseNextPoll,
+    } = await recordedQuestionWithReaderFault(t)
     reader.impl = async () => {
       throw error
     }
-    await assert.rejects(obs.poll(), /recorded question reader unavailable/)
+    await triggerFault()
     assert.deepEqual(h.turns(), [])
     await answerRecordedQuestion(h, question.request.id)
-    await obs.poll().catch(() => undefined)
-    await assertFaultedQuestionTerminated(h, obs, running, 'failed')
+    releaseNextPoll()
+    await assertFaultedQuestionTerminated(h, running, 'failed')
     const terminal = h.events.findLast(
       (e) => e.type === 'session.turn' && e.state === 'failed',
     )
@@ -882,12 +971,19 @@ test(
   'declining native elicitation cancels despite an unresolved reader fault',
   { timeout: 5000 },
   async (t) => {
-    const { h, obs, reader, error, question, running } =
-      await recordedQuestionWithReaderFault(t)
+    const {
+      h,
+      reader,
+      error,
+      question,
+      running,
+      triggerFault,
+      releaseNextPoll,
+    } = await recordedQuestionWithReaderFault(t)
     reader.impl = async () => {
       throw error
     }
-    await assert.rejects(obs.poll(), /recorded question reader unavailable/)
+    await triggerFault()
     assert.deepEqual(h.turns(), [])
     await h.manager.handle({
       type: 'session.permission',
@@ -895,8 +991,8 @@ test(
       permissionId: question.request.id,
       response: { behavior: 'deny' },
     })
-    await assert.rejects(obs.poll(), /recorded question reader unavailable/)
-    await assertFaultedQuestionTerminated(h, obs, running, 'canceled')
+    releaseNextPoll()
+    await assertFaultedQuestionTerminated(h, running, 'canceled')
   },
 )
 
@@ -904,19 +1000,20 @@ test(
   'interrupt cancels native elicitation despite an unresolved reader fault',
   { timeout: 5000 },
   async (t) => {
-    const { h, obs, reader, error, running } =
+    const { h, reader, error, running, triggerFault, releaseNextPoll } =
       await recordedQuestionWithReaderFault(t)
     reader.impl = async () => {
       throw error
     }
-    await assert.rejects(obs.poll(), /recorded question reader unavailable/)
+    await triggerFault()
     assert.deepEqual(h.turns(), [])
     await h.manager.handle({
       type: 'session.interrupt',
       sessionId: 's',
       requestId: 'interrupt',
     })
-    await assertFaultedQuestionTerminated(h, obs, running, 'canceled')
+    releaseNextPoll()
+    await assertFaultedQuestionTerminated(h, running, 'canceled')
   },
 )
 
@@ -924,15 +1021,16 @@ test(
   'close cancels native elicitation despite an unresolved reader fault',
   { timeout: 5000 },
   async (t) => {
-    const { h, obs, reader, error, running } =
+    const { h, reader, error, running, triggerFault, releaseNextPoll } =
       await recordedQuestionWithReaderFault(t)
     reader.impl = async () => {
       throw error
     }
-    await assert.rejects(obs.poll(), /recorded question reader unavailable/)
+    await triggerFault()
     assert.deepEqual(h.turns(), [])
     await h.manager.close()
-    await assertFaultedQuestionTerminated(h, obs, running, 'canceled')
+    releaseNextPoll()
+    await assertFaultedQuestionTerminated(h, running, 'canceled')
   },
 )
 
@@ -1015,7 +1113,7 @@ test(
     await held.running
     const count = h.events.length
     await h.append([model(3, 100), checkpoint(4)])
-    await held.observation.poll()
+    await held.watcher.poll()
     assert.equal(
       h.events.length,
       count,
@@ -1147,7 +1245,7 @@ test(
 )
 
 test(
-  'raw handoff retains only current-turn rows from a large prior history and releases the staged buffer',
+  'foreground transcript watcher observes only current-turn usage past a large prior history',
   { timeout: 5000 },
   async (t) => {
     const h = await harness(t)
@@ -1156,35 +1254,23 @@ test(
     )
     await h.write([...rows, user(2000), model(2001, 5)])
     const readings: number[] = []
-    const observer = new BrainTurnObservation(
-      h.session.brainRoot,
-      h.session.state.nativeId,
-      's',
-      1999,
-      {
-        isCurrent: () => true,
-        onUsage: (usage) => {
-          readings.push(usage.inputTokens)
-        },
-        onItem: () => {},
+    const watcher = watchForegroundTranscript({
+      root: h.session.brainRoot,
+      nativeId: h.session.state.nativeId,
+      sessionId: 's',
+      minStepIndex: 1999,
+      pollIntervalMs: 60_000,
+      isCurrent: () => true,
+      onUsage: (usage) => {
+        readings.push(usage.inputTokens)
       },
-    )
+      onItem: () => {},
+    })
     try {
-      await observer.poll()
-      let delivered: Row[] = []
-      await observer.attach(async (read) => {
-        delivered = read.rows
-      })
-      assert.deepEqual(
-        delivered.map((row) => row.step_index),
-        [2000, 2001],
-      )
+      await flushObs(watcher)
       assert.deepEqual(readings, [5])
-      await observer.attach(async (read) => {
-        assert.deepEqual(read.rows, [])
-      })
     } finally {
-      await observer.dispose()
+      watcher.stop()
     }
   },
 )
@@ -1195,7 +1281,11 @@ test(
   async (t) => {
     const reader = new SwappableTranscriptReader()
     const h = await harness(t, {
-        createTranscriptReader: () => reader,
+        createTranscriptReader: sequenceDouble([
+          () => reader,
+          () => new TranscriptReader(),
+          () => new TranscriptReader(),
+        ]),
         observationPollIntervalMs: 60_000,
         hasActiveBackgroundWork: async () => true,
       }),
@@ -1211,7 +1301,7 @@ test(
       await release.promise
       return result
     }
-    const pass = held.observation.poll()
+    const pass = held.watcher.poll()
     await entered.promise
     const oldTransport = h.session.transport,
       nativeId = h.session.state.nativeId
@@ -1240,7 +1330,7 @@ test(
     )
     await held.running
     assert.deepEqual(h.turns(), ['canceled'])
-    assert.equal(held.observation.phase, 'disposed')
+    assert.equal(h.session.state.activeTurn, null)
     await h.prompt('cancel-only')
     assert.deepEqual(h.turns(), ['canceled', 'canceled'])
   },
@@ -1289,8 +1379,11 @@ async function runNoLfEofSnapshotTest(
     }),
   )
   await h.read()
-  const streamingIndex = held.observation.lastStepIndex
-  assert.equal(streamingIndex, 3, 'no-LF EOF is not a delivered streaming row')
+  assert.equal(
+    h.session.state.lastKnownStepIndex,
+    3,
+    'no-LF EOF is not a delivered streaming row',
+  )
   await h.manager.handle({
     type: 'session.interrupt',
     requestId: 'interrupt',
@@ -1505,7 +1598,7 @@ test(
     const count = nonRequestEvents().length
     local.resolve()
     await interrupting
-    await held.observation.poll()
+    await held.watcher.poll()
     assert.equal(nonRequestEvents().length, count)
   },
 )
@@ -1536,15 +1629,18 @@ test(
     const reader = new SwappableTranscriptReader()
     const h = await harness(t, {
         observationPollIntervalMs: 60_000,
-        createTranscriptReader: () => reader,
+        createTranscriptReader: sequenceDouble([
+          () => reader,
+          () => new TranscriptReader(),
+        ]),
       }),
       held = await h.hold(),
-      obs = held.observation
-    await obs.poll()
+      watcher = held.watcher
+    await flushObs(watcher)
     reader.injectOnce(
       Object.assign(new Error('temporary I/O'), { code: 'EBUSY' }),
     )
-    await assert.rejects(obs.poll(), /temporary I\/O/)
+    await watcher.poll()
     await h.write([
       user(1),
       {
@@ -1553,8 +1649,7 @@ test(
         content: 'actual native model failure',
       },
     ])
-    await obs.poll()
-    assert.equal(obs.error, undefined)
+    await flushObs(watcher)
     held.done.resolve({ stopReason: 'end_turn' })
     await held.running
     assert.deepEqual(h.turns(), ['failed'])
@@ -1570,7 +1665,24 @@ test(
   'Orchestrator planexecute intra-turn handoffs keep exact step occupancy without false wokeUp double-billing, while woken handback and independent Turn 2 usage settle cleanly',
   { timeout: 5000 },
   async (t) => {
-    const h = await harness(t)
+    const settleRead1Done = deferred<void>()
+    const wakeupAppended = deferred<void>()
+    const settleReader = new GatedTranscriptReader([
+      () => {},
+      async () => {
+        settleRead1Done.resolve()
+        await wakeupAppended.promise
+      },
+    ])
+    const h = await harness(t, {
+      observationPollIntervalMs: 1,
+      createTranscriptReader: sequenceDouble([
+        () => new TranscriptReader(),
+        () => settleReader,
+        () => new TranscriptReader(),
+        () => new TranscriptReader(),
+      ]),
+    })
     h.session.state.metadata.configOptions = [
       {
         id: 'model',
@@ -1699,7 +1811,6 @@ test(
     await h.read()
     assert.equal(h.latest().contextWindowUsedTokens, 47_800)
     assert.equal(h.latest().contextWindowMaxTokens, undefined)
-    assert.equal(held.observation.wokeUp, false)
 
     // Foreground RPC ends with cumulative multi-model totals; turn stays open awaiting background task
     held.done.resolve({
@@ -1711,15 +1822,8 @@ test(
         totalTokens: 183_200,
       },
     })
-    await held.observation.initialPoll.promise
-    await h.read()
-    assert.equal(held.observation.phase, 'settling')
+    await settleRead1Done.promise
     assert.deepEqual(h.turns(), [])
-    assert.equal(
-      held.observation.wokeUp,
-      false,
-      'intra-turn planexecute handoff after foreground ask_question must not trigger wokeUp',
-    )
     assert.equal(
       h.events.some(
         (event) =>
@@ -1783,6 +1887,7 @@ test(
         content: 'Verification complete.',
       },
     ])
+    wakeupAppended.resolve()
     await held.running
     assert.deepEqual(h.turns(), ['completed'])
     assert.equal(h.latest().contextWindowUsedTokens, 49_500)

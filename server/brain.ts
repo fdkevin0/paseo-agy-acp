@@ -1,1651 +1,1028 @@
-import {
-  BrainTurnObservation,
-  ModelUsageObserver,
-  type BrainRead,
-} from './brain-observer.ts'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import {
-  formatErrorMessage,
-  isNativeToolName,
-  sessionIdPattern,
-} from './common.ts'
-import {
-  Timeline,
-  addStepUsage,
-  promptUsage,
-  type StepUsage,
-} from './mapping.ts'
+import type { ToolCall } from '@agentclientprotocol/sdk/unstable'
 import type {
   ProviderEvent,
   ProviderTimelineItem,
 } from '@getpaseo/plugin/server/provider'
+import * as c from './common.ts'
+import * as mp from './mapping.ts'
 import {
   sameNormalizedQuestions,
   type NormalizedQuestion,
 } from './questions.ts'
-import type { ToolCall } from '@agentclientprotocol/sdk/unstable'
-import { alignReplayTools } from './history.ts'
-import {
-  StepDedupe,
-  countRowMessages,
-  extractRowMessageSignatures,
-  extractStepUsage,
-  isRestartNotice,
-  isRetryWarning,
-  isWakeupMessage,
-  readInboxState,
-  readLastStepIndex,
-  readSubagents,
-  readTranscriptRows,
-  RETRY_IDLE_TIMEOUT_MS,
-  TranscriptReader,
-  type InboxState,
-  type SubagentRecord,
-} from './brain-io.ts'
-import {
-  BrainNode,
-  activeChildIdsForTurn,
-  type PendingTool,
-} from './brain-projector.ts'
-import {
-  readTurnBoundaryBefore,
-  resolveChildTurnState,
-  resolveReWokenTurn,
-  selectParentWakeups,
-  type ChildTurnState,
-  type TurnBoundaryCache,
-} from './brain-turns.ts'
+import * as io from './brain-io.ts'
+import { BrainNode, type PendingTool } from './brain-projector.ts'
 
-type BackgroundWalk = {
-  /** Standing IsDaemon schedules are excluded unless the caller asks whether an idle runtime can stop. */
-  includeDaemons?: boolean
-  retryTimeoutMs?: number
-  runtimeEpoch?: RuntimeEpoch
-  /** Sessions already on the walk, so a child cycle cannot recurse forever. */
-  visiting?: Set<string>
-  /** A subagent's first read decides its own turn phase instead of the parent's. */
-  child?: boolean
-  /** The parent turn that spawned or woke this child. */
-  parent?: {
-    node: BrainNode
-    minStepIndex: number
-    subRecord?: SubagentRecord
-  }
+type Row = Record<string, unknown>
+type ToolItem = Extract<ProviderTimelineItem, { type: 'tool_call' }>
+type QAns = { answerText: string | null; declined: boolean; callId?: string }
+type Sub = io.SubagentRecord
+type Inbox = io.InboxState
+type StepUsage = mp.StepUsage
+type TaggedWakeup = Inbox['messages'][number] & {
+  tool: { conversationId: string; stepIndex: number; name?: string }
 }
-
+type TurnSt = 'completed' | 'failed' | 'canceled'
+type Unread = { sender: string; content: string }
 export type RuntimeEpoch = {
   afterStepIndex: number
-  preEpochReadIds: ReadonlySet<string>
-  ignoredMessages: ReadonlyMap<string, string>
+  ignoredMessageIds: ReadonlySet<string>
+  ignoredUnreadMessages: ReadonlyMap<string, Unread>
   ignoredSubagentIds: ReadonlySet<string>
 }
 
-function adjustInboxForEpoch(
-  inbox: InboxState,
-  epoch?: RuntimeEpoch,
-  postEpochSignatures?: ReadonlyMap<string, number>,
-): InboxState {
-  if (!epoch) return inbox
-  const unconsumedHighPriority =
-    epoch.ignoredMessages.size > 0 || epoch.preEpochReadIds.size > 0
-      ? inbox.unconsumedHighPriority.filter(
-          (m) =>
-            !epoch.ignoredMessages.has(m.id) &&
-            !epoch.preEpochReadIds.has(m.id),
-        )
-      : inbox.unconsumedHighPriority
-  let freshCount = 0
-  const freshBySig = new Map<string, number>()
-  const ignoredBySig = new Map<string, number>()
-  for (const m of inbox.messages) {
-    if (!inbox.readIds.has(m.id) || !isWakeupMessage(m)) continue
-    if (epoch.preEpochReadIds.has(m.id)) continue
-    const ignoredSig = epoch.ignoredMessages.get(m.id)
-    if (ignoredSig !== undefined) {
-      ignoredBySig.set(ignoredSig, (ignoredBySig.get(ignoredSig) ?? 0) + 1)
-    } else {
-      freshCount++
-      freshBySig.set(m.signature, (freshBySig.get(m.signature) ?? 0) + 1)
-    }
-  }
-  let consumedNonUserCount = freshCount
-  for (const [sig, ignoredCount] of ignoredBySig) {
-    const logged = postEpochSignatures?.get(sig) ?? 0
-    const fresh = freshBySig.get(sig) ?? 0
-    consumedNonUserCount += Math.min(ignoredCount, Math.max(0, logged - fresh))
-  }
-  if (
-    unconsumedHighPriority.length === inbox.unconsumedHighPriority.length &&
-    consumedNonUserCount === inbox.consumedNonUserCount
-  )
-    return inbox
+const tsOf = (r: Row) =>
+  typeof r.created_at === 'string' ? r.created_at : undefined
+const spawnTool = (ib: Inbox) =>
+  ib.messages.find((m) =>
+    c.isNativeToolName(m.tool?.name ?? '', 'invoke_subagent'),
+  )?.tool
+const adjustInbox = (ib: Inbox, ep?: RuntimeEpoch): Inbox => {
+  if (!ep) return ib
+  const ok = (m: io.BrainMessageRecord) => !ep.ignoredMessageIds.has(m.id)
+  const n = ib.messages.filter(
+    (m) => io.isWakeupMessage(m) && ib.readIds.has(m.id) && ok(m),
+  ).length
   return {
-    ...inbox,
-    unconsumedHighPriority,
-    consumedNonUserCount,
+    ...ib,
+    unconsumedHighPriority: ib.unconsumedHighPriority.filter(ok),
+    consumedNonUserCount: n,
+  }
+}
+const subIgnored = (n: BrainNode, r: Row, ib: Inbox, ep?: RuntimeEpoch) => {
+  if (!ep?.ignoredUnreadMessages.size || r.type !== 'SYSTEM_MESSAGE') return
+  const txt = String(r.content ?? '')
+  for (const [id, m] of ep.ignoredUnreadMessages) {
+    const hit =
+      ib.readIds.has(id) &&
+      txt.includes(`sender=${m.sender}`) &&
+      (!m.content || txt.includes(`content=${m.content}`))
+    if (hit) n.consumedMessages = Math.max(0, n.consumedMessages - 1)
   }
 }
 
-/** Snapshot pre-restart Brain artifacts so a restarted/reopened runtime only tracks work created after this boundary. */
 export function computeRuntimeEpoch(
-  rows: readonly Record<string, unknown>[],
-  inbox: InboxState,
-  subagents: readonly SubagentRecord[],
-  minAfterStep = -1,
-  previous?: RuntimeEpoch,
+  rows: readonly Row[],
+  ib: Inbox,
+  subs: readonly Sub[],
+  minStep = -1,
+  prev?: RuntimeEpoch,
 ): RuntimeEpoch | undefined {
-  let afterStepIndex = Math.max(minAfterStep, previous?.afterStepIndex ?? -1)
-  for (const row of rows) {
-    const step = Number(row.step_index)
-    if (Number.isInteger(step) && step > afterStepIndex) afterStepIndex = step
+  let after = Math.max(minStep, prev?.afterStepIndex ?? -1)
+  for (const r of rows) {
+    const s = Number(r.step_index)
+    if (Number.isInteger(s) && s > after) after = s
   }
-  const preEpochReadIds = new Set(previous?.preEpochReadIds)
-  for (const m of inbox.messages) {
-    if (inbox.readIds.has(m.id) && isWakeupMessage(m)) preEpochReadIds.add(m.id)
+  const ids = new Set(prev?.ignoredMessageIds)
+  const unread = new Map(prev?.ignoredUnreadMessages)
+  for (const m of ib.messages) {
+    if (!io.isWakeupMessage(m)) continue
+    ids.add(m.id)
+    if (!ib.readIds.has(m.id))
+      unread.set(m.id, { sender: m.sender, content: m.content ?? '' })
   }
-  const ignoredMessages = new Map<string, string>()
-  if (previous) {
-    for (const [id, sig] of previous.ignoredMessages) {
-      if (!preEpochReadIds.has(id)) ignoredMessages.set(id, sig)
-    }
-  }
-  for (const m of inbox.unconsumedHighPriority) {
-    if (!preEpochReadIds.has(m.id)) ignoredMessages.set(m.id, m.signature)
-  }
-  const ignoredSubagentIds = new Set(previous?.ignoredSubagentIds)
-  for (const s of subagents) {
-    if (s.state === 'SUBAGENT_STATE_ALIVE')
-      ignoredSubagentIds.add(s.conversationId)
-  }
-  if (
-    afterStepIndex < 0 &&
-    preEpochReadIds.size === 0 &&
-    ignoredMessages.size === 0 &&
-    ignoredSubagentIds.size === 0
-  )
-    return undefined
+  const igSubs = new Set(prev?.ignoredSubagentIds)
+  for (const s of subs)
+    if (s.state === io.SUBAGENT_ALIVE) igSubs.add(s.conversationId)
+  if (after < 0 && !ids.size && !igSubs.size) return
   return {
-    afterStepIndex,
-    preEpochReadIds,
-    ignoredMessages,
-    ignoredSubagentIds,
+    afterStepIndex: after,
+    ignoredMessageIds: ids,
+    ignoredUnreadMessages: unread,
+    ignoredSubagentIds: igSubs,
   }
 }
 
-/** Read and snapshot pre-restart Brain artifacts for a restarted or reopened runtime. */
 export async function captureRuntimeEpoch(
   root: string,
-  nativeId: string,
-  options?: {
+  id: string,
+  o?: {
     minAfterStep?: number
     previous?: RuntimeEpoch
-    readSubagents?: typeof readSubagents
+    readSubagents?: typeof io.readSubagents
   },
-): Promise<RuntimeEpoch | undefined> {
-  if (!sessionIdPattern.test(nativeId)) return undefined
-  const readSubs = options?.readSubagents ?? readSubagents
-  const [rows, inbox, subagents, tailStep] = await Promise.all([
-    readTranscriptRows(root, nativeId),
-    readInboxState(root, nativeId),
-    readSubs(root, nativeId),
-    readLastStepIndex(root, nativeId).catch(() => -1),
+) {
+  if (!c.sessionIdPattern.test(id)) return
+  const [rows, ib, subs, tail] = await Promise.all([
+    io.readTranscriptRows(root, id),
+    io.readInboxState(root, id),
+    (o?.readSubagents ?? io.readSubagents)(root, id),
+    io.readLastStepIndex(root, id).catch(() => -1),
   ])
-  return computeRuntimeEpoch(
-    rows,
-    inbox,
-    subagents,
-    Math.max(options?.minAfterStep ?? -1, tailStep),
-    options?.previous,
-  )
+  const min = Math.max(o?.minAfterStep ?? -1, tail)
+  return computeRuntimeEpoch(rows, ib, subs, min, o?.previous)
 }
 
-function applyEpochFloor(node: BrainNode, restartAfterStep?: number) {
-  if (restartAfterStep !== undefined && restartAfterStep >= 0) {
-    node.turnStartStep = restartAfterStep
-    node.promptPhase = 'foreground_idle'
+export class ModelUsageObserver {
+  private cand?: [number, StepUsage]
+  private pub?: StepUsage
+  private floor = -1
+  latest?: StepUsage
+  latestStep = -1
+  private readonly minStep: number
+  private readonly publish: (u: StepUsage) => boolean | void
+  constructor(minStep: number, publish: (u: StepUsage) => boolean | void) {
+    this.minStep = minStep
+    this.publish = publish
   }
-}
-
-async function pollAndIngestProbeNode(
-  root: string,
-  node: BrainNode,
-  runtimeEpoch?: RuntimeEpoch,
-  postEpochSignatures?: Map<string, number>,
-): Promise<{
-  rawInbox: InboxState
-  subagents: SubagentRecord[]
-  rowCount: number
-}> {
-  const restartAfterStep = runtimeEpoch?.afterStepIndex
-  const {
-    inbox: rawInbox,
-    subagents,
-    rows,
-    observedAt,
-  } = await node.pollTranscript(root, {
-    retryEmptyReset: true,
-    resetInitialReadOnReset: true,
-    onReset: () => {
-      applyEpochFloor(node, restartAfterStep)
-      postEpochSignatures?.clear()
-    },
-  })
-  const eligibleRows =
-    restartAfterStep !== undefined && restartAfterStep >= 0
-      ? rows.filter((row) => Number(row.step_index) > restartAfterStep)
-      : rows
-  if (postEpochSignatures) {
-    for (const row of eligibleRows) {
-      for (const sig of extractRowMessageSignatures(row)) {
-        postEpochSignatures.set(sig, (postEpochSignatures.get(sig) ?? 0) + 1)
+  observe(r: {
+    rows: readonly Row[]
+    reset: boolean
+    snapshotStepIndices?: ReadonlySet<number>
+  }) {
+    if (r.reset)
+      ((this.floor = Math.max(this.floor, this.latestStep)),
+        (this.cand = undefined))
+    for (const row of r.rows) {
+      const s = Number(row.step_index)
+      if (
+        Number.isInteger(s) &&
+        s > this.minStep &&
+        s >= (this.cand?.[0] ?? -1)
+      ) {
+        const u = io.extractStepUsage(row)
+        if (u) this.cand = [s, u]
       }
     }
+    if (r.snapshotStepIndices) {
+      this.floor = -1
+      if (!this.cand)
+        ((this.latest = this.pub = undefined), (this.latestStep = -1))
+    }
+    const x = this.cand
+    if (!x || x[0] < this.floor) return
+    ;[this.latestStep, this.latest] = x
+    if (!io.sameJson(this.pub, x[1]) && this.publish(x[1]) !== false)
+      this.pub = x[1]
   }
-  node.projector.observeRows(eligibleRows)
-  for (const row of eligibleRows) {
-    // The restarted runtime left no woken turn running.
-    if (isRestartNotice(row)) node.resetPhase()
-    node.ingest(row, observedAt)
-  }
-  return { rawInbox, subagents, rowCount: rows.length }
 }
 
-async function evaluateActiveBackgroundWork(
-  root: string,
-  node: BrainNode,
-  rawInbox: InboxState,
-  subagents: readonly SubagentRecord[],
-  options: BackgroundWalk,
-  visiting: Set<string>,
-  postEpochSignatures?: ReadonlyMap<string, number>,
-): Promise<boolean> {
-  const isChild = options.child === true
-  const parentContext = options.parent
-  const inbox = isChild
-    ? rawInbox
-    : adjustInboxForEpoch(rawInbox, options.runtimeEpoch, postEpochSignatures)
-  if (inbox.unconsumedHighPriority.length > 0) return true
-  if (
-    node.projector.hasBackground() ||
-    (options.includeDaemons && node.projector.hasDaemons())
+export type ForegroundWatcher = {
+  poll: () => Promise<void>
+  stop: () => void
+  drain: () => Promise<void>
+  usage: ModelUsageObserver
+  seenCheckpoints: Set<number>
+}
+
+export function watchForegroundTranscript(o: {
+  root: string
+  nativeId: string
+  sessionId: string
+  minStepIndex: number
+  pollIntervalMs?: number
+  reader?: io.TranscriptReader
+  isCurrent: () => boolean
+  onUsage: (u: StepUsage) => boolean | void
+  onItem: (item: ProviderTimelineItem, ts?: string) => void
+  onStep?: (step: number, confirmed?: boolean) => void
+}): ForegroundWatcher {
+  const reader = o.reader ?? new io.TranscriptReader()
+  const usage = new ModelUsageObserver(o.minStepIndex, (u) =>
+    o.isCurrent() ? o.onUsage(u) : false,
   )
-    return true
-  const childTurn: ChildTurnState = parentContext
-    ? resolveChildTurnState(
-        parentContext.node,
-        parentContext.minStepIndex,
-        parentContext.subRecord,
-        node,
-        inbox,
-      )
-    : {
-        status: 'active',
-        minStepIndex: node.currentTurnFloor(),
-        awaitingTurnWakeup: false,
+  const seen = new Set<number>()
+  let stopped = false
+  let inflight: Promise<void> | undefined
+  const poll = () =>
+    (inflight ??= (async () => {
+      const r = await reader.read(o.root, o.nativeId).catch(() => undefined)
+      if (!r || !o.isCurrent()) return
+      const snap = r.snapshotStepIndices
+      if (snap) for (const s of seen) if (!snap.has(s)) seen.delete(s)
+      const rows = r.rows.filter((x) => Number(x.step_index) > o.minStepIndex)
+      let max = -1
+      for (const s of snap ?? r.rows.map((x) => Number(x.step_index)))
+        if (Number.isInteger(s) && s > max) max = s
+      if (max >= 0) o.onStep?.(max, !!snap)
+      usage.observe({ ...r, rows })
+      for (const row of rows) {
+        const s = Number(row.step_index)
+        const cp = seen.has(s) ? undefined : io.checkpointItem(o.sessionId, row)
+        if (cp) (seen.add(s), o.onItem(cp, tsOf(row)))
       }
-  if (childTurn.status === 'pending') return true
-  const nodeMinStep = childTurn.minStepIndex
-  // A timed-out model retry does not stop tracked processes or descendants.
-  if (!node.failure(options.retryTimeoutMs, nodeMinStep)) {
-    if (node.retryPending(nodeMinStep)) return true
+    })().finally(() => (inflight = undefined)))
+  const timer = setInterval(
+    () => !stopped && void poll(),
+    o.pollIntervalMs ?? 200,
+  ).unref()
+  void poll()
+  const stop = () => ((stopped = true), clearInterval(timer))
+  const drain = async () => (stop(), await inflight, await poll())
+  return { poll, usage, seenCheckpoints: seen, stop, drain }
+}
+
+const selectWakeups = (ib: Inbox, pid?: string): TaggedWakeup[] =>
+  !pid
+    ? []
+    : ib.messages
+        .filter(
+          (m): m is TaggedWakeup =>
+            m.sender === pid &&
+            io.isWakeupMessage(m) &&
+            m.tool?.conversationId === pid &&
+            m.tool.stepIndex !== undefined,
+        )
+        .sort((a, b) => a.tool.stepIndex - b.tool.stepIndex)
+
+const reWokenStep = (
+  tag: TaggedWakeup[],
+  st: readonly number[],
+  b: number,
+  init: number,
+) => {
+  if (b < 0 || init > b) return -2
+  const n = Math.min(tag.length, st.length)
+  const k = tag.slice(0, n).filter((m) => m.tool.stepIndex > b).length
+  return k ? st[n - k] : -1
+}
+
+export function resolveChildTurnState(
+  parent: BrainNode,
+  pMin: number,
+  sub: Sub | undefined,
+  child: BrainNode,
+  ib: Inbox,
+) {
+  const f = child.currentTurnFloor()
+  if (!sub || sub.spawnStepIndex > pMin)
+    return {
+      status: 'active' as const,
+      minStepIndex: f,
+      awaitingTurnWakeup: false,
+    }
+  const tag = selectWakeups(ib, parent.nativeId)
+  if (!tag.some((m) => m.tool.stepIndex > pMin))
+    return { status: 'pending' as const }
+  const st = child.wakeupStepsFrom(parent.nativeId)
+  const start = reWokenStep(tag, st, pMin, sub.spawnStepIndex)
+  if (start < 0) return { status: 'pending' as const }
+  return {
+    status: 'active' as const,
+    minStepIndex: Math.max(f, start - 1),
+    awaitingTurnWakeup: st.length < tag.length,
+  }
+}
+
+export async function readTurnBoundaryBefore(
+  root: string,
+  id: string,
+  before: number,
+  visiting = new Set<string>(),
+): Promise<{ boundary: number; ready: boolean }> {
+  if (!c.sessionIdPattern.test(id) || visiting.has(id))
+    return { boundary: -1, ready: true }
+  visiting.add(id)
+  try {
+    const [ib, rows] = await Promise.all([
+      io.readInboxState(root, id),
+      io.readTranscriptRows(root, id),
+    ])
+    if (!rows.length) return { boundary: -1, ready: false }
+    const init = spawnTool(ib)
+    const gid = init?.conversationId
+    const node = new BrainNode(id, id, { allowInitialSpawnPrompt: !!init })
+    for (const r of rows) {
+      const s = Number(r.step_index)
+      if (Number.isInteger(s) && s < before) node.ingest(r)
+    }
+    let boundary = node.turnStartStep
+    const tag = selectWakeups(ib, gid)
+    const st = gid ? node.wakeupStepsFrom(gid) : []
+    if (!gid || init?.stepIndex === undefined || !tag.length || !st.length)
+      return { boundary, ready: true }
+    const step = tag[Math.min(tag.length, st.length) - 1].tool.stepIndex
+    const g = await readTurnBoundaryBefore(root, gid, step, visiting)
+    const start = reWokenStep(tag, st, g.boundary, init.stepIndex)
+    if (start >= 0) boundary = Math.max(boundary, start)
+    return { boundary, ready: g.ready }
+  } finally {
+    visiting.delete(id)
+  }
+}
+
+type EvalRes = {
+  settled: boolean
+  error?: string
+  stalled?: boolean
+  hasKids?: boolean
+}
+type EvalCtx = {
+  root: string
+  retryMs: number
+  probe?: boolean
+  daemons?: boolean
+  visiting?: Set<string>
+  epoch?: RuntimeEpoch
+}
+
+async function evalKids(
+  parent: BrainNode,
+  ib: Inbox,
+  subs: readonly Sub[],
+  o: EvalCtx,
+  min = parent.currentTurnFloor(),
+): Promise<EvalRes> {
+  const ids = parent.activeChildIds(subs, min, o.epoch?.ignoredSubagentIds)
+  const vis = o.visiting ?? new Set([parent.nativeId])
+  const co: EvalCtx = { ...o, visiting: vis, epoch: undefined }
+  let settled = true
+  for (const cid of ids) {
+    let ch = o.probe ? new BrainNode(cid) : parent.children.get(cid)
+    if (!ch) parent.children.set(cid, (ch = new BrainNode(cid)))
+    const sub = subs.find((s) => s.conversationId === cid)
+    const res = await evalNode(cid, ch, co, { parent, pMin: min, sub })
+    if (res.error) return res
+    if (o.probe && !res.settled) return { settled: false }
+    const unread = ib.unconsumedHighPriority.some((m) => m.sender === cid)
     if (
-      isChild
-        ? childTurn.awaitingTurnWakeup ||
-          node.hasUnprocessedMessages(inbox) ||
-          !node.isSettled(inbox, nodeMinStep)
-        : (node.foregroundIdleReached && node.hasUnprocessedMessages(inbox)) ||
+      !res.settled ||
+      unread ||
+      parent.consumedMessages < ib.consumedNonUserCount
+    )
+      settled = false
+  }
+  return { settled, hasKids: ids.length > 0 }
+}
+
+async function evalNode(
+  id: string,
+  node: BrainNode,
+  o: EvalCtx,
+  ctx?: { parent: BrainNode; pMin: number; sub?: Sub },
+): Promise<EvalRes> {
+  const vis = o.visiting ?? new Set<string>()
+  if (!c.sessionIdPattern.test(id) || vis.has(id)) return { settled: true }
+  vis.add(id)
+  try {
+    const r = await node.pollTranscript(o.root, { retryEmptyReset: o.probe })
+    const ep = ctx ? undefined : o.epoch
+    const epStep = ep && ep.afterStepIndex >= 0 ? ep.afterStepIndex : -1
+    if (epStep >= 0)
+      ((node.turnStartStep = epStep), (node.promptPhase = 'foreground_idle'))
+    if (!r.missing)
+      for (const row of r.rows) {
+        if (epStep >= 0 && Number(row.step_index) <= epStep) continue
+        if (o.probe && io.isRestartNotice(row)) node.resetPhase()
+        node.ingest(row, r.observedAt)
+        subIgnored(node, row, r.inbox, ep)
+      }
+    const ib = adjustInbox(r.inbox, ep)
+    const fail = (m: number, err?: string) =>
+      err
+        ? {
+            settled: false,
+            error: `Subagent ${id} failed: ${err}`,
+            stalled: node.retryPending(m),
+          }
+        : undefined
+    const busy =
+      (ctx && !r.rows.length) ||
+      ib.unconsumedHighPriority.length > 0 ||
+      node.hasBackground() ||
+      (o.daemons && node.hasDaemons())
+    if (o.probe && busy) return { settled: false }
+    const turn = ctx
+      ? resolveChildTurnState(ctx.parent, ctx.pMin, ctx.sub, node, ib)
+      : null
+    if ((ctx && r.missing) || turn?.status === 'pending') {
+      const m = turn?.status === 'active' ? turn.minStepIndex : -1
+      const e =
+        !o.probe && r.missing && m >= 0 ? node.failure(o.retryMs, m) : undefined
+      return fail(m, e) ?? { settled: false }
+    }
+    const min = turn ? turn.minStepIndex : node.currentTurnFloor()
+    const retry = node.retryPending(min)
+    const wait =
+      !retry && (!!turn?.awaitingTurnWakeup || node.hasUnprocessedMessages(ib))
+    const err = node.failure(o.retryMs, min)
+    let settled = true
+    if (!o.probe) {
+      const f = fail(min, wait ? undefined : err)
+      if (f) return f
+      if (wait || !node.isSettled(ib, min)) settled = false
+    } else if (!err) {
+      const active = ctx
+        ? retry || wait || !node.isSettled(ib, min)
+        : retry ||
+          (node.foregroundIdleReached && node.hasUnprocessedMessages(ib)) ||
           node.isWokenActive()
-    )
-      return true
-  }
-  const activeChildIds = activeChildIdsForTurn(
-    subagents,
-    node.projector,
-    nodeMinStep,
-    isChild ? undefined : options.runtimeEpoch?.ignoredSubagentIds,
-  )
-  const childOptions = options.runtimeEpoch
-    ? { ...options, runtimeEpoch: undefined }
-    : options
-  for (const childId of activeChildIds) {
-    const subRecord = subagents.find((s) => s.conversationId === childId)
-    if (
-      await hasActiveBackgroundWork(root, childId, {
-        ...childOptions,
-        visiting,
-        child: true,
-        parent: { node, minStepIndex: nodeMinStep, subRecord },
-      })
-    )
-      return true
-  }
-  return false
-}
-
-type BackgroundWorkProbeOptions = {
-  includeDaemons?: boolean
-  retryTimeoutMs?: number
-  runtimeEpoch?: RuntimeEpoch
-}
-
-/**
- * Stateful incremental background-work probe for one root session.
- * Retains a warm TranscriptReader cursor and BrainNode across polls so long transcripts
- * are not re-read from byte 0 on every interrupt or idle-stop check.
- */
-export class BackgroundWorkProbe {
-  private readonly createReader: () => TranscriptReader
-  private node?: BrainNode
-  private epoch?: RuntimeEpoch
-  private postEpochSignatures?: Map<string, number>
-  private lane: Promise<void> = Promise.resolve()
-
-  constructor(
-    createReader: () => TranscriptReader = () => new TranscriptReader(),
-  ) {
-    this.createReader = createReader
-  }
-
-  private ensureNode(nativeId: string, runtimeEpoch?: RuntimeEpoch): BrainNode {
-    if (
-      !this.node ||
-      this.node.nativeId !== nativeId ||
-      this.epoch !== runtimeEpoch
-    ) {
-      const node = new BrainNode(nativeId, nativeId, {
-        allowInitialSpawnPrompt: false,
-        reader: this.createReader(),
-      })
-      this.node = node
-      this.epoch = runtimeEpoch
-      this.postEpochSignatures = runtimeEpoch ? new Map() : undefined
-      applyEpochFloor(node, runtimeEpoch?.afterStepIndex)
+      if (active) return { settled: false }
     }
-    return this.node
-  }
-
-  private serialize<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.lane.then(fn, fn)
-    this.lane = next.then(
-      () => undefined,
-      () => undefined,
+    const nested = await evalKids(
+      node,
+      ib,
+      r.subagents,
+      { ...o, visiting: vis },
+      min,
     )
-    return next
-  }
-
-  async hasActiveWork(
-    root: string,
-    nativeId: string,
-    options: BackgroundWorkProbeOptions = {},
-  ): Promise<boolean> {
-    if (!sessionIdPattern.test(nativeId)) return false
-    return this.serialize(async () => {
-      const node = this.ensureNode(nativeId, options.runtimeEpoch)
-      const { rawInbox, subagents } = await pollAndIngestProbeNode(
-        root,
-        node,
-        this.epoch,
-        this.postEpochSignatures,
-      )
-      return evaluateActiveBackgroundWork(
-        root,
-        node,
-        rawInbox,
-        subagents,
-        options,
-        new Set([nativeId]),
-        this.postEpochSignatures,
-      )
-    })
-  }
-
-  async sync(
-    root: string,
-    nativeId: string,
-    runtimeEpoch?: RuntimeEpoch,
-  ): Promise<void> {
-    if (!sessionIdPattern.test(nativeId)) return
-    return this.serialize(async () => {
-      const node = this.ensureNode(nativeId, runtimeEpoch)
-      await pollAndIngestProbeNode(
-        root,
-        node,
-        this.epoch,
-        this.postEpochSignatures,
-      )
-    })
+    return nested.error ? nested : { settled: settled && nested.settled }
+  } finally {
+    vis.delete(id)
   }
 }
 
-/** Determine whether the session has running background tasks or active subagents. Standing IsDaemon schedules are excluded by default so foreground interrupts do not kill them, and included when checking whether an idle runtime can stop. */
 export async function hasActiveBackgroundWork(
   root: string,
-  nativeId: string,
-  options: BackgroundWalk = {},
-): Promise<boolean> {
-  const visiting = options.visiting ?? new Set<string>()
-  const isChild = options.child === true
-  if (!sessionIdPattern.test(nativeId) || visiting.has(nativeId)) return false
-  visiting.add(nativeId)
-  try {
-    const node = new BrainNode(nativeId, nativeId, {
-      allowInitialSpawnPrompt: isChild,
-    })
-    const runtimeEpoch = isChild ? undefined : options.runtimeEpoch
-    const postEpochSignatures = runtimeEpoch
-      ? new Map<string, number>()
-      : undefined
-    applyEpochFloor(node, runtimeEpoch?.afterStepIndex)
-    const { rawInbox, subagents, rowCount } = await pollAndIngestProbeNode(
-      root,
-      node,
-      runtimeEpoch,
-      postEpochSignatures,
-    )
-    if (isChild && rowCount === 0) return true
-    return await evaluateActiveBackgroundWork(
-      root,
-      node,
-      rawInbox,
-      subagents,
-      options,
-      visiting,
-      postEpochSignatures,
-    )
-  } finally {
-    visiting.delete(nativeId)
-  }
-}
-
-/** Resolve a child's turn phase against the parent turn that spawned or woke it. */
-function childTurnOf(
-  parentNode: BrainNode,
-  parentMinStepIndex: number,
-  parentSubagents: readonly SubagentRecord[],
-  childId: string,
-  child: BrainNode,
-  childInbox: InboxState,
-): ChildTurnState {
-  return resolveChildTurnState(
-    parentNode,
-    parentMinStepIndex,
-    parentSubagents.find((s) => s.conversationId === childId),
-    child,
-    childInbox,
-  )
-}
-
-type ChildSettlement = { settled: boolean; error?: string; stalled?: boolean }
-
-async function settleChildren(options: {
-  root: string
-  parentNode: BrainNode
-  parentInbox: InboxState
-  activeChildIds: readonly string[]
-  parentSubagents: readonly SubagentRecord[]
-  parentMinStepIndex: number
-  visiting?: Set<string>
-  retryTimeoutMs?: number
-}): Promise<ChildSettlement> {
-  const { root, parentNode, parentInbox, parentSubagents, parentMinStepIndex } =
-    options
-  const visiting = options.visiting ?? new Set<string>()
-  const retryTimeoutMs = options.retryTimeoutMs ?? RETRY_IDLE_TIMEOUT_MS
-  if (visiting.has(parentNode.nativeId)) return { settled: true }
-  visiting.add(parentNode.nativeId)
-  try {
-    let settled = true
-    for (const childId of options.activeChildIds) {
-      if (!sessionIdPattern.test(childId) || visiting.has(childId)) continue
-      let child = parentNode.children.get(childId)
-      if (!child) {
-        child = new BrainNode(childId)
-        parentNode.children.set(childId, child)
-      }
-      const {
-        inbox: childInbox,
-        subagents: childSubagents,
-        rows,
-        missing,
-        observedAt,
-      } = await child.pollTranscript(root)
-      if (missing) {
-        const childTurn = childTurnOf(
-          parentNode,
-          parentMinStepIndex,
-          parentSubagents,
-          childId,
-          child,
-          childInbox,
-        )
-        if (childTurn.status === 'active') {
-          const failure = child.failure(retryTimeoutMs, childTurn.minStepIndex)
-          if (failure)
-            return {
-              settled: false,
-              error: `Subagent ${childId} failed: ${failure}`,
-              stalled: child.retryPending(childTurn.minStepIndex),
-            }
-        }
-        settled = false
-        continue
-      }
-      child.projector.observeRows(rows)
-      for (const row of rows) child.ingest(row, observedAt)
-      const childTurn = childTurnOf(
-        parentNode,
-        parentMinStepIndex,
-        parentSubagents,
-        childId,
-        child,
-        childInbox,
-      )
-      if (childTurn.status === 'pending') {
-        settled = false
-        continue
-      }
-      const childMinStep = childTurn.minStepIndex
-      const waitingForWakeup =
-        !child.retryPending(childMinStep) &&
-        (childTurn.awaitingTurnWakeup ||
-          child.hasUnprocessedMessages(childInbox))
-      if (!waitingForWakeup) {
-        const failure = child.failure(retryTimeoutMs, childMinStep)
-        if (failure)
-          return {
-            settled: false,
-            error: `Subagent ${childId} failed: ${failure}`,
-            stalled: child.retryPending(childMinStep),
-          }
-      }
-      if (
-        waitingForWakeup ||
-        childTurn.awaitingTurnWakeup ||
-        !child.isSettled(childInbox, childMinStep)
-      )
-        settled = false
-      const grandchildIds = activeChildIdsForTurn(
-        childSubagents,
-        child.projector,
-        childMinStep,
-      )
-      const nested = await settleChildren({
-        ...options,
-        visiting,
-        parentNode: child,
-        parentInbox: childInbox,
-        activeChildIds: grandchildIds,
-        parentSubagents: childSubagents,
-        parentMinStepIndex: childMinStep,
-      })
-      if (nested.error) return nested
-      if (!nested.settled) settled = false
-      // This child's report must reach the parent's transcript before the child counts as settled.
-      if (
-        parentInbox.unconsumedHighPriority.some((m) => m.sender === childId) ||
-        parentNode.consumedMessages < parentInbox.consumedNonUserCount
-      )
-        settled = false
-    }
-    return { settled }
-  } finally {
-    visiting.delete(parentNode.nativeId)
-  }
-}
-
-export type ForegroundAcpSegment =
-  | { type: 'reasoning'; text: string }
-  | { type: 'assistant_message'; text: string }
-  | { type: 'tool_call'; callId: string }
-
-type ForegroundCursor = { index: number; offset: number }
-
-export function advanceForegroundCursor(
-  segments: readonly ForegroundAcpSegment[],
-  cursor: ForegroundCursor,
-  item: ForegroundAcpSegment,
-  allowSkip: boolean,
-): ForegroundCursor | undefined {
-  if (item.type === 'tool_call') {
-    if (!allowSkip) {
-      const seg = segments[cursor.index]
-      return cursor.offset === 0 &&
-        seg?.type === 'tool_call' &&
-        seg.callId === item.callId
-        ? { index: cursor.index + 1, offset: 0 }
-        : undefined
-    }
-    for (let j = cursor.index; j < segments.length; j++) {
-      const seg = segments[j]
-      if (seg?.type === 'tool_call' && seg.callId === item.callId)
-        return { index: j + 1, offset: 0 }
-    }
-    return undefined
-  }
-  const current = segments[cursor.index]
-  if (current?.type === item.type) {
-    // agy inserts a paragraph break before some assistant chunks.
-    const offset = current.text.startsWith(item.text, cursor.offset)
-      ? cursor.offset
-      : item.type === 'assistant_message' &&
-          current.text.startsWith('\n\n', cursor.offset) &&
-          current.text.startsWith(item.text, cursor.offset + 2)
-        ? cursor.offset + 2
-        : undefined
-    if (offset !== undefined) {
-      const end = offset + item.text.length
-      return end === current.text.length
-        ? { index: cursor.index + 1, offset: 0 }
-        : { index: cursor.index, offset: end }
-    }
-    if (allowSkip) {
-      const pos = current.text.indexOf(item.text, cursor.offset)
-      if (pos >= 0) {
-        const end = pos + item.text.length
-        return end === current.text.length
-          ? { index: cursor.index + 1, offset: 0 }
-          : { index: cursor.index, offset: end }
-      }
-    }
-  }
-  if (allowSkip) {
-    for (let j = cursor.index + 1; j < segments.length; j++) {
-      const seg = segments[j]
-      if (seg?.type !== item.type) continue
-      const pos = seg.text.indexOf(item.text, 0)
-      if (pos >= 0) {
-        const end = pos + item.text.length
-        return end === seg.text.length
-          ? { index: j + 1, offset: 0 }
-          : { index: j, offset: end }
-      }
-    }
-  }
-  return undefined
-}
-
-type ForegroundReconcilePhase =
-  'foreground' | 'reconciling_in_rpc' | 'post_rpc_wakeup'
-
-/**
- * Reconciles Brain transcript steps against ACP output observed during the foreground session/prompt RPC.
- *
- * Provenance (`agy` 1.5.16+ `(*Server).promptTurn` / `outOfTurnCallbacks` / `sendStepUpdatesForGen`):
- * non-daemon background tasks, subagents, non-daemon crons, and high-priority inbox continuations stay
- * inside the open `session/prompt` RPC, stream via in-turn `sendStepUpdatesForGen` (`RecordStepUsage`),
- * and sum into `PromptResponse.usage` while marking steps consumed. Out-of-turn wakeups (`IsDaemon: true`
- * or external messages arriving after `session/prompt` returns) stream via `outOfTurnCallbacks`
- * (`MarkStepUsageConsumed`, never `RecordStepUsage`). Decoupling this state machine from `node.wokeUp`
- * preserves `node.isWokenWorking()` stall timeouts and unstreamed `SYSTEM_MESSAGE` background completions
- * without re-emitting or double-billing steps already covered by the foreground ACP stream.
- */
-class ForegroundReconciler {
-  private readonly foregroundAcp: readonly ForegroundAcpSegment[]
-  private readonly hasPostRpcAcp?: () => boolean
-  private phase: ForegroundReconcilePhase = 'foreground'
-  private cursor: ForegroundCursor = { index: 0, offset: 0 }
-  private sawRetrySinceMatch = false
-
-  constructor(
-    foregroundAcp: readonly ForegroundAcpSegment[],
-    hasPostRpcAcp?: () => boolean,
-  ) {
-    this.foregroundAcp = foregroundAcp
-    this.hasPostRpcAcp = hasPostRpcAcp
-  }
-
-  get postRpc(): boolean {
-    return this.phase === 'post_rpc_wakeup'
-  }
-
-  reset(): void {
-    this.phase = 'foreground'
-    this.cursor = { index: 0, offset: 0 }
-    this.sawRetrySinceMatch = false
-  }
-
-  observeRowMeta(row: Record<string, unknown>): void {
-    if (isRetryWarning(row)) this.sawRetrySinceMatch = true
-  }
-
-  /** Advance reconciliation state for one ingested row and return whether it belongs to post-RPC wakeup. */
-  reconcile(
-    row: Record<string, unknown>,
-    items: readonly ForegroundAcpSegment[],
-    nodeWokeUp: boolean,
-  ): boolean {
-    if (this.phase === 'post_rpc_wakeup') return true
-    if (!nodeWokeUp) {
-      this.phase = 'foreground'
-      this.advanceForegroundMatchables(items)
-      return false
-    }
-    this.phase = 'reconciling_in_rpc'
-    if (row.type !== 'PLANNER_RESPONSE') return false
-    if (this.isPlannerRowCoveredByAcp(items)) return false
-    this.phase = 'post_rpc_wakeup'
-    return true
-  }
-
-  private advanceForegroundMatchables(
-    items: readonly ForegroundAcpSegment[],
-  ): void {
-    for (const item of items) {
-      const next = advanceForegroundCursor(
-        this.foregroundAcp,
-        this.cursor,
-        item,
-        true,
-      )
-      if (next) {
-        this.cursor = next
-        this.sawRetrySinceMatch = false
-      }
-    }
-  }
-
-  private isPlannerRowCoveredByAcp(
-    items: readonly ForegroundAcpSegment[],
-  ): boolean {
-    if (items.length === 0) {
-      return (
-        this.cursor.index < this.foregroundAcp.length ||
-        (this.foregroundAcp.length > 0 && this.hasPostRpcAcp?.() === false)
-      )
-    }
-    let next: ForegroundCursor | undefined = this.cursor
-    for (let i = 0; i < items.length && next; i++) {
-      next = advanceForegroundCursor(
-        this.foregroundAcp,
-        next,
-        items[i],
-        i === 0 && this.sawRetrySinceMatch,
-      )
-    }
-    if (!next) return false
-    this.cursor = next
-    this.sawRetrySinceMatch = false
-    return true
-  }
-}
-
-type QuestionAnswer = {
-  answerText: string | null
-  declined: boolean
-  callId?: string
-}
-
-const HIDDEN_ERROR_POLL_INTERVAL_MS = 1000
-
-/** Follow background tasks and post-RPC Reactive Wakeup steps in transcript_full.jsonl until the turn settles. */
-export async function settleBrainTurn(
-  root: string,
-  nativeId: string,
-  sessionId: string,
-  onItem: (
-    item: ProviderTimelineItem,
-    timestamp?: string,
-    toolResult?: { rawOutput: unknown },
-  ) => void,
-  {
-    signal,
-    minStepIndex = -1,
-    pollIntervalMs = 200,
-    acpToolCallIds = [],
-    foregroundAcp = [],
-    hasPostRpcAcp,
-    drainAcp,
-    toolSnapshot,
-    hasToolResult,
-    deniedToolCallIds,
-    shouldUpdateTool,
-    onStep,
-    transcriptGraceMs = 0,
-    stallTimeoutMs = 120_000,
-    wokenStallTimeoutMs = 15 * 60_000,
-    retryTimeoutMs = RETRY_IDLE_TIMEOUT_MS,
-    isWaitingOnUser,
-    isWaitingOnQuestion,
-    takeQuestionAnswer,
-    isWakeupQuestionDeclined,
-    onSubagents,
-    observation,
-    onWakeupState,
-    mcpServerNames,
-    runtimeEpoch,
-    readHiddenError,
-  }: {
-    mcpServerNames?: readonly string[]
-    observation?: BrainTurnObservation
-    onWakeupState?: (state: {
-      wokeUp: boolean
-      wakeupUsage?: StepUsage
-    }) => void
-    runtimeEpoch?: RuntimeEpoch
-    /** Poll for terminal errors persisted outside transcript_full.jsonl (e.g. SQLite step_type=17). */
-    readHiddenError?: () => Promise<string | undefined>
-    onSubagents?: (subagents: readonly SubagentRecord[]) => void
-    signal?: AbortSignal
-    minStepIndex?: number
-    pollIntervalMs?: number
-    /** Live collection of ACP toolCallIds observed in this turn (mutated as post-RPC wakeup tool calls arrive). */
-    acpToolCallIds?: Iterable<string>
-    /** Ordered ACP output observed before session/prompt returned, used to detect in-RPC inbox continuations. */
-    foregroundAcp?: readonly ForegroundAcpSegment[]
-    /** Whether post-RPC out-of-turn ACP notifications arrived after session/prompt resolved. */
-    hasPostRpcAcp?: () => boolean
-    drainAcp?: () => Promise<void>
-    toolSnapshot?: (id: string) => Readonly<ToolCall> | undefined
-    hasToolResult?: (id: string) => boolean
-    deniedToolCallIds?: ReadonlySet<string>
-    shouldUpdateTool?: (
-      item: Extract<ProviderTimelineItem, { type: 'tool_call' }>,
-    ) => boolean
-    /** Invoked with the highest step_index observed so far. */
-    onStep?: (stepIndex: number) => void
-    /** How long to wait for agy to flush this turn's USER_INPUT row before treating the turn as transcript-less. */
-    transcriptGraceMs?: number
-    /** Give up when nothing tracked is running and the transcript stays idle without a final response. */
-    stallTimeoutMs?: number
-    /** Upper bound on a single silent woken-turn step (tool execution or post-wakeup/post-tool LLM generation). */
-    wokenStallTimeoutMs?: number
-    /** Maximum silence after the latest distinct retry warning, independent of ordinary stalls. */
+  id: string,
+  o: {
+    includeDaemons?: boolean
     retryTimeoutMs?: number
-    /** Pending approvals legitimately block agy; they suspend the stall timeout. */
-    isWaitingOnUser?: () => boolean
-    isWaitingOnQuestion?: () => boolean
-    /** Match an already resolved ACP elicitation to its Brain row, without asking again. */
-    takeQuestionAnswer?: (
-      questions: readonly NormalizedQuestion[],
-      wokeUp: boolean,
-      callId: string,
-    ) => QuestionAnswer | undefined
-    isWakeupQuestionDeclined?: () => boolean
+    runtimeEpoch?: RuntimeEpoch
   } = {},
-): Promise<{
-  status: 'completed' | 'canceled' | 'failed'
+) {
+  const retryMs = o.retryTimeoutMs ?? io.RETRY_IDLE_TIMEOUT_MS
+  const ctx: EvalCtx = {
+    root,
+    retryMs,
+    probe: true,
+    daemons: o.includeDaemons,
+    epoch: o.runtimeEpoch,
+  }
+  const n = new BrainNode(id, id, { allowInitialSpawnPrompt: false })
+  return !(await evalNode(id, n, ctx)).settled
+}
+
+const sleepAbortable = (ms: number, sig?: AbortSignal) =>
+  sig?.aborted
+    ? Promise.resolve()
+    : new Promise<void>((res) => {
+        const done = () => (
+          clearTimeout(t),
+          sig?.removeEventListener('abort', done),
+          res()
+        )
+        const t = setTimeout(done, ms).unref()
+        sig?.addEventListener('abort', done, { once: true })
+      })
+
+const aborted = (sig?: AbortSignal) => {
+  if (!sig?.aborted) return false
+  if (sig.reason instanceof Error && sig.reason.name !== 'AbortError')
+    throw sig.reason
+  return true
+}
+
+export interface SettleBrainOptions {
+  signal?: AbortSignal
+  minStepIndex?: number
+  foregroundText?: string
+  foregroundToolCallIds?: Iterable<string>
+  hasPostRpcAcp?: () => boolean
+  pollIntervalMs?: number
+  acpToolCallIds?: Iterable<string>
+  drainAcp?: () => Promise<void>
+  toolSnapshot?: (callId: string) => Readonly<ToolCall> | undefined
+  hasToolResult?: (callId: string) => boolean
+  deniedToolCallIds?: ReadonlySet<string>
+  shouldUpdateTool?: (item: ToolItem) => boolean
+  onStep?: (step: number, confirmed?: boolean) => void
+  onUsage?: (u: StepUsage, wokeUp: boolean) => boolean | void
+  onSubagents?: (subs: readonly Sub[]) => void
+  seenCheckpoints?: Set<number>
+  mcpServerNames?: readonly string[]
+  reader?: io.TranscriptReader
+  runtimeEpoch?: RuntimeEpoch
+  readHiddenError?: () => Promise<string | undefined>
+  transcriptGraceMs?: number
+  stallTimeoutMs?: number
+  wokenStallTimeoutMs?: number
+  retryTimeoutMs?: number
+  isWaitingOnUser?: () => boolean
+  takeQuestionAnswer?: (
+    qs: NormalizedQuestion[],
+    wokeUp: boolean,
+    callId: string,
+  ) => QAns | undefined
+  isWakeupQuestionDeclined?: () => boolean
+}
+
+type SettleResult = {
+  status: TurnSt
   stalled?: boolean
   error?: string
   lastStepUsage?: StepUsage
   wokeUp?: true
   wakeupUsage?: StepUsage
-}> {
-  if (!sessionIdPattern.test(nativeId)) return { status: 'completed' }
-  const effectiveMinStepIndex = Math.max(
-    minStepIndex,
-    runtimeEpoch?.afterStepIndex ?? -1,
-  )
-  const fgReconciler = new ForegroundReconciler(foregroundAcp, hasPostRpcAcp)
-  const foregroundToolIds = foregroundAcp.flatMap((seg) =>
-    seg.type === 'tool_call' ? [seg.callId] : [],
-  )
-  const answersByTool = new WeakMap<PendingTool, QuestionAnswer>()
-  const answersByCallId = new Map<
-    string,
-    {
-      questions: readonly NormalizedQuestion[]
-      answer: QuestionAnswer
-    }
-  >()
-  const answerForQuestion = (
-    questions: readonly NormalizedQuestion[],
-    tool: PendingTool,
-  ) => {
-    const cached = answersByCallId.get(tool.callId)
-    if (cached && sameNormalizedQuestions(cached.questions, questions))
-      return cached.answer
-    const local = answersByTool.get(tool)
-    const answer =
-      local && (!tool.callId || !local.callId || tool.callId === local.callId)
-        ? local
-        : takeQuestionAnswer?.(questions, fgReconciler.postRpc, tool.callId)
-    if (answer) {
-      if (tool.callId) answersByCallId.set(tool.callId, { questions, answer })
-      else answersByTool.set(tool, answer)
-    }
-    return answer
+}
+type OnItem = (
+  item: ProviderTimelineItem,
+  ts?: string,
+  toolResult?: { rawOutput: unknown },
+) => void
+
+export async function settleBrainTurn(
+  root: string,
+  nativeId: string,
+  sessionId: string,
+  onItem: OnItem,
+  o: SettleBrainOptions = {},
+): Promise<SettleResult> {
+  if (!c.sessionIdPattern.test(nativeId)) return { status: 'completed' }
+  const pollMs = o.pollIntervalMs ?? 200
+  const minStep = o.minStepIndex ?? -1
+  const fgText = o.foregroundText ?? ''
+  const fgTools = new Set(o.foregroundToolCallIds)
+  const ep = o.runtimeEpoch
+  const effMin = Math.max(minStep, ep?.afterStepIndex ?? -1)
+  const stallMs = o.stallTimeoutMs ?? 120_000
+  const wStallMs = o.wokenStallTimeoutMs ?? io.RETRY_IDLE_TIMEOUT_MS
+  const retryMs = o.retryTimeoutMs ?? io.RETRY_IDLE_TIMEOUT_MS
+  const waitUser = () => o.isWaitingOnUser?.() === true
+  const declined = () => o.isWakeupQuestionDeclined?.() === true
+  const ansByTool = new WeakMap<PendingTool, QAns>()
+  const ansById = new Map<string, [NormalizedQuestion[], QAns]>()
+  let lastCovered = false
+  let postRpc = false
+  const isWoke = () => postRpc || (node.wokeUp && !lastCovered)
+  const answerFor = (qs: NormalizedQuestion[], t: PendingTool) => {
+    const cid = t.verified ? t.callId : ''
+    const hit = cid ? ansById.get(cid) : undefined
+    if (hit && sameNormalizedQuestions(hit[0], qs)) return hit[1]
+    const loc = ansByTool.get(t)
+    const ok = loc && (!cid || !loc.callId || cid === loc.callId)
+    const ans = ok ? loc : o.takeQuestionAnswer?.(qs, isWoke(), cid)
+    if (ans) cid ? ansById.set(cid, [qs, ans]) : ansByTool.set(t, ans)
+    return ans
   }
   const node = new BrainNode(nativeId, sessionId, {
-    onQuestionSettled: answerForQuestion,
-    reader: observation?.reader,
+    onQuestionSettled: answerFor,
+    reader: o.reader,
     allowInitialSpawnPrompt: false,
-    mcpServerNames,
-    turnFloor: minStepIndex,
+    mcpServerNames: o.mcpServerNames,
+    turnFloor: minStep,
   })
-  const ownsObservation = !observation
-  const stream =
-    observation ??
-    new BrainTurnObservation(
-      root,
-      nativeId,
-      sessionId,
-      effectiveMinStepIndex,
-      {
-        isCurrent: () => !signal?.aborted,
-        onUsage: () => {},
-        onItem,
-      },
-      pollIntervalMs,
-      node.reader,
-      runtimeEpoch?.afterStepIndex ?? -1,
-    )
-  stream.phase = 'settling'
+  const usageObs = new ModelUsageObserver(effMin, (u) =>
+    o.onUsage?.(u, isWoke()),
+  )
+  const dedupe = new io.StepDedupe()
+  const wakeUsage = new Map<number, StepUsage>()
   const startedAt = Date.now()
-  let lastActivity = startedAt
+  let lastAct = startedAt
   let lastTick = startedAt
-  const expectedPollMs = Math.max(pollIntervalMs, stream.pollIntervalMs)
-  let fingerprint = ''
-  let foldVersion = 0
+  let fp = ''
   let initial = true
-  // Once anchored, a rewrite caught mid-O_TRUNC (empty or partial file) is not "no turn".
   let anchored = false
-  let preamble: Record<string, unknown>[] = []
-  let appliedHistoricalMessages = 0
-  let lastStepIndex = -1
-  const dedupe = new StepDedupe()
-  const wakeupSteps = new Map<number, StepUsage>()
-  const computeWakeupState = () => {
-    let wakeupUsage: StepUsage | undefined
-    for (const usage of wakeupSteps.values())
-      wakeupUsage = addStepUsage(wakeupUsage, usage)
-    return { wokeUp: fgReconciler.postRpc, wakeupUsage }
+  let lastStep = -1
+  let lastHidden = 0
+  let fgPos = 0
+  const slots: [unknown, boolean, boolean][] = []
+  const slotQ: number[] = []
+
+  const recStep = (s: number, confirmed?: boolean) => {
+    if (Number.isInteger(s) && s >= 0 && (confirmed || s > lastStep))
+      ((lastStep = s), o.onStep?.(s, confirmed))
   }
-  let inbox!: InboxState
-  let subagents: SubagentRecord[] = []
+  const emitCp = (r: Row, item?: ProviderTimelineItem) => {
+    const s = Number(r.step_index)
+    const cp = item ?? io.checkpointItem(sessionId, r)
+    if (cp && !o.seenCheckpoints?.has(s))
+      (o.seenCheckpoints?.add(s), onItem(cp, tsOf(r)))
+  }
+  const align = (rows: readonly Row[]) => {
+    for (const r of rows)
+      if (r.type === 'PLANNER_RESPONSE' && Array.isArray(r.tool_calls))
+        for (const raw of r.tool_calls) {
+          const t = c.record(raw)
+          slotQ.push(slots.length)
+          slots.push([t.args, false, typeof t.id === 'string' && !!t.id])
+        }
+      else if (r.type === 'GENERIC' && slotQ.length) {
+        const i = slotQ.shift()!
+        if (r.status === 'INVALID') slots[i][1] = true
+      }
+    const acp = [...(o.acpToolCallIds ?? [])]
+    const ver = new Set<string>()
+    let ai = 0
+    const ids = slots.map(([args, bad, nat]) => {
+      if (bad) return
+      const id = acp[ai++]
+      if (!id || nat) return id
+      const sn = o.toolSnapshot?.(id)
+      if (!sn || sn.rawInput == null || io.sameJson(args, sn.rawInput))
+        return (ver.add(id), id)
+    })
+    node.bindToolCallIds(ids, ver)
+  }
   const finish = (
-    status: 'completed' | 'canceled' | 'failed',
+    status: TurnSt,
     error?: string,
-  ) => {
-    const { wokeUp, wakeupUsage } = computeWakeupState()
+    stalled?: boolean,
+  ): SettleResult => {
+    let wakeupUsage: StepUsage | undefined
+    for (const u of wakeUsage.values())
+      wakeupUsage = mp.addStepUsage(wakeupUsage, u)
     return {
       status,
-      ...(error !== undefined ? { error } : {}),
-      lastStepUsage: stream.usage.latest,
-      ...(wokeUp ? { wokeUp: true as const } : {}),
-      ...(wakeupUsage ? { wakeupUsage } : {}),
+      ...(stalled && { stalled: true }),
+      ...(error !== undefined && { error }),
+      lastStepUsage: usageObs.latest,
+      ...(isWoke() && { wokeUp: true as const }),
+      ...(wakeupUsage && { wakeupUsage }),
     }
   }
-  const withinGrace = () => Date.now() - startedAt < transcriptGraceMs
-  const stall = (timeoutMs = stallTimeoutMs) => {
-    const error = `Stopped waiting for agy: transcript_full.jsonl was idle for ${Math.round(timeoutMs / 1000)}s without a final response.`
+  const stall = (limit: number) => {
+    const message = `Stopped waiting for agy: transcript_full.jsonl was idle for ${Math.round(limit / 1000)}s without a final response.`
     onItem({
       type: 'error',
-      id: `${sessionId}:step:${lastStepIndex}:stalled`,
-      message: error,
+      id: `${sessionId}:step:${lastStep}:stalled`,
+      message,
     })
-    return { ...finish('failed', error), stalled: true as const }
+    return finish('failed', message, true)
   }
-  // Without a Brain directory this session never persists a transcript; there is nothing to wait for.
-  const sessionDirExists = () =>
-    stat(join(root, nativeId)).then(
-      (info) => info.isDirectory(),
-      () => false,
-    )
-  const emitLiveTool = (
-    item: ProviderTimelineItem,
-    timestamp?: string,
-    backgroundCompletion = false,
-  ) => {
+  const emitTool = (item: ProviderTimelineItem, ts?: string, bg = false) => {
     if (item.type !== 'tool_call' || item.status === 'running' || !item.callId)
       return
-    if (deniedToolCallIds?.has(item.callId)) {
-      if (shouldUpdateTool?.(item))
-        onItem({ ...item, status: 'canceled', error: null }, timestamp, {
+    if (o.acpToolCallIds !== undefined && !node.isVerifiedItem(item)) return
+    const cid = item.callId
+    if (o.deniedToolCallIds?.has(cid)) {
+      if (o.shouldUpdateTool?.(item))
+        onItem({ ...item, status: 'canceled', error: null }, ts, {
           rawOutput: null,
         })
       return
     }
-    const snapshot = toolSnapshot?.(item.callId)
-    const acpSuppliedResult = hasToolResult
-      ? hasToolResult(item.callId)
-      : snapshot != null &&
-        (snapshot.rawOutput != null ||
-          (snapshot.content != null && snapshot.content.length > 0))
-    // An unstreamed child card is only useful if it opens or resumes the child.
-    if (
-      backgroundCompletion ||
-      shouldUpdateTool?.(item) ||
-      (snapshot ? !acpSuppliedResult : item.detail.type !== 'sub_agent')
-    )
-      onItem(item, timestamp, { rawOutput: node.projector.toolRawOutput(item) })
+    const sn = o.toolSnapshot?.(cid)
+    const hasRes = o.hasToolResult
+      ? o.hasToolResult(cid)
+      : !!sn && (sn.rawOutput != null || (sn.content?.length ?? 0) > 0)
+    const ok =
+      bg ||
+      o.shouldUpdateTool?.(item) ||
+      (sn ? !hasRes : item.detail.type !== 'sub_agent')
+    if (ok) onItem(item, ts, { rawOutput: node.toolRawOutput(item) })
   }
-  let foregroundPrefixIds: readonly (string | undefined)[] = []
-  const resolveLiveTools = (rows: readonly Record<string, unknown>[]) => {
-    const slots = node.projector.observeRows(rows)
-    const liveToolCallIds = [...acpToolCallIds]
-    const snapshots = new Map<string, Readonly<ToolCall>>()
-    for (const id of liveToolCallIds) {
-      const snapshot = toolSnapshot?.(id)
-      if (snapshot) snapshots.set(id, snapshot)
-    }
-    const align = (ids: readonly string[], targetSlots = slots) =>
-      alignReplayTools(
-        [],
-        inbox.stepCallIds,
-        subagents,
-        ids,
-        snapshots,
-        targetSlots,
-      )
-    const turn = align(liveToolCallIds)
-    node.projector.bindLiveToolCallIds(turn.alignedIds, turn.verifiedAcpToolIds)
-    // ACP can send post-response calls while Brain still trails the full turn.
-    // Verify the positional foreground prefix for billing only; it cannot bind tool identity.
-    foregroundPrefixIds = []
-    const validSlots = slots.filter((slot) => !slot.invalid)
-    const prefixCount = Math.min(validSlots.length, foregroundToolIds.length)
-    const prefix = foregroundToolIds.slice(0, prefixCount)
-    if (
-      validSlots.length < liveToolCallIds.length &&
-      prefixCount > 0 &&
-      prefix.every((id, i) => id === liveToolCallIds[i])
-    ) {
-      const prefixSlots = slots.slice(0, validSlots[prefixCount - 1].slot + 1)
-      const foreground = align(prefix, prefixSlots)
-      foregroundPrefixIds = foreground.alignedIds.map((id) =>
-        id && foreground.verifiedAcpToolIds.has(id) ? id : undefined,
-      )
-    }
-    const resolved = node.projector.resolveToolIdentities()
-    if (resolved.length) foldVersion++
-    for (const item of resolved) emitLiveTool(item)
-  }
-  const consume = async (read: BrainRead) => {
-    if (!stream.acceptsRows() || signal?.aborted) return
-    if (drainAcp) await drainAcp()
-    if (!stream.acceptsRows() || signal?.aborted) return
-    const metadata = await node.pollMetadata(root)
-    if (!stream.acceptsRows() || signal?.aborted) return
-    inbox = adjustInboxForEpoch(
-      metadata.inbox,
-      runtimeEpoch,
-      stream.postEpochSignatures,
-    )
-    subagents = metadata.subagents
-    onSubagents?.(subagents)
-    const nextFingerprint = `${metadata.inbox.messages.length}:${metadata.inbox.readIds.size}:${subagents
-      .map((s) => `${s.conversationId}=${s.state}`)
-      .join(',')}`
-    if (nextFingerprint !== fingerprint) {
-      fingerprint = nextFingerprint
-      foldVersion++
-      lastActivity = Date.now()
-    }
-    const rows = read.rows
-    const observedAt = node.initialReadDone ? undefined : read.mtimeMs
-    if (read.snapshotStepIndices) {
-      dedupe.prune(read.snapshotStepIndices)
-      node.pruneRetrySteps(read.snapshotStepIndices)
-      for (const step of wakeupSteps.keys())
-        if (!read.snapshotStepIndices.has(step)) wakeupSteps.delete(step)
-      onWakeupState?.(computeWakeupState())
-    }
-    if (read.reset) {
-      initial = true
-      preamble = []
-      node.reset(inbox, subagents)
-      fgReconciler.reset()
-      appliedHistoricalMessages = 0
-    }
-    if (!initial) resolveLiveTools(rows)
-    const historicalDelta =
-      stream.historicalMessages - appliedHistoricalMessages
-    node.consumedMessages += historicalDelta
-    appliedHistoricalMessages = stream.historicalMessages
-    if (historicalDelta) foldVersion++
-    if (rows.length || read.reset) foldVersion++
-    if (rows.length) lastActivity = Date.now()
-    let slice = rows
-    if (initial) {
-      // Keep rows already consumed by the cursor until this turn's USER_INPUT is visible.
-      preamble.push(...rows)
-      let start = -1
-      for (let i = 0; i < preamble.length; i++) {
-        if (
-          preamble[i].type === 'USER_INPUT' &&
-          Number(preamble[i].step_index) > effectiveMinStepIndex
-        ) {
-          start = i
-          break
-        }
+
+  while (true) {
+    if (aborted(o.signal)) return finish('canceled')
+    await o.drainAcp?.()
+    const wasWait = waitUser()
+    let r: Awaited<ReturnType<BrainNode['pollTranscript']>>
+    try {
+      r = await node.pollTranscript(root, {
+        onReset: () => {
+          initial = true
+          fgPos = slots.length = slotQ.length = 0
+          lastCovered = postRpc = false
+        },
+        onSnapshot: (s) => {
+          dedupe.prune(s)
+          for (const k of wakeUsage.keys()) if (!s.has(k)) wakeUsage.delete(k)
+          for (const k of o.seenCheckpoints ?? [])
+            if (!s.has(k)) o.seenCheckpoints!.delete(k)
+        },
+      })
+    } catch (e) {
+      if (declined()) return finish('canceled')
+      if (wasWait || waitUser()) {
+        await sleepAbortable(pollMs, o.signal)
+        continue
       }
-      if (start < 0) return
+      throw e
+    }
+    const ib = adjustInbox(r.inbox, ep)
+    const subs = r.subagents
+    o.onSubagents?.(subs)
+    const nextFp = `${r.inbox.messages.length}:${r.inbox.readIds.size}:${subs.map((s) => `${s.conversationId}=${s.state}`).join(',')}`
+    if (nextFp !== fp) ((fp = nextFp), (lastAct = Date.now()))
+    const elig = r.rows.filter((x) => Number(x.step_index) > effMin)
+    if (elig.length) lastAct = Date.now()
+
+    let slice = elig
+    if (initial) {
+      const start = r.rows.findIndex(
+        (x) => x.type === 'USER_INPUT' && Number(x.step_index) > effMin,
+      )
+      if (start < 0) {
+        for (const x of elig) (emitCp(x), recStep(Number(x.step_index)))
+        const grace = Date.now() - startedAt < (o.transcriptGraceMs ?? 0)
+        const dirOk =
+          !r.missing ||
+          node.retryPending() ||
+          (grace &&
+            !!(
+              await stat(join(root, nativeId)).catch(() => null)
+            )?.isDirectory())
+        if (!dirOk || (!anchored && !grace)) return { status: 'completed' }
+        if (anchored && Date.now() - lastAct >= stallMs) {
+          const h = await o.readHiddenError?.()
+          return h ? finish('failed', h) : stall(stallMs)
+        }
+        await sleepAbortable(pollMs, o.signal)
+        continue
+      }
       initial = false
       anchored = true
-      const preambleSlice = preamble.slice(0, start)
-      for (const row of preambleSlice)
-        node.consumedMessages += countRowMessages(row, false)
-      slice = preamble.slice(start)
-      preamble = []
-      resolveLiveTools(slice)
+      for (const x of r.rows.slice(0, start))
+        if (Number(x.step_index) > (ep?.afterStepIndex ?? -1)) {
+          node.consumedMessages += io.countRowMessages(x, false)
+          subIgnored(node, x, r.inbox, ep)
+        }
+      slice = r.rows.slice(start)
     }
-    if (slice.length > 0) node.initialReadDone = true
+    align(slice)
+
     for (const row of slice) {
-      const stepIndex = Number(row.step_index)
-      if (row.type === 'USER_INPUT') fgReconciler.reset()
-      fgReconciler.observeRowMeta(row)
-      const items = node.ingest(
-        row,
-        read.observedAtByStep?.get(stepIndex) ?? observedAt,
-      )
-      const usage = extractStepUsage(row)
-      const matchables: ForegroundAcpSegment[] = items.filter(
-        (item) =>
-          item.type === 'reasoning' || item.type === 'assistant_message',
-      )
+      const step = Number(row.step_index)
+      const items = node.ingest(row, r.observedAt)
+      subIgnored(node, row, r.inbox, ep)
       if (row.type === 'PLANNER_RESPONSE') {
-        for (const callId of node.projector.plannerToolCallIds(
-          foregroundPrefixIds,
-        ))
-          matchables.push({ type: 'tool_call', callId })
-      }
-      const postRpcStep = fgReconciler.reconcile(row, matchables, node.wokeUp)
-      stream.wokeUp ||= fgReconciler.postRpc
-      if (usage && postRpcStep && row.status === 'DONE')
-        wakeupSteps.set(stepIndex, usage)
-      else if (row.type === 'PLANNER_RESPONSE') wakeupSteps.delete(stepIndex)
-      if (usage || fgReconciler.postRpc) onWakeupState?.(computeWakeupState())
-      if (Number.isInteger(stepIndex) && stepIndex > lastStepIndex) {
-        lastStepIndex = stepIndex
-        onStep?.(lastStepIndex)
-      }
-      if (dedupe.fresh(row)) {
-        const timestamp =
-          typeof row.created_at === 'string' ? row.created_at : undefined
-        for (const item of items) {
-          if (item.type === 'tool_call')
-            emitLiveTool(item, timestamp, row.type === 'SYSTEM_MESSAGE')
-          else if (item.type === 'error') onItem(item, timestamp)
-        }
-      }
-    }
-  }
-  const deferReaderFault = () =>
-    stream.hasReaderFault &&
-    (isWakeupQuestionDeclined?.() || isWaitingOnQuestion?.())
-  const STALE = Symbol('stale')
-  let lastHiddenErrorCheck: number | undefined
-  const pollHiddenError = async (
-    checkedVersion: number,
-    force = false,
-  ): Promise<string | typeof STALE | undefined> => {
-    if (!readHiddenError) return undefined
-    const now = Date.now()
-    if (
-      !force &&
-      lastHiddenErrorCheck !== undefined &&
-      now >= lastHiddenErrorCheck &&
-      now - lastHiddenErrorCheck < HIDDEN_ERROR_POLL_INTERVAL_MS
-    ) {
-      return undefined
-    }
-    lastHiddenErrorCheck = now
-    const hiddenError = await readHiddenError()
-    if (signal?.aborted || checkedVersion !== foldVersion) return STALE
-    return hiddenError || undefined
-  }
-  try {
-    await stream.attach(consume)
-    if (ownsObservation) stream.start()
-    await stream.poll().catch((error) => {
-      if (!signal?.aborted && !deferReaderFault()) throw error
-    })
-    while (true) {
-      const now = Date.now()
-      // Reset the stall watchdog across host sleep/suspension gaps that jump past a normal poll wake.
-      if (now - lastTick > expectedPollMs + 10_000) {
-        lastActivity = now
-      }
-      lastTick = now
-      const revision = stream.revision
-      if (signal?.aborted) {
-        if (
-          signal.reason instanceof Error &&
-          signal.reason.name !== 'AbortError'
-        )
-          throw signal.reason
-        return finish('canceled')
-      }
-      if (stream.error && !deferReaderFault()) throw stream.error
-      if (!stream.acceptsRows())
-        throw new Error('Brain observation stopped during turn')
-      if (isWakeupQuestionDeclined?.()) return finish('canceled')
-      if (stream.error) {
-        // A native question can remain pending long enough for transient I/O to recover.
-        await stream.wait(revision, signal)
-        continue
-      }
-      if (initial) {
-        if (
-          stream.missing &&
-          !node.retryPending() &&
-          (!withinGrace() || !(await sessionDirExists()))
-        )
-          return { status: 'completed' }
-        if (!anchored && !withinGrace()) return { status: 'completed' }
-        if (anchored && Date.now() - lastActivity >= stallTimeoutMs) {
-          const hidden = await pollHiddenError(foldVersion, true)
-          if (hidden === STALE) continue
-          return hidden ? finish('failed', hidden) : stall()
-        }
-        await stream.wait(revision, signal)
-        continue
-      }
-      const failure = node.failure(retryTimeoutMs)
-      if (failure) {
-        const retryTimedOut = node.retryPending()
-        if (retryTimedOut) {
-          const hidden = await pollHiddenError(foldVersion, true)
-          if (hidden === STALE) continue
-          if (hidden) return finish('failed', hidden)
-        }
-        return {
-          ...finish('failed', failure),
-          ...(retryTimedOut ? { stalled: true } : {}),
-        }
-      }
-      node.settleAbortedDenial(deniedToolCallIds)
-      while (takeQuestionAnswer) {
-        const question =
-          node.projector.consumePendingQuestion(answerForQuestion)
-        if (!question) break
-        if (fgReconciler.postRpc) {
-          node.markQuestionAnswered()
-          lastActivity = Date.now()
+        const txt = typeof row.content === 'string' ? row.content : ''
+        const ti = txt ? fgText.indexOf(txt, fgPos) : -1
+        const hasT = Array.isArray(row.tool_calls) && row.tool_calls.length > 0
+        const tools = items.filter((i) => i.type === 'tool_call')
+        const tOk =
+          !hasT ||
+          (tools.length > 0 && tools.every((i) => fgTools.has(i.callId)))
+        const eOk =
+          !(typeof row.thinking === 'string' && row.thinking) &&
+          lastCovered &&
+          !o.hasPostRpcAcp?.()
+        if (!node.wokeUp || (hasT || txt ? tOk && (!txt || ti >= 0) : eOk)) {
+          if (ti >= 0) fgPos = ti + txt.length
+          if (node.wokeUp) lastCovered = true
+          wakeUsage.delete(step)
         } else {
-          const completed = node.projector.completePendingQuestion(
-            question.tool,
-            question.answer.answerText,
-            question.answer.declined ? 'canceled' : 'completed',
-          )
-          emitLiveTool(completed)
-          node.markQuestionSettled()
+          lastCovered = false
+          postRpc = true
+          const u = row.status === 'DONE' ? io.extractStepUsage(row) : undefined
+          u ? wakeUsage.set(step, u) : wakeUsage.delete(step)
         }
       }
-      const checkedVersion = foldVersion
-      const childMinStep = node.currentTurnFloor()
-      const activeChildIds = activeChildIdsForTurn(
-        subagents,
-        node.projector,
-        childMinStep,
-        runtimeEpoch?.ignoredSubagentIds,
-      )
-      const childStatus = await settleChildren({
-        root,
-        parentNode: node,
-        parentInbox: inbox,
-        activeChildIds,
-        parentSubagents: subagents,
-        parentMinStepIndex: childMinStep,
-        retryTimeoutMs,
-      })
-      if (signal?.aborted || checkedVersion !== foldVersion) continue
-      if (childStatus.error)
-        return {
-          ...finish('failed', childStatus.error),
-          ...(childStatus.stalled ? { stalled: true } : {}),
-        }
-      if (
-        childStatus.settled &&
-        node.isSettled(inbox) &&
-        !node.projector.hasPendingQuestion() &&
-        !isWaitingOnUser?.()
-      ) {
-        if (drainAcp) await drainAcp()
-        if (
-          signal?.aborted ||
-          checkedVersion !== foldVersion ||
-          isWaitingOnUser?.() ||
-          isWakeupQuestionDeclined?.()
-        )
-          continue
-        resolveLiveTools([])
-        if (activeChildIds.length > 0) {
-          const latestInbox = adjustInboxForEpoch(
-            await readInboxState(root, nativeId),
-            runtimeEpoch,
-            stream.postEpochSignatures,
-          )
-          if (node.hasUnprocessedMessages(latestInbox)) continue
-        }
-        if (checkedVersion !== foldVersion) continue
-        return finish('completed')
-      }
-      // Background tasks, live children and user approvals may run indefinitely; woken-turn tools and
-      // post-wakeup/post-tool LLM generation get a bounded longer window (wokenStallTimeoutMs) before stalling.
-      const tracking =
-        node.projector.hasBackground() ||
-        !childStatus.settled ||
-        isWaitingOnUser?.() === true
-      const idleLimitMs = node.isWokenWorking()
-        ? wokenStallTimeoutMs
-        : stallTimeoutMs
-      const idleExpired =
-        !tracking &&
-        !node.retryPending() &&
-        Date.now() - lastActivity >= idleLimitMs
-      if (!tracking && (!node.projector.hasPendingQuestion() || idleExpired)) {
-        const hidden = await pollHiddenError(checkedVersion, idleExpired)
-        if (hidden === STALE) continue
-        if (hidden) return finish('failed', hidden)
-      }
-      if (tracking || node.retryPending()) lastActivity = Date.now()
-      else if (idleExpired) return stall(idleLimitMs)
-      await stream.wait(revision, signal)
+      recStep(step)
+      if (!dedupe.fresh(row)) continue
+      const ts = tsOf(row)
+      for (const it of items)
+        if (it.type === 'compaction') emitCp(row, it)
+        else if (it.type === 'tool_call')
+          emitTool(it, ts, row.type === 'SYSTEM_MESSAGE')
+        else if (it.type === 'error') onItem(it, ts)
     }
-  } finally {
-    if (ownsObservation) await stream.dispose()
+    usageObs.observe({ ...r, rows: elig })
+    if (aborted(o.signal)) return finish('canceled')
+    if (r.snapshotStepIndices)
+      recStep(Math.max(-1, ...r.snapshotStepIndices), true)
+    if (declined()) return finish('canceled')
+
+    const err = node.failure(retryMs)
+    if (err) {
+      const to = node.retryPending()
+      const h = to ? await o.readHiddenError?.() : undefined
+      return finish('failed', h ?? err, !h && to)
+    }
+    node.settleAbortedDenial(o.deniedToolCallIds)
+    while (o.takeQuestionAnswer) {
+      const q = node.consumePendingQuestion(answerFor)
+      if (!q) break
+      if (node.wokeUp) (node.markQuestionAnswered(), (lastAct = Date.now()))
+      else {
+        const { tool, answer: a } = q
+        const st = a.declined ? 'canceled' : 'completed'
+        emitTool(node.completePendingQuestion(tool, a.answerText, st))
+        node.questionSettled = true
+      }
+    }
+    const cs = await evalKids(node, ib, subs, { root, retryMs, epoch: ep })
+    if (cs.error) return finish('failed', cs.error, cs.stalled)
+    const done =
+      cs.settled &&
+      node.isSettled(ib) &&
+      !node.hasPendingQuestion() &&
+      !waitUser()
+    if (done) {
+      await o.drainAcp?.()
+      if (o.signal?.aborted || waitUser() || declined()) continue
+      const lat = cs.hasKids
+        ? adjustInbox(await io.readInboxState(root, nativeId), ep)
+        : undefined
+      if (lat && node.hasUnprocessedMessages(lat)) continue
+      return finish('completed')
+    }
+    const now = Date.now()
+    if (now - lastTick > pollMs + 10_000) lastAct = now
+    lastTick = now
+    const track = node.hasBackground() || !cs.settled || waitUser()
+    const lim = node.isWokenWorking() ? wStallMs : stallMs
+    const exp = !track && !node.retryPending() && now - lastAct >= lim
+    const chkHide =
+      o.readHiddenError &&
+      !track &&
+      (!node.hasPendingQuestion() || exp) &&
+      (exp || now - lastHidden >= 1000)
+    if (chkHide) {
+      lastHidden = now
+      const h = await o.readHiddenError!()
+      if (h) {
+        const latest = await io
+          .readLastStepIndex(root, nativeId)
+          .catch(() => -1)
+        if (latest > lastStep) continue
+        return finish('failed', h)
+      }
+    }
+    if (track || node.retryPending()) lastAct = now
+    else if (exp) return stall(lim)
+    await sleepAbortable(pollMs, o.signal)
   }
 }
 
 export type BrainWatchHandle = (() => void) & {
-  /** Drain rows written so far, then end the active child turn as canceled. */
   cancel: () => Promise<void>
-  /** Poll once immediately so terminal child states are observed before sibling cleanup. */
+  resume: () => void
   flush: () => Promise<void>
-  /** Immediately mark the child turn canceled and stop polling without awaiting drain. */
   forceCancel: () => void
   isRunning: () => boolean
-  /** Stopped or canceled: no further rows are read. */
   isStopped: () => boolean
-  /** Stopped, or canceling and draining its last rows. */
-  isStopping: () => boolean
-  /** Where a replacement watcher for the same child session should resume. */
-  resumePoint: () => { afterStep: number; turnSeq: number }
   ready: Promise<void>
 }
 
-/** Tail complete JSONL records; the returned handle stops future emissions or cancels an active child turn. */
-// shortcut: JSONL is polled every second; use filesystem notifications if many simultaneous child sessions make polling costly.
+const START_TYPES = new Set(
+  'USER_INPUT SYSTEM_MESSAGE PLANNER_RESPONSE'.split(' '),
+)
+
 export function watchBrain(
   root: string,
   nativeId: string,
   sessionId: string,
   emit: (event: ProviderEvent) => void,
-  pollIntervalMs = 1000,
-  isParentTurnActive?: () => boolean,
-  /** Resume an existing child session: earlier steps are only projected, and turn IDs continue. */
-  resume?: { afterStep: number; turnSeq: number },
-  onSubagents?: (subagents: readonly SubagentRecord[]) => void,
-  retryTimeoutMs = RETRY_IDLE_TIMEOUT_MS,
-  mcpServerNames: readonly string[] = [],
-  reader?: TranscriptReader,
+  pollMs = 1000,
+  isParentActive?: () => boolean,
+  onSubagents?: (subs: readonly Sub[]) => void,
+  retryMs = io.RETRY_IDLE_TIMEOUT_MS,
+  mcpNames: readonly string[] = [],
+  reader?: io.TranscriptReader,
 ): BrainWatchHandle {
-  if (!sessionIdPattern.test(nativeId))
+  if (!c.sessionIdPattern.test(nativeId))
     throw new Error('Invalid Brain session ID')
-  const timeline = new Timeline(sessionId, mcpServerNames)
+  const timeline = new mp.Timeline(sessionId, mcpNames)
   const node = new BrainNode(nativeId, sessionId, {
-    mcpServerNames,
-    turnFloor: resume?.afterStep ?? -1,
+    mcpServerNames: mcpNames,
     reader,
   })
+  const dedupe = new io.StepDedupe()
   let stopped = false
   let inflight: Promise<void> | undefined
   let cancelling: Promise<void> | undefined
   let warned = false
-  let running = !resume
-  let turnStartedEmitted = Boolean(resume)
-  let turnSeq = resume?.turnSeq ?? 1
-  let turnId = `${sessionId}:turn:${turnSeq}`
-  let lastStepIndex = resume?.afterStep ?? -1
-  const boundaryCache: TurnBoundaryCache = new Map()
-  const dedupe = new StepDedupe()
-  const childUsage = new ModelUsageObserver(
-    resume?.afterStep ?? -1,
-    (usage) => {
-      if (stopped) return false
-      const { contextWindowUsedTokens } = promptUsage(null, { lastStep: usage })
-      emit({
-        type: 'session.usage',
-        sessionId,
-        turnId: running ? turnId : undefined,
-        usage: { contextWindowUsedTokens },
-      })
-    },
-  )
-  function ensureTurnStarted() {
-    if (running && !turnStartedEmitted && !stopped) {
-      turnStartedEmitted = true
-      emit({
-        type: 'session.turn',
-        sessionId,
-        turnId,
-        state: 'started',
-      })
-    }
-  }
-  function finishTurn(
-    state: 'completed' | 'failed' | 'canceled',
-    error?: string,
-  ) {
-    if (!running || stopped || (cancelling && state !== 'canceled')) return
-    ensureTurnStarted()
-    running = false
-    for (const item of timeline.terminalize(state, error))
-      emit({ type: 'timeline.item', sessionId, item })
+  let running = true
+  let resumed = false
+  let started = false
+  let seq = 1
+  let lastStep = -1
+  let timer: ReturnType<typeof setInterval> | undefined
+
+  const tid = () => `${sessionId}:turn:${seq}`
+  const emitItem = (item: ProviderTimelineItem, timestamp?: string) =>
+    emit({
+      type: 'timeline.item',
+      sessionId,
+      item,
+      ...(timestamp && { timestamp }),
+    })
+  const emitTurn = (state: 'started' | TurnSt, error?: string) =>
     emit({
       type: 'session.turn',
       sessionId,
-      turnId,
+      turnId: tid(),
       state,
-      ...(state === 'failed' && error ? { error: { message: error } } : {}),
+      ...(state === 'failed' && error && { error: { message: error } }),
     })
+  const usage = new ModelUsageObserver(-1, (u) =>
+    stopped
+      ? false
+      : void emit({
+          type: 'session.usage',
+          sessionId,
+          turnId: running ? tid() : undefined,
+          usage: { contextWindowUsedTokens: mp.stepContextTokens(u) },
+        }),
+  )
+  const startTurn = () => {
+    if (running && !started && !stopped) ((started = true), emitTurn('started'))
   }
-  /** One poll at a time; concurrent callers share the pass in flight. */
-  function poll(): Promise<void> {
-    if (stopped) return Promise.resolve()
-    inflight ??= pollOnce().finally(() => {
-      inflight = undefined
-    })
-    return inflight
+  const finishTurn = (state: TurnSt, error?: string) => {
+    if (!running || stopped || (cancelling && state !== 'canceled')) return
+    startTurn()
+    running = resumed = false
+    for (const item of timeline.terminalize(state, error)) emitItem(item)
+    emitTurn(state, error)
   }
+  const poll = () =>
+    stopped
+      ? Promise.resolve()
+      : (inflight ??= pollOnce().finally(() => (inflight = undefined)))
+
   async function pollOnce() {
     try {
-      const {
-        inbox,
-        subagents,
-        rows,
-        reset,
-        missing,
-        snapshotStepIndices,
-        observedAt,
-      } = await node.pollTranscript(root, {
-        onReset: () => boundaryCache.clear(),
-        onSnapshot: (steps) => dedupe.prune(steps),
+      const r = await node.pollTranscript(root, {
+        onSnapshot: (s) => dedupe.prune(s),
       })
-      onSubagents?.(subagents)
-      if (missing) {
-        if (node.retryPending()) {
-          const failure = node.failure(retryTimeoutMs)
-          if (failure) finishTurn('failed', failure)
-        } else if (isParentTurnActive && !isParentTurnActive())
+      onSubagents?.(r.subagents)
+      if (r.missing) {
+        const err = node.retryPending() ? node.failure(retryMs) : undefined
+        if (err) finishTurn('failed', err)
+        else if (!node.retryPending() && isParentActive?.() === false)
           finishTurn('completed')
         return
       }
-      // The initial spawn message names the conversation that owns this session's turns; every
-      // correlation below keys off it so the inbox filter and the transcript-row sender check agree.
-      const init = inbox.messages.find((m) =>
-        isNativeToolName(m.tool?.name ?? '', 'invoke_subagent'),
-      )
-      const parentId = init?.tool?.conversationId
-      const tagged = selectParentWakeups(inbox, parentId)
-      node.projector.observeRows(rows)
-      for (const row of rows) {
+      for (const row of r.rows) {
         if (stopped) return
-        const stepIndex = Number(row.step_index)
-        // A rewrite re-delivers earlier steps; StepDedupe.fresh hashes type/source/status/content/thinking/tool_calls/error.
-        const replayed =
-          !dedupe.fresh(row) ||
-          (resume !== undefined && stepIndex <= resume.afterStep)
-        if (Number.isInteger(stepIndex) && stepIndex > lastStepIndex)
-          lastStepIndex = stepIndex
-        const items = node.ingest(row, observedAt)
+        const s = Number(row.step_index)
+        const replayed = !dedupe.fresh(row)
+        if (Number.isInteger(s) && s > lastStep) lastStep = s
+        const items = node.ingest(row, r.observedAt)
         if (replayed) continue
         if (
           !running &&
-          !isRestartNotice(row) &&
-          (row.type === 'USER_INPUT' ||
-            row.type === 'SYSTEM_MESSAGE' ||
-            row.type === 'PLANNER_RESPONSE')
+          !io.isRestartNotice(row) &&
+          START_TYPES.has(String(row.type))
         ) {
-          if (Number.isInteger(stepIndex)) node.advanceTurnFloor(stepIndex - 1)
-          running = true
-          turnId = `${sessionId}:turn:${++turnSeq}`
-          turnStartedEmitted = true
-          emit({
-            type: 'session.turn',
-            sessionId,
-            turnId,
-            state: 'started',
-          })
-        } else if (running && items.length > 0) {
-          ensureTurnStarted()
-        }
-        const timestamp =
-          typeof row.created_at === 'string' ? row.created_at : undefined
-        for (const item of items) {
-          timeline.track(item)
-          emit({
-            type: 'timeline.item',
-            sessionId,
-            item,
-            timestamp,
-          })
-        }
+          if (Number.isInteger(s)) node.advanceTurnFloor(s - 1)
+          running = started = true
+          resumed = false
+          seq++
+          emitTurn('started')
+        } else if (running && items.length) startTurn()
+        const ts = tsOf(row)
+        for (const item of items) (timeline.track(item), emitItem(item, ts))
       }
-      childUsage.observe({ rows, reset, snapshotStepIndices })
-      const wakeupSteps = parentId ? node.wakeupStepsFrom(parentId) : []
-      const parentTurnActive = isParentTurnActive?.() !== false
-      let awaitingCrossTurnEntry = false
-      if (
-        parentId &&
-        init?.tool?.stepIndex !== undefined &&
-        tagged.length > 0
-      ) {
-        const latestWakeParentStep = tagged[tagged.length - 1].tool.stepIndex
-        const resolved = await readTurnBoundaryBefore(
-          root,
-          parentId,
-          latestWakeParentStep,
-          boundaryCache,
-        )
-        if (!resolved.ready) {
-          awaitingCrossTurnEntry = parentTurnActive
-        } else {
-          const turn = resolveReWokenTurn(
-            tagged,
-            wakeupSteps,
-            resolved.boundary,
-            init.tool.stepIndex,
-          )
-          if (turn.status === 're-woken')
-            node.advanceTurnFloor(turn.startStep - 1)
-          else
-            awaitingCrossTurnEntry =
-              turn.status === 'awaiting-row' &&
-              parentTurnActive &&
-              tagged.length > wakeupSteps.length
+      usage.observe(r)
+      const init = spawnTool(r.inbox)
+      const pid = init?.conversationId
+      const tag = selectWakeups(r.inbox, pid)
+      const wSteps = pid ? node.wakeupStepsFrom(pid) : []
+      const pActive = isParentActive?.() !== false
+      if (pid && init?.stepIndex !== undefined && tag.length) {
+        const step = tag.at(-1)!.tool.stepIndex
+        const res = await readTurnBoundaryBefore(root, pid, step)
+        if (!res.ready && pActive) return
+        if (res.ready) {
+          const st = reWokenStep(tag, wSteps, res.boundary, init.stepIndex)
+          if (st >= 0) node.advanceTurnFloor(st - 1)
+          else if (st === -1 && pActive && tag.length > wSteps.length) return
         }
       }
-      if (awaitingCrossTurnEntry) return
-      const childMinStep = node.currentTurnFloor()
-      const activeChildIds = activeChildIdsForTurn(
-        subagents,
-        node.projector,
-        childMinStep,
-      )
-      const childStatus = await settleChildren({
-        root,
-        parentNode: node,
-        parentInbox: inbox,
-        activeChildIds,
-        parentSubagents: subagents,
-        parentMinStepIndex: childMinStep,
-        retryTimeoutMs,
-      })
-      if (childStatus.error) finishTurn('failed', childStatus.error)
-      const hasPendingParentWakeup =
-        tagged.length > wakeupSteps.length && isParentTurnActive?.() !== false
-      if (
-        running &&
-        (node.retryPending() ||
-          (!hasPendingParentWakeup && !node.hasUnprocessedMessages(inbox)))
-      ) {
-        const failure = node.failure(retryTimeoutMs)
-        if (failure) {
-          finishTurn('failed', failure)
-        } else if (childStatus.settled && node.isSettled(inbox)) {
-          const latestInbox =
-            activeChildIds.length > 0
-              ? await readInboxState(root, nativeId)
-              : inbox
-          if (!node.hasUnprocessedMessages(latestInbox)) finishTurn('completed')
+      const cs = await evalKids(node, r.inbox, r.subagents, { root, retryMs })
+      if (cs.error) finishTurn('failed', cs.error)
+      const waitTag = tag.length > wSteps.length && pActive
+      const canFinish =
+        node.retryPending() ||
+        (!waitTag && !node.hasUnprocessedMessages(r.inbox))
+      if (running && canFinish) {
+        const err = node.failure(retryMs)
+        if (err) finishTurn('failed', err)
+        else if (cs.settled && node.isSettled(r.inbox)) {
+          const lat = cs.hasKids
+            ? await io.readInboxState(root, nativeId)
+            : r.inbox
+          if (!node.hasUnprocessedMessages(lat)) finishTurn('completed')
         }
       }
-    } catch (error) {
-      if (!warned && !stopped) {
-        warned = true
-        emit({
-          type: 'timeline.item',
-          sessionId,
-          item: {
-            type: 'error',
-            id: `${sessionId}:brain-error`,
-            message: `Cannot read child transcript: ${formatErrorMessage(error)}`,
-          },
-        })
-      }
+    } catch (e) {
+      if (warned || stopped) return
+      warned = true
+      const message = `Cannot read child transcript: ${c.formatErrorMessage(e)}`
+      emitItem({ type: 'error', id: `${sessionId}:brain-error`, message })
     }
   }
-  const timer = setInterval(() => {
-    void poll()
-  }, pollIntervalMs)
-  timer.unref()
-  const ready = poll()
-  return Object.assign(
-    () => {
-      stopped = true
-      clearInterval(timer)
+
+  const startTimer = () => {
+    clearInterval(timer)
+    timer = setInterval(() => void poll(), pollMs).unref()
+  }
+  const stopNow = (cancel?: boolean) => {
+    if (stopped) return
+    clearInterval(timer)
+    if (cancel) finishTurn('canceled')
+    resumed = false
+    stopped = true
+  }
+  const drain = async (forFlush?: boolean) => {
+    await inflight?.catch(() => undefined)
+    if (!forFlush || (!stopped && !cancelling))
+      await poll().catch(() => undefined)
+  }
+  const ready = (startTimer(), poll())
+  return Object.assign(() => stopNow(), {
+    ready,
+    isRunning: () => (running || resumed) && !stopped,
+    isStopped: () => stopped,
+    resume() {
+      if (!stopped) return
+      stopped = running = started = false
+      cancelling = undefined
+      resumed = true
+      node.advanceTurnFloor(lastStep)
+      startTimer()
+      void poll()
     },
-    {
-      ready,
-      isRunning() {
-        return running && !stopped
-      },
-      isStopped() {
-        return stopped
-      },
-      isStopping() {
-        return stopped || cancelling !== undefined
-      },
-      resumePoint() {
-        return { afterStep: lastStepIndex, turnSeq }
-      },
-      async flush() {
-        if (stopped || cancelling) return
-        await inflight?.catch(() => undefined)
-        if (stopped || cancelling) return
-        await poll().catch(() => undefined)
-      },
-      cancel() {
-        if (stopped) return Promise.resolve()
-        clearInterval(timer)
-        // Read what the child wrote before it was killed so its timeline is complete.
-        cancelling ??= (async () => {
-          await inflight?.catch(() => undefined)
-          await poll().catch(() => undefined)
-          finishTurn('canceled')
-          stopped = true
-        })()
-        return cancelling
-      },
-      forceCancel() {
-        if (stopped) return
-        clearInterval(timer)
-        finishTurn('canceled')
-        stopped = true
-      },
-    },
-  )
+    flush: () => (stopped || cancelling ? Promise.resolve() : drain(true)),
+    cancel: () =>
+      stopped
+        ? Promise.resolve()
+        : (clearInterval(timer),
+          (cancelling ??= drain().then(() => stopNow(true)))),
+    forceCancel: () => stopNow(true),
+  })
 }

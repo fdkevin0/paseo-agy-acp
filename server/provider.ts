@@ -1,63 +1,24 @@
-import {
-  negotiateProviderCapabilities,
-  requireProviderCapabilities,
-  PROVIDER_PROTOCOL_VERSION,
-  ProviderInputSchema,
-} from '@getpaseo/plugin/server/provider'
-import type {
-  ProviderCatalog,
-  ProviderLaunch,
-  ProviderRegistration,
-  ProviderConnection,
-  ProviderEvent,
-  ProviderInput,
-} from '@getpaseo/plugin/server/provider'
-import {
-  dataDirectory,
-  inspectInstallation,
-  providerStatus,
-  removeSessionArtifacts,
-  resolveCatalogCacheKey,
-  resolveSpawnCwd,
-} from './preflight.ts'
+import * as P from '@getpaseo/plugin/server/provider'
+import { formatErrorMessage, record, setBounded, str } from './common.ts'
 import { configState } from './mapping.ts'
-import {
-  formatErrorMessage,
-  record,
-  sessionIdPattern,
-  setBounded,
-} from './common.ts'
-import {
-  closeDisposableSession,
-  hasSkipPermissionsFlag,
-  raceAbort,
-  SharedControlRuntime,
-  StandbyRuntimePool,
-} from './runtime.ts'
-import { AgyUsageSource } from './usage.ts'
+import * as pf from './preflight.ts'
+import * as rt from './runtime.ts'
 import { ReportedRequestError, SessionManager } from './session.ts'
+import { AgyUsageSource } from './usage.ts'
 
-const CATALOG_CACHE_LIMIT = 100
-
-const supported = [
-  'prompt.message',
-  'prompt.command',
-  'prompt.image',
-  'session.configure',
-  'session.launch_wrap',
-  'session.list',
-  'session.persistence',
-  'session.can_stop_runtime',
-  'permission',
-  'permission.tool_policy',
-  'request.cancel',
-  'session.subsession',
-] as const
+const supported =
+  'prompt.message prompt.command prompt.image session.configure session.launch_wrap session.list session.persistence session.can_stop_runtime permission permission.tool_policy request.cancel session.subsession'.split(
+    ' ',
+  ) as Parameters<typeof P.negotiateProviderCapabilities>[1]
+const CANCELED = 'Request canceled'
+const CLOSED = 'Provider connection is closed'
+const NOOP = () => {}
+type Cat = { p: Promise<P.ProviderCatalog>; ac: AbortController; n: number }
 
 /** Register the direct ACP provider and own every runtime for its connection. */
 export function createProvider(
   usage = new AgyUsageSource(),
-): ProviderRegistration {
+): P.ProviderRegistration {
   return {
     id: 'agy',
     label: 'Antigravity (ACP)',
@@ -69,322 +30,208 @@ export function createProvider(
     docsUrl: 'https://github.com/fdkevin0/paseo-agy-acp#readme',
     installation: {
       installUrl: 'https://antigravity.google/docs/getting-started?tab=cli',
-      inspect: inspectInstallation,
+      inspect: pf.inspectInstallation,
     },
-    status: ({ launch }) => providerStatus(launch),
-    async getCatalogCacheKey({ launch }) {
-      return resolveCatalogCacheKey(launch)
-    },
-    async connect(connection): Promise<ProviderConnection> {
-      if (!connection.versions.includes(PROVIDER_PROTOCOL_VERSION))
-        throw new Error(
-          `Provider protocol version ${PROVIDER_PROTOCOL_VERSION} required`,
-        )
-      const capabilities = negotiateProviderCapabilities(
-        connection.capabilities,
-        supported,
-      )
-      const listeners = new Set<(event: ProviderEvent) => void>()
-      const emit = (event: ProviderEvent) => {
-        for (const listener of listeners) listener(event)
-      }
-      const standbyPool = new StandbyRuntimePool({
-        launch: connection.launch,
-      })
-      const manager = new SessionManager({
-        launch: connection.launch,
-        usage,
-        capabilities,
-        emit,
-        standby: standbyPool,
-      })
-      const controlRuntime = new SharedControlRuntime({
-        launch: connection.launch,
-      })
-      const pending = new Set<Promise<void>>()
-      const pendingCatalogs = new Map<
-        string,
-        {
-          promise: Promise<ProviderCatalog>
-          controller: AbortController
-          waiters: number
-        }
-      >()
-      const inFlightRequests = new Map<string, AbortController>()
-      let closed = false
-      const warmStandby = (cwd: string) => {
-        if (!closed && !hasSkipPermissionsFlag(connection.launch)) {
-          standbyPool.warm(connection.launch, cwd, {})
-        }
-      }
-      async function handle(input: ProviderInput) {
-        if (input.type === 'catalog') {
-          const requestController = new AbortController()
-          inFlightRequests.set(input.requestId, requestController)
-          try {
-            const cwd = await resolveSpawnCwd(input.cwd, connection.launch, {
-              allowMissingCwd: true,
-            })
-            if (requestController.signal.aborted) return
-            let entry = pendingCatalogs.get(cwd)
-            if (!entry) {
-              const controller = new AbortController()
-              const pendingCatalog = probeCatalog(
-                controlRuntime,
-                connection.launch,
-                cwd,
-                usage,
-                controller.signal,
-              )
-              entry = { promise: pendingCatalog, controller, waiters: 0 }
-              setBounded(pendingCatalogs, cwd, entry, CATALOG_CACHE_LIMIT)
-              const clear = () => {
-                if (pendingCatalogs.get(cwd)?.promise === pendingCatalog)
-                  pendingCatalogs.delete(cwd)
-              }
-              void pendingCatalog.then(clear, clear)
-            }
-            const activeEntry = entry
-            activeEntry.waiters++
-            let released = false
-            const releaseWaiter = (canceled: boolean) => {
-              if (released) return
-              released = true
-              activeEntry.waiters--
-              if (canceled && activeEntry.waiters <= 0) {
-                activeEntry.controller.abort(new Error('Request canceled'))
-              }
-            }
-            const onCancel = () => releaseWaiter(true)
-            requestController.signal.addEventListener('abort', onCancel, {
-              once: true,
-            })
-            let resolvedCatalog: ProviderCatalog
-            try {
-              resolvedCatalog = await raceAbort(
-                activeEntry.promise,
-                requestController.signal,
-                'Request canceled',
-              )
-            } finally {
-              requestController.signal.removeEventListener('abort', onCancel)
-              releaseWaiter(requestController.signal.aborted)
-            }
-            if (requestController.signal.aborted) return
-            warmStandby(cwd)
-            emit({
-              type: 'catalog',
-              requestId: input.requestId,
-              catalog: resolvedCatalog,
-            })
-          } finally {
-            if (inFlightRequests.get(input.requestId) === requestController)
-              inFlightRequests.delete(input.requestId)
-          }
-        } else if (input.type === 'sessions') {
-          const requestController = new AbortController()
-          inFlightRequests.set(input.requestId, requestController)
-          try {
-            await listSessions(
-              controlRuntime,
-              connection.launch,
-              input,
-              emit,
-              warmStandby,
-              requestController.signal,
-            )
-          } finally {
-            if (inFlightRequests.get(input.requestId) === requestController)
-              inFlightRequests.delete(input.requestId)
-          }
-        } else await manager.handle(input)
-      }
-      return {
-        version: PROVIDER_PROTOCOL_VERSION,
-        capabilities,
-        onEvent(listener) {
-          listeners.add(listener)
-          return () => {
-            listeners.delete(listener)
-          }
-        },
-        async send(input) {
-          if (closed) throw new Error('Provider connection is closed')
-          input = ProviderInputSchema.parse(input)
-          requireProviderCapabilities(capabilities, input)
-          if (input.type === 'session.permission') {
-            const task = handle(input)
-            const tracked = task.then(
-              () => undefined,
-              () => undefined,
-            )
-            pending.add(tracked)
-            void tracked.finally(() => pending.delete(tracked))
-            return task
-          }
-          if (input.type === 'request.cancel') {
-            inFlightRequests
-              .get(input.requestId)
-              ?.abort(new Error('Request canceled'))
-            return
-          }
-          const task = handle(input).catch((error) => {
-            if (error instanceof ReportedRequestError) return
-            if (
-              'requestId' in input &&
-              error instanceof Error &&
-              error.message === 'Request canceled'
-            )
-              return
-            const message = formatErrorMessage(error)
-            if ('requestId' in input)
-              emit({
-                type: 'request.failed',
-                requestId: input.requestId,
-                error: { message },
-              })
-            else if (input.type === 'session.prompt')
-              emit({
-                type: 'session.prompt_result',
-                sessionId: input.sessionId,
-                clientMessageId: input.prompt.clientMessageId,
-                result: { type: 'failed', error: { message } },
-              })
-          })
-          pending.add(task)
-          void task.finally(() => pending.delete(task))
-        },
-        async close() {
-          closed = true
-          await Promise.all([
-            manager.close(),
-            controlRuntime.close(),
-            standbyPool.close(),
-          ])
-          await Promise.all([...pending])
-          listeners.clear()
-        },
-      }
-    },
+    status: ({ launch }) => pf.providerStatus(launch),
+    getCatalogCacheKey: ({ launch }) => pf.resolveCatalogCacheKey(launch),
+    connect: (conn) => connectProvider(conn, usage),
   }
 }
 
-async function probeCatalog(
-  controlRuntime: SharedControlRuntime,
-  launch: ProviderLaunch | undefined,
-  cwd: string,
+async function connectProvider(
+  conn: Parameters<P.ProviderRegistration['connect']>[0],
   usage: AgyUsageSource,
-  signal?: AbortSignal,
-): Promise<ProviderCatalog> {
-  return controlRuntime.run(
-    cwd,
-    async (lease) => {
-      const { transport } = lease
-      let nativeId = ''
-      try {
-        const response = await transport.request(
-          transport.rpc.newSession({ cwd, mcpServers: [] }),
-        )
-        nativeId = response.sessionId
-        const dir = usage.remember(launch, {}, cwd)
-        if (transport.tier?.name) usage.rememberTier(dir, transport.tier.name)
-        const config = configState({
-          ...response,
-          models: transport.models,
-        })
-        return {
-          models: config.models,
-          modes: config.modes,
-          thinkingOptions: config.thinkingOptions,
-          defaultModel: config.model,
-          defaultMode: config.mode,
-          defaultThinkingOption: config.thinkingOption,
-        }
-      } finally {
-        if (nativeId) {
-          const closeOk = await closeDisposableSession(transport, nativeId)
-          let canCleanup = closeOk
-          if (!closeOk || !lease.reusable) {
-            canCleanup = await lease.retire().then(
-              () => true,
-              () => false,
-            )
-          }
-          if (canCleanup && sessionIdPattern.test(nativeId)) {
-            await removeSessionArtifacts(
-              dataDirectory(launch, {}, cwd),
-              nativeId,
-            ).catch(() => undefined)
-          }
-        }
-      }
-    },
-    { serialize: true, signal },
-  )
-}
+): Promise<P.ProviderConnection> {
+  if (!conn.versions.includes(P.PROVIDER_PROTOCOL_VERSION))
+    throw new Error(
+      `Provider protocol version ${P.PROVIDER_PROTOCOL_VERSION} required`,
+    )
+  const { launch } = conn
+  const caps = P.negotiateProviderCapabilities(conn.capabilities, supported)
+  const listeners = new Set<(e: P.ProviderEvent) => void>()
+  const emit = (e: P.ProviderEvent) => listeners.forEach((l) => l(e))
+  const manager = new SessionManager({
+    launch,
+    usage,
+    capabilities: caps,
+    emit,
+  })
+  const tracker = new rt.TransportTracker()
+  const pending = new Set<Promise<unknown>>()
+  const catalogs = new Map<string, Cat>()
+  const inFlight = new Map<string, AbortController>()
+  let closed = false
+  const runCtrl = <T>(
+    cwd: string,
+    fn: (t: rt.ControlTransport) => Promise<T>,
+    signal: AbortSignal,
+  ) => rt.runControlTransport(launch, cwd, fn, { tracker, signal })
 
-async function listSessions(
-  controlRuntime: SharedControlRuntime,
-  launch: ProviderLaunch | undefined,
-  input: Extract<ProviderInput, { type: 'sessions' }>,
-  emit: (event: ProviderEvent) => void,
-  onReady: (spawnCwd: string) => void,
-  signal?: AbortSignal,
-) {
-  const spawnCwd = await resolveSpawnCwd(input.cwd, launch, {
-    allowMissingCwd: true,
-  })
-  const sessions = await controlRuntime.run(
-    spawnCwd,
-    async ({ transport }) => {
-      const results = []
-      let cursor: string | undefined
-      const cursors = new Set<string>()
-      do {
-        const response = await transport.request(
-          transport.rpc.listSessions({ cwd: input.cwd, cursor }),
-        )
-        results.push(
-          ...response.sessions
-            .filter(
-              (s) =>
-                !input.query ||
-                `${s.title ?? ''} ${s.sessionId}`
-                  .toLowerCase()
-                  .includes(input.query.toLowerCase()),
-            )
-            .map((s) => {
-              const meta = record(s._meta)
-              const description = [
-                meta.description,
-                meta.lastPromptPreview,
-              ].find((v): v is string => typeof v === 'string' && v.length > 0)
-              return {
-                persistence: {
-                  version: 1,
-                  data: { sessionId: s.sessionId },
-                },
-                cwd: s.cwd,
-                title: s.title ?? undefined,
-                ...(description ? { description } : {}),
-                updatedAt: s.updatedAt ?? undefined,
-              }
-            }),
-        )
-        cursor = response.nextCursor ?? undefined
-        if (cursor && cursors.has(cursor))
-          throw new Error('Repeated ACP session list cursor')
-        if (cursor) cursors.add(cursor)
-      } while (cursor && results.length < (input.limit ?? 100))
-      return results.slice(0, input.limit ?? 100)
+  async function probe(
+    cwd: string,
+    s: AbortSignal,
+  ): Promise<P.ProviderCatalog> {
+    let id = '',
+      dir = ''
+    try {
+      return await runCtrl(
+        cwd,
+        async (t) => {
+          const res = await t.request(t.rpc.newSession({ cwd, mcpServers: [] }))
+          id = res.sessionId
+          dir = usage.remember(launch, {}, cwd)
+          if (t.tier?.name) usage.rememberTier(dir, t.tier.name)
+          const c = configState({ ...res, models: t.models })
+          await rt.closeDisposableSession(t, id)
+          return {
+            models: c.models,
+            modes: c.modes,
+            thinkingOptions: c.thinkingOptions,
+            defaultModel: c.model,
+            defaultMode: c.mode,
+            defaultThinkingOption: c.thinkingOption,
+          }
+        },
+        s,
+      )
+    } finally {
+      if (id)
+        await pf
+          .removeSessionArtifacts(dir || pf.dataDirectory(launch, {}, cwd), id)
+          .catch(NOOP)
+    }
+  }
+  async function loadCatalog(cwd: string, s: AbortSignal) {
+    let e = catalogs.get(cwd)
+    if (!e) {
+      const ac = new AbortController(),
+        p = probe(cwd, ac.signal)
+      setBounded(catalogs, cwd, (e = { p, ac, n: 0 }), 100)
+      const clear = () => catalogs.get(cwd)?.p === p && catalogs.delete(cwd)
+      void p.then(clear, clear)
+    }
+    e.n++
+    const onAbort = () => {
+      if (--e.n > 0) return
+      if (catalogs.get(cwd) === e) catalogs.delete(cwd)
+      e.ac.abort(new Error(CANCELED))
+    }
+    s.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await rt.raceAbort(e.p, s, CANCELED)
+    } finally {
+      s.removeEventListener('abort', onAbort)
+      if (!s.aborted) e.n--
+    }
+  }
+  const listSessions = (
+    cwd: string,
+    req: Extract<P.ProviderInput, { type: 'sessions' }>,
+    s: AbortSignal,
+  ) =>
+    runCtrl(
+      cwd,
+      async (t) => {
+        const out = [],
+          seen = new Set<string>()
+        const q = req.query?.toLowerCase(),
+          limit = req.limit ?? 100
+        let cursor: string | undefined
+        do {
+          const res = await t.request(
+            t.rpc.listSessions({ cwd: req.cwd, cursor }),
+          )
+          for (const r of res.sessions) {
+            const sid = r.sessionId
+            if (q && !`${r.title ?? ''} ${sid}`.toLowerCase().includes(q))
+              continue
+            const m = record(r._meta)
+            const desc = str(m.description) || str(m.lastPromptPreview)
+            out.push({
+              persistence: { version: 1 as const, data: { sessionId: sid } },
+              cwd: r.cwd,
+              title: r.title ?? undefined,
+              ...(desc ? { description: desc } : {}),
+              updatedAt: r.updatedAt ?? undefined,
+            })
+          }
+          if ((cursor = res.nextCursor ?? undefined)) {
+            if (seen.has(cursor))
+              throw new Error('Repeated ACP session list cursor')
+            seen.add(cursor)
+          }
+        } while (cursor && out.length < limit)
+        return out.slice(0, limit)
+      },
+      s,
+    )
+  async function handle(req: P.ProviderInput) {
+    if (req.type !== 'catalog' && req.type !== 'sessions')
+      return manager.handle(req)
+    const ac = new AbortController(),
+      { signal } = ac
+    inFlight.set(req.requestId, ac)
+    try {
+      const cwd = await pf.resolveSpawnCwd(req.cwd, launch, {
+        allowMissingCwd: true,
+      })
+      if (signal.aborted) return
+      if (req.type === 'catalog') {
+        const catalog = await loadCatalog(cwd, signal)
+        if (!signal.aborted)
+          emit({ type: 'catalog', requestId: req.requestId, catalog })
+      } else {
+        const sessions = await listSessions(cwd, req, signal)
+        if (!signal.aborted)
+          emit({ type: 'sessions', requestId: req.requestId, sessions })
+      }
+    } catch (err) {
+      if (signal.aborted && err instanceof Error && err.message === CANCELED)
+        return
+      throw err
+    } finally {
+      if (inFlight.get(req.requestId) === ac) inFlight.delete(req.requestId)
+    }
+  }
+  const onError = (req: P.ProviderInput, err: unknown) => {
+    if (err instanceof ReportedRequestError) return
+    const error = { message: formatErrorMessage(err) }
+    if ('requestId' in req)
+      emit({ type: 'request.failed', requestId: req.requestId, error })
+    else if (req.type === 'session.prompt')
+      emit({
+        type: 'session.prompt_result',
+        sessionId: req.sessionId,
+        clientMessageId: req.prompt.clientMessageId,
+        result: { type: 'failed', error },
+      })
+  }
+  const track = <T>(p: Promise<T>) => {
+    const d = p.catch(NOOP)
+    return (pending.add(d), void d.then(() => pending.delete(d)), p)
+  }
+  return {
+    version: P.PROVIDER_PROTOCOL_VERSION,
+    capabilities: caps,
+    onEvent(l) {
+      listeners.add(l)
+      return () => void listeners.delete(l)
     },
-    { signal },
-  )
-  if (signal?.aborted) return
-  onReady(spawnCwd)
-  emit({
-    type: 'sessions',
-    requestId: input.requestId,
-    sessions,
-  })
+    async send(req) {
+      if (closed) throw new Error(CLOSED)
+      req = P.ProviderInputSchema.parse(req)
+      P.requireProviderCapabilities(caps, req)
+      if (req.type === 'request.cancel')
+        return void inFlight.get(req.requestId)?.abort(new Error(CANCELED))
+      if (req.type === 'session.permission') return track(handle(req))
+      void track(handle(req).catch((err) => onError(req, err)))
+    },
+    async close() {
+      closed = true
+      for (const ac of inFlight.values()) ac.abort(new Error(CLOSED))
+      await Promise.all([manager.close(), tracker.closeAll()])
+      await Promise.all([...pending])
+      listeners.clear()
+    },
+  }
 }
