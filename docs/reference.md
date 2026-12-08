@@ -15,25 +15,24 @@ Plugin `agy-acp` registers provider `agy` (default command: `agy acp`). Paseo re
 
 Flag-like values (starting with `-` without `=`) are ignored so misplaced flags never become directory paths. Other vendor directory flags are not interpreted. See [subscription quota](#subscription-quota) for print-mode directory restrictions.
 
-### Availability and runtime pooling
+### Availability and control probes
 
 - **Minimum version & inspection:** Availability checks run `<command> --version` (5 s timeout) and require a stable version `>= 1.5.16` (pre-releases like `1.5.16-*` are rejected). Every ACP runtime also validates `agentInfo.version` during `initialize`. Settings inspection reports installed version via `installation.inspect`, and `status()` appends an SSH sign-in note when `SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY` is set.
-- **Caching:** Catalog discovery uses `catalogRefresh: 'on_demand'` (cached on disk across restarts instead of background polling). Successful availability probes coalesce and cache for 60 s per resolved launch and executable fingerprint (realpath, device, inode, size, mtime). Replacing, downgrading, or removing the binary invalidates cached status and pooled runtimes immediately. Cache keys use SHA-256 hashes (no plain-text env values).
-- **Pooling & cancellation:** Cwd-independent launches reuse one 5-minute idle-reaped control runtime for catalog and session-list probes (sharing in-flight catalog probes per `cwd` and honoring `request.cancel` to abort/retire hung probes without killing sibling in-flight callers), and warm up to 4 isolated standby runtimes for non-Full-Access interactive opens and relaunches. Relative executable paths, relative `--gemini-dir` paths, `--dangerously-skip-permissions`, and `session.launch_wrap` (`config.wrap`) opt out of pooling.
+- **Caching:** Catalog discovery uses `catalogRefresh: 'on_demand'` (cached on disk across restarts instead of background polling). Successful availability probes coalesce and cache for 60 s per resolved launch and executable fingerprint (realpath, device, inode, size, mtime). Replacing, downgrading, or removing the binary invalidates cached status immediately. Cache keys use SHA-256 hashes (no plain-text env values).
+- **Control probes & cancellation:** Catalog and session-list probes run in short-lived `agy acp` processes, sharing in-flight catalog probes per `cwd` and honoring `request.cancel` (aborting a shared catalog probe only when all waiting callers cancel). Each interactive session owns a dedicated `agy acp` process.
 - **Missing `cwd`:** Catalog and session-list probes fall back to resolved `HOME` when cwd-independent; otherwise they fail with `Working directory does not exist`.
 
 ### Temporary session cleanup
 
 Catalog probes and unprompted new sessions close via `session/close` and remove only their own validated UUID artifacts under the data directory:
 
-| Artifact under data directory                 | Cleanup                                                          |
-| --------------------------------------------- | ---------------------------------------------------------------- |
-| `conversations/<id>.db`, `.db-wal`, `.db-shm` | Removed after native close (and process stop when not recycled). |
-| `brain/<id>/`                                 | Removed after native close (and process stop when not recycled). |
-| Shared summary DBs & other sessions           | Retained.                                                        |
+| Artifact under data directory                 | Cleanup                                      |
+| --------------------------------------------- | -------------------------------------------- |
+| `conversations/<id>.db`, `.db-wal`, `.db-shm` | Removed after native close and process stop. |
+| `brain/<id>/`                                 | Removed after native close and process stop. |
+| Shared summary DBs & other sessions           | Retained.                                    |
 
-- Healthy idle unprompted processes (cwd-independent, non-Full-Access, unwrapped, zero MCP servers) recycle into the standby pool while artifacts are deleted; all other closes stop their process first.
-- Imported and prompted conversations remain on disk, and prompted processes are never recycled. Cleanup refuses symlinks and is best-effort.
+- Closing an unprompted new session closes it via `session/close`, stops its process, and removes its temporary artifacts; imported and prompted conversations remain on disk. Cleanup refuses symlinks and is best-effort.
 
 ## Models, modes, thinking and commands
 

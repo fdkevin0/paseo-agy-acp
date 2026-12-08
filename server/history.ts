@@ -1,409 +1,224 @@
-import { type InboxState, type SubagentRecord } from './brain-io.ts'
-import {
-  BrainTranscriptProjector,
-  type NativeToolIdentitySource,
-  type ObservedToolSlot,
-} from './brain-projector.ts'
-import { record } from './common.ts'
-import { toolDetail } from './mapping.ts'
 import type { ToolCall } from '@agentclientprotocol/sdk/unstable'
 import type { ProviderTimelineItem } from '@getpaseo/plugin/server/provider'
+import { sameJson, type InboxState, type SubagentRecord } from './brain-io.ts'
+import { BrainTranscriptProjector } from './brain-projector.ts'
+import { record } from './common.ts'
+import { mergeSubagentChildId, toolDetail } from './mapping.ts'
 
 export interface HistoryEntry {
   item: ProviderTimelineItem
   timestamp?: string
   resultProvided?: boolean
-  nativeToolIdentitySource?: NativeToolIdentitySource
-  toolAnchor?: 'running' | 'terminal' | false
+  verified?: boolean
+  anchor?: boolean
 }
-
-const userRequestPattern =
+type Entries = readonly HistoryEntry[]
+type ToolItem = Extract<ProviderTimelineItem, { type: 'tool_call' }>
+const userReqRe =
   /<USER_REQUEST>\r?\n([\s\S]*)\r?\n<\/USER_REQUEST>(?:\r?\n<ADDITIONAL_METADATA>[\s\S]*<\/ADDITIONAL_METADATA>)?((?:\n\[image\])*)\s*$/
-
-function normalizeUserText(text: string): string {
-  const match = text.match(userRequestPattern)
-  if (!match) return text
-  return [match[1], match[2].replace(/^\n/, '')].filter(Boolean).join('\n')
+const normUser = (t: string) => {
+  const m = t.match(userReqRe)
+  return m ? [m[1], m[2].replace(/^\n/, '')].filter(Boolean).join('\n') : t
 }
+const UNLOCATED =
+  'History contains a context compaction whose exact position is unknown.'
 
-function stableJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`
-}
-
-/** Align Brain transcript tool calls with ACP replay tool call IDs and verify matching inputs. */
 export function alignReplayTools(
   rows: readonly Record<string, unknown>[],
-  stepCallIds: ReadonlyMap<number, string>,
-  subagents: readonly { spawnStepIndex: number; spawnCallId?: string }[],
-  acpToolCallIds: readonly string[],
-  acpToolSnapshots: ReadonlyMap<string, { rawInput?: unknown }>,
-  slots: readonly ObservedToolSlot[] = new BrainTranscriptProjector(
-    '',
-  ).observeRows(rows),
-): {
-  alignedIds: readonly (string | undefined)[]
-  verifiedAcpToolIds: ReadonlySet<string>
-} {
-  const claimedIds = new Set<string>(stepCallIds.values())
-  for (const sub of subagents)
-    if (sub.spawnCallId) claimedIds.add(sub.spawnCallId)
-  for (const s of slots) if (s.toolId) claimedIds.add(s.toolId)
-  let firstStepIndex: number | undefined
+  acpIds: readonly string[],
+) {
+  let slots = 0
+  let first: number | undefined
   for (const raw of rows) {
-    const stepIndex = Number(record(raw).step_index)
-    if (Number.isInteger(stepIndex)) {
-      firstStepIndex = stepIndex
-      break
-    }
+    const r = record(raw)
+    const s = Number(r.step_index)
+    if (first === undefined && Number.isInteger(s)) first = s
+    if (r.type === 'PLANNER_RESPONSE' && Array.isArray(r.tool_calls))
+      slots += r.tool_calls.length
   }
-  const valid = slots.filter((s) => !s.invalid)
-  const M = valid.length
-  const N = acpToolCallIds.length
-  const inputMatches = (args: unknown, callId: string) => {
-    const snap = acpToolSnapshots.get(callId)
-    return (
-      snap?.rawInput != null && stableJson(args) === stableJson(snap.rawInput)
-    )
-  }
-  let vOffset = 0
-  let aOffset = 0
-  let count = 0
-  if (M > 0 && M === N) {
-    count = M
-  } else if (M > 0 && M < N && (firstStepIndex ?? 0) > 0) {
-    const matches: number[] = []
-    for (let k = 0; k <= N - M; k++) {
-      let ok = true
-      for (let j = 0; j < M; j++) {
-        if (!inputMatches(valid[j].args, acpToolCallIds[k + j])) {
-          ok = false
-          break
-        }
-      }
-      if (ok) matches.push(k)
-    }
-    // Forked transcripts start at a non-zero step and retain a suffix of the parent trajectory (N - M);
-    // verifiedAcpToolIds still requires per-slot inputMatches below.
-    aOffset = matches.length === 1 ? matches[0] : N - M
-    count = M
-  } else if (M > N && N > 0) {
-    const matches: number[] = []
-    for (let k = 0; k <= M - N; k++) {
-      let ok = true
-      for (let j = 0; j < N; j++) {
-        if (!inputMatches(valid[k + j].args, acpToolCallIds[j])) {
-          ok = false
-          break
-        }
-      }
-      if (ok) matches.push(k)
-    }
-    if (matches.length === 1) {
-      vOffset = matches[0]
-      count = N
-    }
-  }
-  if (count === 0)
-    return {
-      alignedIds: acpToolCallIds,
-      verifiedAcpToolIds: new Set(),
-    }
-  const alignedIds = new Array<string | undefined>(slots.length).fill(undefined)
-  const verifiedAcpToolIds = new Set<string>()
-  for (let j = 0; j < count; j++) {
-    const s = valid[vOffset + j]
-    const callId = acpToolCallIds[aOffset + j]
-    alignedIds[s.slot] = callId
-    if (!claimedIds.has(callId) && inputMatches(s.args, callId))
-      verifiedAcpToolIds.add(callId)
-  }
-  return { alignedIds, verifiedAcpToolIds }
+  if (!slots || !acpIds.length || slots === acpIds.length) return [...acpIds]
+  if (slots < acpIds.length && (first ?? 0) > 0) return acpIds.slice(-slots)
+  return Array.from({ length: slots }, (_, i) => acpIds[i])
 }
 
-/** Place checkpoints only in gaps proved by native call IDs or unique complete text. */
-export function mergeCompactionHistory(
-  acp: readonly HistoryEntry[],
-  brain: readonly HistoryEntry[],
-): HistoryEntry[] {
-  const textIds = new Map<string, number>()
-  for (const { item } of acp)
-    if ('text' in item) textIds.set(item.id, (textIds.get(item.id) ?? 0) + 1)
-  function key(
-    { item, nativeToolIdentitySource, toolAnchor }: HistoryEntry,
-    source: 'acp' | 'brain',
-  ): string | undefined {
-    if (item.type === 'tool_call')
-      return source === 'acp' ||
-        (nativeToolIdentitySource !== undefined && toolAnchor !== false)
-        ? JSON.stringify([
-            'tool',
-            item.callId,
-            source === 'brain' && toolAnchor
-              ? toolAnchor
-              : item.status === 'running'
-                ? 'running'
-                : 'terminal',
-          ])
-        : undefined
-    if (
-      item.type === 'user_message' ||
-      item.type === 'assistant_message' ||
-      item.type === 'reasoning'
-    ) {
-      const text =
-        item.type === 'user_message' ? normalizeUserText(item.text) : item.text
-      return text ? JSON.stringify([item.type, text]) : undefined
-    }
-    return undefined
-  }
-  function positions(
-    entries: readonly HistoryEntry[],
-    source: 'acp' | 'brain',
-  ) {
-    const result = new Map<string, number | null>()
-    entries.forEach((entry, index) => {
-      const { item } = entry
-      const identity = key(entry, source)
-      if (identity === undefined) return
-      if (source === 'acp' && 'text' in item && (textIds.get(item.id) ?? 0) > 1)
-        result.set(identity, null)
-      else result.set(identity, result.has(identity) ? null : index)
-    })
-    return result
-  }
-  const acpPositions = positions(acp, 'acp')
-  const brainPositions = positions(brain, 'brain')
-  const candidates = brain.flatMap((entry, index) => {
-    const { item } = entry
-    const identity = key(entry, 'brain')
-    const position =
-      identity === undefined ? undefined : acpPositions.get(identity)
-    return position != null && brainPositions.get(identity!) === index
-      ? [{ brain: index, acp: position, tool: item.type === 'tool_call' }]
-      : []
+export function mergeCompactionHistory(acp: Entries, brain: Entries) {
+  const idCnt = new Map<string, number>()
+  const callCnt = new Map<string, number>()
+  const acpTools = new Map<string, [ToolItem, number, boolean?]>()
+  acp.forEach(({ item, resultProvided }, i) => {
+    if ('id' in item) idCnt.set(item.id, (idCnt.get(item.id) ?? 0) + 1)
+    if (item.type !== 'tool_call') return
+    callCnt.set(item.callId, (callCnt.get(item.callId) ?? 0) + 1)
+    acpTools.set(item.callId, [item, i, resultProvided])
   })
-  const ordered = (anchors: typeof candidates) =>
-    anchors.every((anchor, i) => i === 0 || anchors[i - 1].acp < anchor.acp)
-  const tools = candidates.filter((anchor) => anchor.tool)
-  // Text cannot override conflicting native call IDs. Conflicting call IDs prove no gap.
-  const anchors = ordered(candidates) ? candidates : ordered(tools) ? tools : []
-  const slots = new Map<number, HistoryEntry[]>()
-  const trailing: HistoryEntry[] = []
-  const completed = new Set<string>()
-  const acpTools = new Map(
-    acp.flatMap(({ item, resultProvided }, index) =>
-      item.type === 'tool_call'
-        ? [[item.callId, { item, index, resultProvided }] as const]
-        : [],
-    ),
-  )
-  let cursor = 0
-  let localCursor = -1
-  let localAnchors: typeof candidates = []
-  const insert = (index: number, entry: HistoryEntry) => {
-    const entries = slots.get(index) ?? []
-    entries.push(entry)
-    slots.set(index, entries)
+  const key = (e: HistoryEntry, b?: boolean) => {
+    const it = e.item
+    if (it.type === 'tool_call') {
+      const m = (callCnt.get(it.callId) ?? 0) > 1
+      const no =
+        !e.verified || (e.anchor === false && (!m || it.status !== 'running'))
+      if (b && no) return
+      return `t\0${it.callId}${m ? `\0${it.status === 'running' ? 'r' : 't'}` : ''}`
+    }
+    if (!('text' in it) || (!b && (idCnt.get(it.id) ?? 0) > 1)) return
+    const t = it.type === 'user_message' ? normUser(it.text) : it.text
+    return t ? `${it.type}\0${t}` : undefined
   }
-  brain.forEach((entry, index) => {
-    while (cursor < anchors.length && anchors[cursor].brain < index) cursor++
-    let left = cursor > 0 ? anchors[cursor - 1].acp + 1 : 0
-    let right = cursor < anchors.length ? anchors[cursor].acp : acp.length
-    if (left < right && cursor > 0 && cursor < anchors.length) {
-      if (localCursor !== cursor) {
-        localCursor = cursor
-        const bLo = anchors[cursor - 1].brain + 1
-        const bHi = anchors[cursor].brain
-        const localAcp = positions(acp.slice(left, right), 'acp')
-        const localBrain = positions(brain.slice(bLo, bHi), 'brain')
-        const found: typeof candidates = []
-        for (let i = 0; i < bHi - bLo; i++) {
-          const sub = brain[bLo + i]
-          const id = key(sub, 'brain')
-          const pos = id === undefined ? undefined : localAcp.get(id)
-          if (pos != null && localBrain.get(id!) === i)
-            found.push({
-              brain: bLo + i,
-              acp: left + pos,
-              tool: sub.item.type === 'tool_call',
-            })
-        }
-        localAnchors =
-          ordered(found) && found.length === right - left ? found : []
-      }
-      for (const a of localAnchors) {
-        if (a.brain < index) left = a.acp + 1
-        else if (a.brain > index) {
-          right = a.acp
-          break
-        }
-      }
+  const uniq = (l: Entries, lo: number, hi: number, b?: boolean) => {
+    const m = new Map<string, number | null>()
+    for (let i = lo; i < hi; i++) {
+      const k = key(l[i], b)
+      if (k) m.set(k, m.has(k) ? null : i)
     }
-    const { item } = entry
-    if (item.type === 'compaction') {
-      if (completed.has(item.id)) return
-      completed.add(item.id)
-      if (anchors.length > 0 && left === right) insert(left, entry)
-      else
-        trailing.push({
-          item: {
-            id: `${item.id}:unlocated`,
-            type: 'notification',
-            level: 'info',
-            message:
-              'History contains a context compaction whose exact position is unknown.',
-          },
-        })
-    } else if (item.type === 'tool_call' && item.status !== 'running') {
-      const existing = acpTools.get(item.callId)
-      if (existing) {
-        if (!entry.nativeToolIdentitySource) return
-        if (existing.item.status === 'running')
-          insert(existing.index + 1, entry)
-        else if (!existing.resultProvided)
-          insert(existing.index + 1, {
-            ...entry,
-            item: { ...existing.item, detail: item.detail },
-          })
-        else if (
-          existing.item.detail.type === 'sub_agent' &&
-          item.detail.type === 'sub_agent' &&
-          !existing.item.detail.childSessionId &&
-          item.detail.childSessionId
-        )
-          insert(existing.index + 1, {
-            item: {
-              ...existing.item,
-              detail: {
-                ...existing.item.detail,
-                childSessionId: item.detail.childSessionId,
-              },
-            },
-          })
-        return
-      }
-      // Retain Brain-only tool recovery even when ACP provides no placement anchor.
-      if (left === right) insert(left, entry)
-      else trailing.push(entry)
+    return m
+  }
+  const match = (a0: number, a1: number, b0: number, b1: number) => {
+    const aPos = uniq(acp, a0, a1)
+    const bPos = uniq(brain, b0, b1, true)
+    const out: [number, number, boolean][] = []
+    for (let i = b0; i < b1; i++) {
+      const k = key(brain[i], true)
+      const p = k ? aPos.get(k) : undefined
+      if (p != null && bPos.get(k!) === i)
+        out.push([i, p, brain[i].item.type === 'tool_call'])
     }
+    const ok = (l: typeof out) => l.every((a, i) => !i || l[i - 1][1] < a[1])
+    const tools = out.filter((a) => a[2])
+    return ok(out)
+      ? ([out, false] as const)
+      : ([ok(tools) ? tools : [], true] as const)
+  }
+  const [ga, conf] = match(0, acp.length, 0, brain.length)
+  const anchors = conf
+    ? [...ga]
+    : ga.flatMap((a, i) => {
+        const p = ga[i - 1]
+        const gap =
+          p && p[1] + 1 < a[1] && p[0] + 1 < a[0]
+            ? match(p[1] + 1, a[1], p[0] + 1, a[0])[0]
+            : []
+        return [...gap, a]
+      })
+  const slots = new Map<number, HistoryEntry[]>()
+  const trail: HistoryEntry[] = []
+  const seenCp = new Set<string>()
+  const ins = (i: number, e: HistoryEntry) =>
+    slots.set(i, [...(slots.get(i) ?? []), e])
+  let cur = 0
+  brain.forEach((entry, idx) => {
+    while (cur < anchors.length && anchors[cur][0] < idx) cur++
+    const l = cur > 0 ? anchors[cur - 1][1] + 1 : 0
+    const r = cur < anchors.length ? anchors[cur][1] : acp.length
+    const it = entry.item
+    if (it.type === 'compaction') {
+      if (seenCp.has(it.id)) return
+      seenCp.add(it.id)
+      if (anchors.length && l === r) return void ins(l, entry)
+      const item: ProviderTimelineItem = {
+        id: `${it.id}:unlocated`,
+        type: 'notification',
+        level: 'info',
+        message: UNLOCATED,
+      }
+      return void trail.push({ item })
+    }
+    if (it.type !== 'tool_call' || it.status === 'running') return
+    const ex = acpTools.get(it.callId)
+    if (!ex) return void (l === r ? ins(l, entry) : trail.push(entry))
+    if (!entry.verified) return
+    const [exIt, exIdx, hasRes] = ex
+    if (exIt.status === 'running') return void ins(exIdx + 1, entry)
+    if (!hasRes)
+      return void ins(exIdx + 1, {
+        ...entry,
+        item: { ...exIt, detail: it.detail },
+      })
+    const detail = mergeSubagentChildId(exIt.detail, it.detail)
+    if (detail !== exIt.detail) ins(exIdx + 1, { item: { ...exIt, detail } })
   })
   return acp
-    .flatMap((entry, index) => [...(slots.get(index) ?? []), entry])
-    .concat(slots.get(acp.length) ?? [], trailing)
+    .flatMap((e, i) => [...(slots.get(i) ?? []), e])
+    .concat(slots.get(acp.length) ?? [], trail)
 }
 
-/** Project Brain transcript rows with verified ACP/metadata tool identities and merge into ACP replay history. */
-export function projectReplayHistory({
-  sessionId,
-  rows,
-  inbox,
-  subagents,
-  acpHistory,
-  acpToolCallIds,
-  acpToolSnapshots,
-  acpResultProvided,
-  mcpServerNames,
-}: {
+export function projectReplayHistory(p: {
   mcpServerNames?: readonly string[]
   sessionId: string
   rows: readonly Record<string, unknown>[]
   inbox: InboxState
   subagents: readonly SubagentRecord[]
-  acpHistory: readonly HistoryEntry[]
+  acpHistory: Entries
   acpToolCallIds: readonly string[]
   acpToolSnapshots: ReadonlyMap<string, Readonly<ToolCall>>
   acpResultProvided: (callId: string) => boolean
-}): {
-  entries: HistoryEntry[]
-  lastKnownStepIndex: number
-} {
-  const projector = new BrainTranscriptProjector(
-    sessionId,
+}) {
+  const { rows, inbox: ib, subagents: subs, acpToolSnapshots: snaps } = p
+  const proj = new BrainTranscriptProjector(
+    p.sessionId,
     undefined,
     false,
-    mcpServerNames,
+    p.mcpServerNames,
   )
-  projector.syncMetadata(inbox, subagents)
-  const slots = projector.observeRows(rows)
-  const { alignedIds, verifiedAcpToolIds } = alignReplayTools(
-    rows,
-    inbox.stepCallIds,
-    subagents,
-    acpToolCallIds,
-    acpToolSnapshots,
-    slots,
+  const claimed = new Set(ib.stepCallIds.values())
+  for (const s of subs) if (s.spawnCallId) claimed.add(s.spawnCallId)
+  const aligned = alignReplayTools(rows, p.acpToolCallIds).map((id) =>
+    id && claimed.has(id) ? undefined : id,
   )
-  projector.bindToolCallIds(alignedIds, verifiedAcpToolIds)
-  const brainHistory: HistoryEntry[] = []
+  const ver = new Set<string>()
+  let slot = 0
+  for (const raw of rows) {
+    const r = record(raw)
+    if (r.type !== 'PLANNER_RESPONSE' || !Array.isArray(r.tool_calls)) continue
+    r.tool_calls.forEach((v, idx) => {
+      const t = record(v)
+      const id = aligned[slot++]
+      const sn = id ? snaps.get(id) : undefined
+      const nat =
+        (typeof t.id === 'string' && !!t.id) ||
+        ib.stepCallIds.has(Number(r.step_index) + idx + 1)
+      if (id && !nat && sn?.rawInput != null && sameJson(t.args, sn.rawInput))
+        ver.add(id)
+    })
+  }
+  proj.syncMetadata(ib, subs)
+  proj.bindToolCallIds(aligned, ver)
+  const brain: HistoryEntry[] = []
   let lastKnownStepIndex = -1
   for (const row of rows) {
-    const stepIndex = Number(row.step_index)
-    if (Number.isInteger(stepIndex) && stepIndex > lastKnownStepIndex)
-      lastKnownStepIndex = stepIndex
-    const timestamp =
-      typeof row.created_at === 'string' ? row.created_at : undefined
-    for (const projected of projector.project(row)) {
-      let item = projected
-      const nativeToolIdentitySource =
-        projector.nativeToolIdentitySource(projected)
-      if (
-        nativeToolIdentitySource !== undefined &&
-        item.type === 'tool_call' &&
-        item.status !== 'running' &&
-        (row.type === 'GENERIC' || row.type === 'SYSTEM_MESSAGE') &&
-        !acpResultProvided(item.callId)
-      ) {
-        const snapshot = acpToolSnapshots.get(item.callId)
-        if (snapshot?.rawInput != null) {
-          const detail = toolDetail({
-            ...snapshot,
-            rawOutput: projector.toolRawOutput(projected),
-          })
-          if (detail.type === 'sub_agent' && item.detail.type === 'sub_agent')
-            detail.childSessionId ??= item.detail.childSessionId
-          item = { ...item, detail }
+    const step = Number(row.step_index)
+    if (Number.isInteger(step) && step > lastKnownStepIndex)
+      lastKnownStepIndex = step
+    const ts =
+      typeof row.created_at === 'string' ? { timestamp: row.created_at } : {}
+    const projected = proj.project(row)
+    if (proj.lastBackgroundAnchor)
+      brain.push({ ...proj.lastBackgroundAnchor, anchor: true, ...ts })
+    const isRes = row.type === 'GENERIC' || row.type === 'SYSTEM_MESSAGE'
+    const noA = row.type === 'PLANNER_RESPONSE' || row.type === 'SYSTEM_MESSAGE'
+    for (let item of projected) {
+      let ok = false
+      let anchor = true
+      if (item.type === 'tool_call') {
+        ok = proj.isVerifiedItem(item)
+        anchor = !noA
+        if (
+          ok &&
+          item.status !== 'running' &&
+          isRes &&
+          !p.acpResultProvided(item.callId)
+        ) {
+          const sn = snaps.get(item.callId)
+          if (sn?.rawInput != null) {
+            const d = toolDetail({ ...sn, rawOutput: proj.toolRawOutput(item) })
+            item = { ...item, detail: mergeSubagentChildId(d, item.detail) }
+          }
         }
       }
-      brainHistory.push({
-        item,
-        nativeToolIdentitySource,
-        toolAnchor:
-          row.type === 'GENERIC'
-            ? 'terminal'
-            : row.type === 'PLANNER_RESPONSE' &&
-                item.type === 'tool_call' &&
-                item.status === 'running'
-              ? 'running'
-              : false,
-        ...(timestamp ? { timestamp } : {}),
-      })
-    }
-    if (row.type === 'GENERIC') {
-      const bg = projector.backgroundGenericAnchor()
-      if (bg)
-        brainHistory.push({
-          item: {
-            type: 'tool_call',
-            id: `${sessionId}:tool:${bg.callId}`,
-            callId: bg.callId,
-            name: '',
-            detail: { type: 'unknown', input: null, output: null },
-            status: 'running',
-            error: null,
-          },
-          nativeToolIdentitySource: bg.source,
-          toolAnchor: 'terminal',
-          ...(timestamp ? { timestamp } : {}),
-        })
+      brain.push({ item, verified: ok, anchor, ...ts })
     }
   }
   return {
-    entries: mergeCompactionHistory(acpHistory, brainHistory),
+    entries: mergeCompactionHistory(p.acpHistory, brain),
     lastKnownStepIndex,
   }
 }

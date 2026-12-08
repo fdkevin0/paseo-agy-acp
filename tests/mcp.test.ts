@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { resolveMcpToolIdentity, toolDisplayName } from '../server/mcp.ts'
+import {
+  resolveMcpToolIdentity,
+  toolDisplayName,
+} from '../server/permissions.ts'
 import { isPreapprovedMcpTool } from '../server/permissions.ts'
 import { Timeline, toolDetail } from '../server/mapping.ts'
 import { BrainTranscriptProjector } from '../server/brain-projector.ts'

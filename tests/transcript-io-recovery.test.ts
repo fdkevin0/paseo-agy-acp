@@ -12,7 +12,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TranscriptReader, StepDedupe } from '../server/brain-io.ts'
-import { BrainTurnObservation } from '../server/brain-observer.ts'
+import { ModelUsageObserver } from '../server/brain.ts'
 import { checkpointRow } from './brain-fixtures.ts'
 
 const id = '11111111-1111-4111-8111-111111111111'
@@ -116,36 +116,19 @@ async function assertReaderRecoveryAt(t: TestContext, position: number) {
   const fault = createFaultyOpen()
   const reader = new TranscriptReader(fault.openFile)
   const failed = fault.failReadOnceAt(position)
-  const items: unknown[] = []
-  const o = new BrainTurnObservation(
-    f.root,
-    id,
-    's',
-    -1,
-    {
-      isCurrent: () => true,
-      onUsage: () => {},
-      onItem: (item) => items.push(item),
-    },
-    undefined,
-    reader,
-  )
-  t.after(() => o.dispose())
-  await assert.rejects(o.poll(), /controlled payload EBUSY/)
+  const usage = new ModelUsageObserver(-1, () => {})
+  const dedupe = new StepDedupe()
+  await assert.rejects(reader.read(f.root, id), /controlled payload EBUSY/)
   assert.equal(failed(), true)
+  const res = await reader.read(f.root, id)
+  usage.observe(res)
+  assert.equal(usage.latest?.inputTokens, 70)
   assert.equal(
-    items.length,
-    0,
-    'a rejected read has not delivered its parsed local rows',
+    res.rows.filter((r) => r.type === 'CHECKPOINT' && dedupe.fresh(r)).length,
+    1,
   )
-  await o.poll()
-  assert.equal(o.error, undefined)
-  assert.equal(o.lastStepIndex, 2)
-  assert.equal(o.usage.latest?.inputTokens, 70)
-  assert.equal(items.length, 1)
-  await o.poll()
-  await o.drain()
-  assert.equal(items.length, 1)
+  const empty = await reader.read(f.root, id)
+  assert.equal(empty.rows.length, 0)
 }
 
 test('reader recovery delivers an unreturned prefix exactly once after I/O at 0', (t) =>
@@ -170,7 +153,8 @@ test('append I/O rollback retains an already-delivered prefix and torn UTF-8 rem
     f.path,
     Buffer.concat([row.subarray(cut), line(checkpoint(3))]),
   )
-  const failed = fault.failReadOnceAt(initial.length + 1024 * 1024)
+  const committed = line(checkpoint(1)).length
+  const failed = fault.failReadOnceAt(committed + 1024 * 1024)
   await assert.rejects(reader.read(f.root, id), /controlled payload EBUSY/)
   assert.equal(failed(), true)
   const recovered = await reader.read(f.root, id)
@@ -248,7 +232,7 @@ test('close failure rolls back snapshot candidates without retaining undelivered
     f.path,
     Buffer.concat([row.subarray(cut), line(checkpoint(3))]),
   )
-  const failed = fault.failCloseAfterReadAt(initial.length)
+  const failed = fault.failCloseAfterReadAt(line(checkpoint(1)).length)
   await assert.rejects(reader.read(f.root, id), /controlled close EIO/)
   assert.equal(failed(), true)
   // Replace only the uncommitted suffix; the previously delivered cursor/probes remain valid.

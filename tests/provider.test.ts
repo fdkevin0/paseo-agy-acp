@@ -20,6 +20,7 @@ import { connectAcp } from '../server/transport.ts'
 import {
   collectProviderEvents,
   createEventCollector,
+  createSignalGate,
   isolatedEnv,
 } from './helpers.ts'
 
@@ -2297,4 +2298,79 @@ child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)))
   )
   const spawnedPids = (await readFile(pidLog, 'utf8')).trim().split('\n')
   assert.equal(spawnedPids.length, 1)
+})
+
+test('uncanceled catalog request succeeds immediately after a canceled probe for the same cwd', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'agy-catalog-cancel-race-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const gate = await createSignalGate(home, 'cat-cancel.sock')
+  t.after(() => gate.close())
+  const pidLog = join(home, 'pids.log')
+  const firstSeen = join(home, 'first.seen')
+  const wrapper = join(home, 'gated-acp.mjs')
+  const mockAcp = fileURLToPath(new URL('./mock-acp.ts', import.meta.url))
+  await writeFile(
+    wrapper,
+    `import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { connect } from 'node:net'
+appendFileSync(${JSON.stringify(pidLog)}, process.pid + '\\n')
+const run = () => {
+  const child = spawn(process.execPath, [${JSON.stringify(mockAcp)}], { stdio: 'inherit', env: process.env })
+  child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)))
+}
+if (!existsSync(${JSON.stringify(firstSeen)})) {
+  writeFileSync(${JSON.stringify(firstSeen)}, '1')
+  const sock = connect(${JSON.stringify(gate.socketPath)}, () => sock.write('spawn-1\\n'))
+  sock.once('data', () => { sock.destroy(); run() })
+  sock.once('end', () => { sock.destroy(); run() })
+} else {
+  run()
+}
+`,
+  )
+  const env = isolatedEnv(home)
+  const provider = await createProvider(new AgyUsageSource({ env })).connect({
+    versions: [1],
+    capabilities: PROVIDER_CAPABILITIES,
+    launch: { command: process.execPath, args: [wrapper], env },
+  })
+  t.after(async () => {
+    gate.release()
+    await provider.close()
+  })
+  const h = collectProviderEvents(provider)
+
+  // Start req-A and wait until its control probe is deterministically in flight inside loadCatalog().
+  const first = provider.send({
+    type: 'catalog',
+    requestId: 'cat-cancel-a',
+    cwd: home,
+  })
+  assert.equal(await gate.entered, 'spawn-1')
+
+  // Cancel req-A while probe #1 is blocked on gate, then immediately issue uncanceled req-B for the same cwd.
+  const cancel = provider.send({
+    type: 'request.cancel',
+    requestId: 'cat-cancel-a',
+  })
+  const second = provider.send({
+    type: 'catalog',
+    requestId: 'cat-keep-b',
+    cwd: home,
+  })
+  const resB = await h.wait(
+    (e) =>
+      (e.type === 'catalog' || e.type === 'request.failed') &&
+      e.requestId === 'cat-keep-b',
+  )
+  assert.equal(resB.type, 'catalog')
+  gate.release()
+  await Promise.all([first, cancel, second])
+  assert.deepEqual(
+    h.events.filter((e) => 'requestId' in e && e.requestId === 'cat-cancel-a'),
+    [],
+  )
+  const spawnedPids = (await readFile(pidLog, 'utf8')).trim().split('\n')
+  assert.equal(spawnedPids.length, 2)
 })

@@ -86,7 +86,7 @@ Existing agents keep their original provider; they are not migrated. Remove the 
 
 - [Reference](docs/reference.md): launch settings, modes, permissions, tool cards, persistence, context, and quota behavior.
 - [Development](docs/development.md): setup, source layout, verification, packaging, and releases.
-- [Architecture](docs/architecture.md): ACP, Brain, SQLite, and runtime pooling internals for contributors.
+- [Architecture](docs/architecture.md): ACP, Brain, SQLite, and runtime internals for contributors.
 - [Plugin listing overview](OVERVIEW.md) · [简体中文](OVERVIEW.zh-CN.md)
 
 ## License

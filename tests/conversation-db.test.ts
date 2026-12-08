@@ -14,7 +14,6 @@ import { test, type TestContext } from 'node:test'
 import {
   captureConversationStepBaseline,
   classifyStepError,
-  parseGoDurationMs,
   readConversationCompactionWindow,
   readConversationStepError,
 } from '../server/conversation-db.ts'
@@ -42,7 +41,7 @@ async function createEnv(t: TestContext) {
 const encodeCompactionMetadata = (maxTokens: number, estimatedTokens: number) =>
   encodeGenMetadataContextUsage({ maxTokens, estimatedTokens })
 
-test('readConversationCompactionWindow returns defensive copies on cache miss and cache hit', async (t) => {
+test('readConversationCompactionWindow returns fresh copies on repeated reads', async (t) => {
   const { brainRoot, convDir } = await createEnv(t)
   const dbPath = join(convDir, `${ID_A}.db`)
   const db = new DatabaseSync(dbPath)
@@ -56,21 +55,21 @@ test('readConversationCompactionWindow returns defensive copies on cache miss an
     db.close()
   }
 
-  let openCount = 0
+  let openCalls = 0
   const openDb = (path: string) => {
-    openCount += 1
+    openCalls += 1
     return new DatabaseSync(path, { readOnly: true })
   }
 
   const first = await readConversationCompactionWindow(brainRoot, ID_A, -1, {
     openDb,
   })
+  assert.equal(openCalls, 1)
   assert.deepEqual(first, {
     maxTokens: 200_000,
     estimatedTokens: 30_000,
     genIdx: 1,
   })
-  assert.equal(openCount, 1)
 
   first.maxTokens = 1
   first.estimatedTokens = 2
@@ -79,44 +78,21 @@ test('readConversationCompactionWindow returns defensive copies on cache miss an
   const second = await readConversationCompactionWindow(brainRoot, ID_A, -1, {
     openDb,
   })
-  assert.equal(openCount, 1)
   assert.deepEqual(second, {
     maxTokens: 200_000,
     estimatedTokens: 30_000,
     genIdx: 1,
   })
-
   second.maxTokens = 3
+
   const third = await readConversationCompactionWindow(brainRoot, ID_A, -1, {
     openDb,
   })
-  assert.equal(openCount, 1)
   assert.deepEqual(third, {
     maxTokens: 200_000,
     estimatedTokens: 30_000,
     genIdx: 1,
   })
-})
-
-test('parseGoDurationMs parses valid Go durations including both microsecond symbols and rejects invalid inputs', () => {
-  assert.equal(parseGoDurationMs('1h2m3.5s'), 3_723_500)
-  assert.equal(parseGoDurationMs('45s'), 45_000)
-  assert.equal(parseGoDurationMs('250ms'), 250)
-  assert.equal(parseGoDurationMs('500\u00b5s'), 0.5)
-  assert.equal(parseGoDurationMs('500\u03bcs'), 0.5)
-  assert.equal(parseGoDurationMs('100ns'), 0.0001)
-  assert.equal(parseGoDurationMs('0s'), 0)
-  assert.equal(parseGoDurationMs('1m500ms250\u00b5s'), 60_500.25)
-
-  assert.equal(parseGoDurationMs(''), undefined)
-  assert.equal(parseGoDurationMs('-5s'), undefined)
-  assert.equal(parseGoDurationMs('1d'), undefined)
-  assert.equal(parseGoDurationMs('123'), undefined)
-  assert.equal(parseGoDurationMs('abc'), undefined)
-  assert.equal(parseGoDurationMs('1.2.3s'), undefined)
-  assert.equal(parseGoDurationMs(' 5s'), undefined)
-  assert.equal(parseGoDurationMs('5s '), undefined)
-  assert.equal(parseGoDurationMs(`${'9'.repeat(400)}h`), undefined)
 })
 
 test('classifyStepError prioritizes invalid thinking signature variants', () => {
@@ -127,11 +103,7 @@ test('classifyStepError prioritizes invalid thinking signature variants', () => 
     stopReason: 'end_turn',
     reachedModel: false,
   })
-  assert.equal(fieldRequired?.kind, 'invalid_thinking_signature')
-  assert.match(fieldRequired?.message ?? '', /new session/i)
-  assert.equal(fieldRequired?.statusCode, 400)
-  assert.equal(fieldRequired?.statusName, 'INVALID_ARGUMENT')
-  assert.equal(fieldRequired?.reachedModel, false)
+  assert.match(fieldRequired ?? '', /new session/i)
 
   const invalidBlock = classifyStepError({
     stepType: 17,
@@ -140,12 +112,10 @@ test('classifyStepError prioritizes invalid thinking signature variants', () => 
     stopReason: 'end_turn',
     reachedModel: true,
   })
-  assert.equal(invalidBlock?.kind, 'invalid_thinking_signature')
-  assert.match(invalidBlock?.message ?? '', /new session/i)
-  assert.equal(invalidBlock?.reachedModel, true)
+  assert.match(invalidBlock ?? '', /new session/i)
 })
 
-test('classifyStepError classifies quota exhaustion and parses reset timestamp and retry delays', () => {
+test('classifyStepError classifies quota exhaustion with reset timestamp and retry delays', () => {
   const withTimestampAndDelay = classifyStepError({
     stepType: 17,
     payloadText:
@@ -153,62 +123,60 @@ test('classifyStepError classifies quota exhaustion and parses reset timestamp a
     stopReason: 'end_turn',
     reachedModel: false,
   })
-  assert.equal(withTimestampAndDelay?.kind, 'quota_exhausted')
-  assert.equal(withTimestampAndDelay?.resetAt, '2026-11-23T06:00:00Z')
-  assert.equal(withTimestampAndDelay?.retryAfterMs, 3_723_500)
-  assert.match(withTimestampAndDelay?.message ?? '', /2026-11-23T06:00:00Z/)
-  assert.match(withTimestampAndDelay?.message ?? '', /1h2m3\.5s/)
-  assert.equal(withTimestampAndDelay?.reachedModel, false)
+  assert.match(withTimestampAndDelay ?? '', /Quota exhausted/i)
+  assert.match(withTimestampAndDelay ?? '', /2026-11-23T06:00:00Z/)
+  assert.match(withTimestampAndDelay ?? '', /1h2m3\.5s/)
 
-  const withMicroSign = classifyStepError({
-    stepType: 17,
-    payloadText: 'RESOURCE_EXHAUSTED retryDelay="500\u00b5s"',
-    stopReason: 'end_turn',
-    reachedModel: false,
-  })
-  assert.equal(withMicroSign?.kind, 'quota_exhausted')
-  assert.equal(withMicroSign?.retryAfterMs, 0.5)
+  assert.match(
+    classifyStepError({
+      stepType: 17,
+      payloadText: 'RESOURCE_EXHAUSTED retryDelay="500\u00b5s"',
+      stopReason: 'end_turn',
+      reachedModel: false,
+    }) ?? '',
+    /retry in 500\u00b5s/,
+  )
 
-  const withGreekMu = classifyStepError({
-    stepType: 17,
-    payloadText: 'RESOURCE_EXHAUSTED retryDelay="500\u03bcs"',
-    stopReason: 'end_turn',
-    reachedModel: false,
-  })
-  assert.equal(withGreekMu?.kind, 'quota_exhausted')
-  assert.equal(withGreekMu?.retryAfterMs, 0.5)
+  assert.match(
+    classifyStepError({
+      stepType: 17,
+      payloadText: 'RESOURCE_EXHAUSTED retryDelay="500\u03bcs"',
+      stopReason: 'end_turn',
+      reachedModel: false,
+    }) ?? '',
+    /retry in 500\u03bcs/,
+  )
 
-  const go429 = classifyStepError({
-    stepType: 17,
-    payloadText:
-      'Error 429, Message: Too many requests, Status: RESOURCE_EXHAUSTED',
-    stopReason: 'end_turn',
-    reachedModel: false,
-  })
-  assert.equal(go429?.kind, 'quota_exhausted')
-  assert.equal(go429?.statusCode, 429)
-  assert.equal(go429?.statusName, 'RESOURCE_EXHAUSTED')
+  assert.match(
+    classifyStepError({
+      stepType: 17,
+      payloadText:
+        'Error 429, Message: Too many requests, Status: RESOURCE_EXHAUSTED',
+      stopReason: 'end_turn',
+      reachedModel: false,
+    }) ?? '',
+    /Quota exhausted/,
+  )
 
-  const agy429 = classifyStepError({
-    stepType: 17,
-    payloadText:
-      'RESOURCE_EXHAUSTED (code 429): rate limit exceeded retryDelay=45s',
-    stopReason: 'end_turn',
-    reachedModel: false,
-  })
-  assert.equal(agy429?.kind, 'quota_exhausted')
-  assert.equal(agy429?.statusCode, 429)
-  assert.equal(agy429?.statusName, 'RESOURCE_EXHAUSTED')
-  assert.equal(agy429?.retryAfterMs, 45_000)
+  assert.match(
+    classifyStepError({
+      stepType: 17,
+      payloadText:
+        'RESOURCE_EXHAUSTED (code 429): rate limit exceeded retryDelay=45s',
+      stopReason: 'end_turn',
+      reachedModel: false,
+    }) ?? '',
+    /retry in 45s/,
+  )
 
-  const refusalQuotaCue = classifyStepError({
-    stopReason: 'refusal',
-    payloadText: 'HTTP 429 Too Many Requests retryDelay="250ms"',
-    reachedModel: true,
-  })
-  assert.equal(refusalQuotaCue?.kind, 'quota_exhausted')
-  assert.equal(refusalQuotaCue?.retryAfterMs, 250)
-  assert.equal(refusalQuotaCue?.reachedModel, true)
+  assert.match(
+    classifyStepError({
+      stopReason: 'refusal',
+      payloadText: 'HTTP 429 Too Many Requests retryDelay="250ms"',
+      reachedModel: true,
+    }) ?? '',
+    /retry in 250ms/,
+  )
 })
 
 test('classifyStepError parses Go and agy 1.5 error formats and caps message length', () => {
@@ -219,11 +187,7 @@ test('classifyStepError parses Go and agy 1.5 error formats and caps message len
     stopReason: 'end_turn',
     reachedModel: true,
   })
-  assert.equal(goError?.kind, 'api_error')
-  assert.equal(goError?.statusCode, 503)
-  assert.equal(goError?.statusName, 'UNAVAILABLE')
-  assert.match(goError?.message ?? '', /The model is overloaded/)
-  assert.equal(goError?.reachedModel, true)
+  assert.match(goError ?? '', /^UNAVAILABLE \(503\): The model is overloaded/)
 
   const agyError = classifyStepError({
     stepType: 17,
@@ -232,11 +196,7 @@ test('classifyStepError parses Go and agy 1.5 error formats and caps message len
     stopReason: 'end_turn',
     reachedModel: false,
   })
-  assert.equal(agyError?.kind, 'api_error')
-  assert.equal(agyError?.statusCode, 500)
-  assert.equal(agyError?.statusName, 'INTERNAL')
-  assert.match(agyError?.message ?? '', /upstream gateway failed/)
-  assert.doesNotMatch(agyError?.message ?? '', /binary-tail/)
+  assert.equal(agyError, 'INTERNAL (500): upstream gateway failed')
 
   const longGoError = classifyStepError({
     stepType: 17,
@@ -244,8 +204,7 @@ test('classifyStepError parses Go and agy 1.5 error formats and caps message len
     stopReason: 'end_turn',
     reachedModel: false,
   })
-  assert.equal(longGoError?.kind, 'api_error')
-  assert.ok([...(longGoError?.message ?? '')].length <= 512)
+  assert.ok([...(longGoError ?? '')].length <= 512)
 
   const surrogateGoError = classifyStepError({
     stepType: 17,
@@ -253,55 +212,37 @@ test('classifyStepError parses Go and agy 1.5 error formats and caps message len
     stopReason: 'end_turn',
     reachedModel: false,
   })
-  assert.equal(surrogateGoError?.kind, 'api_error')
-  assert.equal([...(surrogateGoError?.message ?? '')].length, 512)
-  assert.equal(surrogateGoError?.message.endsWith('🔥…'), true)
+  assert.equal([...(surrogateGoError ?? '')].length, 512)
+  assert.equal(surrogateGoError?.endsWith('🔥…'), true)
 })
 
 test('classifyStepError handles refusal fallbacks, generic step 17 fallback, retry warnings, and non-17 steps', () => {
-  assert.deepEqual(
+  assert.equal(
     classifyStepError({ stopReason: 'refusal', reachedModel: false }),
-    {
-      kind: 'quota_exhausted',
-      message:
-        'Request was refused before reaching the model (quota exhausted or rate limited).',
-      reachedModel: false,
-    },
+    'Request was refused before reaching the model (quota exhausted or rate limited).',
   )
-
-  assert.deepEqual(
+  assert.equal(
     classifyStepError({ stopReason: 'refusal', reachedModel: true }),
-    {
-      kind: 'refusal',
-      message: 'Model refused to complete the turn.',
-      reachedModel: true,
-    },
+    'Model refused to complete the turn.',
   )
-
-  const generic = classifyStepError({
-    stepType: 17,
-    payloadText: '\x00\x07  upstream timeout  \x1f',
-    stopReason: 'end_turn',
-    reachedModel: false,
-  })
-  assert.deepEqual(generic, {
-    kind: 'api_error',
-    message: 'upstream timeout',
-    reachedModel: false,
-  })
-
-  const emptyGeneric = classifyStepError({
-    stepType: 17,
-    payloadText: '\x00\x01\x02',
-    stopReason: 'end_turn',
-    reachedModel: false,
-  })
-  assert.deepEqual(emptyGeneric, {
-    kind: 'api_error',
-    message: 'Upstream API error recorded by agy',
-    reachedModel: false,
-  })
-
+  assert.equal(
+    classifyStepError({
+      stepType: 17,
+      payloadText: '\x00\x07  upstream timeout  \x1f',
+      stopReason: 'end_turn',
+      reachedModel: false,
+    }),
+    'upstream timeout',
+  )
+  assert.equal(
+    classifyStepError({
+      stepType: 17,
+      payloadText: '\x00\x01\x02',
+      stopReason: 'end_turn',
+      reachedModel: false,
+    }),
+    'Upstream API error recorded by agy',
+  )
   assert.equal(
     classifyStepError({
       stepType: 17,
@@ -331,15 +272,16 @@ test('classifyStepError handles refusal fallbacks, generic step 17 fallback, ret
     }),
     undefined,
   )
-
-  const exhaustedRetry = classifyStepError({
-    stepType: 17,
-    payloadText: 'There was a problem with the request.\nRetries remaining: 0',
-    stopReason: 'end_turn',
-    reachedModel: false,
-  })
-  assert.equal(exhaustedRetry?.kind, 'api_error')
-
+  assert.match(
+    classifyStepError({
+      stepType: 17,
+      payloadText:
+        'There was a problem with the request.\nRetries remaining: 0',
+      stopReason: 'end_turn',
+      reachedModel: false,
+    }) ?? '',
+    /Retries remaining: 0/,
+  )
   assert.equal(
     classifyStepError({
       stepType: 15,
@@ -375,7 +317,6 @@ test('captureConversationStepBaseline and readConversationStepError read BLOB st
   assert.equal(baseline.maxIdx, 0)
   assert.equal(typeof baseline.dev, 'bigint')
   assert.equal(typeof baseline.ino, 'bigint')
-
   assert.equal(
     await readConversationStepError(brainRoot, ID_A, baseline, 'end_turn'),
     undefined,
@@ -410,20 +351,18 @@ test('captureConversationStepBaseline and readConversationStepError read BLOB st
     baseline,
     'end_turn',
   )
-  assert.equal(detected?.kind, 'quota_exhausted')
-  assert.equal(detected?.resetAt, '2026-11-23T08:00:00Z')
-  assert.equal(detected?.retryAfterMs, 150_000)
-  assert.equal(detected?.reachedModel, true)
+  assert.equal(
+    detected,
+    'Quota exhausted or rate limited (resets at 2026-11-23T08:00:00Z, retry in 2m30s).',
+  )
 })
 
 test('readConversationStepError reads newly created DB when baseline predated DB creation', async (t) => {
   const { brainRoot, convDir } = await createEnv(t)
-
   const baseline = await captureConversationStepBaseline(brainRoot, ID_B)
   assert.deepEqual(baseline, { maxIdx: -1 })
 
-  const dbPath = join(convDir, `${ID_B}.db`)
-  const db = new DatabaseSync(dbPath)
+  const db = new DatabaseSync(join(convDir, `${ID_B}.db`))
   try {
     db.exec(
       'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)',
@@ -439,17 +378,10 @@ test('readConversationStepError reads newly created DB when baseline predated DB
     db.close()
   }
 
-  const detected = await readConversationStepError(
-    brainRoot,
-    ID_B,
-    baseline,
-    'end_turn',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_B, baseline, 'end_turn'),
+    'INTERNAL (500): cold-start upstream failure',
   )
-  assert.equal(detected?.kind, 'api_error')
-  assert.equal(detected?.statusCode, 500)
-  assert.equal(detected?.statusName, 'INTERNAL')
-  assert.match(detected?.message ?? '', /cold-start upstream failure/)
-  assert.equal(detected?.reachedModel, false)
 })
 
 test('readConversationStepError handles TEXT payloads, refusal after model step, and retry warnings in SQLite', async (t) => {
@@ -467,17 +399,10 @@ test('readConversationStepError handles TEXT payloads, refusal after model step,
     db.close()
   }
 
-  const refusalAfterModel = await readConversationStepError(
-    brainRoot,
-    ID_D,
-    { maxIdx: -1 },
-    'refusal',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_D, { maxIdx: -1 }, 'refusal'),
+    'Model refused to complete the turn.',
   )
-  assert.deepEqual(refusalAfterModel, {
-    kind: 'refusal',
-    message: 'Model refused to complete the turn.',
-    reachedModel: true,
-  })
 
   const dbWrite = new DatabaseSync(dbPath)
   try {
@@ -489,7 +414,6 @@ test('readConversationStepError handles TEXT payloads, refusal after model step,
   } finally {
     dbWrite.close()
   }
-
   assert.equal(
     await readConversationStepError(brainRoot, ID_D, { maxIdx: 0 }, 'end_turn'),
     undefined,
@@ -509,18 +433,10 @@ test('readConversationStepError handles TEXT payloads, refusal after model step,
   } finally {
     dbWrite2.close()
   }
-
-  const textErr = await readConversationStepError(
-    brainRoot,
-    ID_D,
-    { maxIdx: 1 },
-    'end_turn',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_D, { maxIdx: 1 }, 'end_turn'),
+    'UNAVAILABLE (503): text payload overload',
   )
-  assert.equal(textErr?.kind, 'api_error')
-  assert.equal(textErr?.statusCode, 503)
-  assert.equal(textErr?.statusName, 'UNAVAILABLE')
-  assert.match(textErr?.message ?? '', /text payload overload/)
-  assert.equal(textErr?.reachedModel, false)
 })
 
 test('readConversationStepError fails closed on (dev, ino) mismatch without opening SQLite', async (t) => {
@@ -543,7 +459,6 @@ test('readConversationStepError fails closed on (dev, ino) mismatch without open
   const baseline = await captureConversationStepBaseline(brainRoot, ID_C)
   assert.equal(baseline.maxIdx, 0)
 
-  // Retain old inode under a backup name so the new DB is guaranteed a distinct inode on POSIX.
   await rename(dbPath, join(convDir, `${ID_C}.old.db`))
   const db2 = new DatabaseSync(dbPath)
   try {
@@ -573,24 +488,20 @@ test('readConversationStepError fails closed on (dev, ino) mismatch without open
   )
   assert.equal(openCalls, 0)
 
-  assert.deepEqual(
+  assert.equal(
     await readConversationStepError(brainRoot, ID_C, baseline, 'refusal', {
       openDb,
     }),
-    {
-      kind: 'quota_exhausted',
-      message:
-        'Request was refused before reaching the model (quota exhausted or rate limited).',
-      reachedModel: false,
-    },
+    'Request was refused before reaching the model (quota exhausted or rate limited).',
   )
   assert.equal(openCalls, 0)
 })
 
 test('baseline capture and step error read fail closed on symlink escape, missing steps table, corrupt DB, and invalid UUID', async (t) => {
   const { home, brainRoot, convDir } = await createEnv(t)
+  const preModelRefusal =
+    'Request was refused before reaching the model (quota exhausted or rate limited).'
 
-  // Invalid UUID
   assert.deepEqual(
     await captureConversationStepBaseline(brainRoot, '../escape'),
     { maxIdx: -1 },
@@ -605,18 +516,15 @@ test('baseline capture and step error read fail closed on symlink escape, missin
     undefined,
   )
   assert.equal(
-    (
-      await readConversationStepError(
-        brainRoot,
-        '../escape',
-        { maxIdx: -1 },
-        'refusal',
-      )
-    )?.kind,
-    'quota_exhausted',
+    await readConversationStepError(
+      brainRoot,
+      '../escape',
+      { maxIdx: -1 },
+      'refusal',
+    ),
+    preModelRefusal,
   )
 
-  // Symlink escape
   const outsidePath = join(home, 'outside.db')
   const outsideDb = new DatabaseSync(outsidePath)
   try {
@@ -646,18 +554,10 @@ test('baseline capture and step error read fail closed on symlink escape, missin
     undefined,
   )
   assert.equal(
-    (
-      await readConversationStepError(
-        brainRoot,
-        ID_A,
-        { maxIdx: -1 },
-        'refusal',
-      )
-    )?.kind,
-    'quota_exhausted',
+    await readConversationStepError(brainRoot, ID_A, { maxIdx: -1 }, 'refusal'),
+    preModelRefusal,
   )
 
-  // Missing steps table
   const noStepsDb = new DatabaseSync(join(convDir, `${ID_B}.db`))
   try {
     noStepsDb.exec('CREATE TABLE other (id INTEGER PRIMARY KEY)')
@@ -669,8 +569,6 @@ test('baseline capture and step error read fail closed on symlink escape, missin
     ID_B,
   )
   assert.equal(missingStepsBaseline.maxIdx, -1)
-  assert.equal(typeof missingStepsBaseline.dev, 'bigint')
-  assert.equal(typeof missingStepsBaseline.ino, 'bigint')
   assert.equal(missingStepsBaseline.unreadable, undefined)
   assert.equal(
     await readConversationStepError(
@@ -682,21 +580,17 @@ test('baseline capture and step error read fail closed on symlink escape, missin
     undefined,
   )
   assert.equal(
-    (
-      await readConversationStepError(
-        brainRoot,
-        ID_B,
-        missingStepsBaseline,
-        'refusal',
-      )
-    )?.kind,
-    'quota_exhausted',
+    await readConversationStepError(
+      brainRoot,
+      ID_B,
+      missingStepsBaseline,
+      'refusal',
+    ),
+    preModelRefusal,
   )
 
-  // Corrupt DB
   await writeFile(join(convDir, `${ID_D}.db`), 'definitely-not-sqlite')
   const corruptBaseline = await captureConversationStepBaseline(brainRoot, ID_D)
-  assert.equal(corruptBaseline.maxIdx, -1)
   assert.equal(corruptBaseline.unreadable, true)
   assert.equal(
     await readConversationStepError(
@@ -708,15 +602,13 @@ test('baseline capture and step error read fail closed on symlink escape, missin
     undefined,
   )
   assert.equal(
-    (
-      await readConversationStepError(
-        brainRoot,
-        ID_D,
-        corruptBaseline,
-        'refusal',
-      )
-    )?.kind,
-    'quota_exhausted',
+    await readConversationStepError(
+      brainRoot,
+      ID_D,
+      corruptBaseline,
+      'refusal',
+    ),
+    preModelRefusal,
   )
 })
 
@@ -742,18 +634,10 @@ test('readConversationStepError ignores non-17 step_payload prose on refusal', a
     db.close()
   }
 
-  const userOnlyRefusal = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: -1 },
-    'refusal',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_A, { maxIdx: -1 }, 'refusal'),
+    'Request was refused before reaching the model (quota exhausted or rate limited).',
   )
-  assert.deepEqual(userOnlyRefusal, {
-    kind: 'quota_exhausted',
-    message:
-      'Request was refused before reaching the model (quota exhausted or rate limited).',
-    reachedModel: false,
-  })
 
   const dbWrite = new DatabaseSync(dbPath)
   try {
@@ -773,17 +657,10 @@ test('readConversationStepError ignores non-17 step_payload prose on refusal', a
     dbWrite.close()
   }
 
-  const plannerRefusal = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: -1 },
-    'refusal',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_A, { maxIdx: -1 }, 'refusal'),
+    'Model refused to complete the turn.',
   )
-  assert.deepEqual(plannerRefusal, {
-    kind: 'refusal',
-    message: 'Model refused to complete the turn.',
-    reachedModel: true,
-  })
 })
 
 test('readConversationStepError does not re-attribute stale errors when baseline capture hits transient SQLite failure', async (t) => {
@@ -828,16 +705,11 @@ test('readConversationStepError does not re-attribute stale errors when baseline
   )
   assert.equal(postOpenCalls, 0)
 
-  assert.deepEqual(
+  assert.equal(
     await readConversationStepError(brainRoot, ID_B, baseline, 'refusal', {
       openDb: postOpenDb,
     }),
-    {
-      kind: 'quota_exhausted',
-      message:
-        'Request was refused before reaching the model (quota exhausted or rate limited).',
-      reachedModel: false,
-    },
+    'Request was refused before reaching the model (quota exhausted or rate limited).',
   )
   assert.equal(postOpenCalls, 0)
 })
@@ -854,7 +726,6 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
     'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
   )
 
-  // Real protobuf retry row: API error (attempt 1) with leading metadata + UUID errorId.
   insert.run(
     1,
     17,
@@ -868,7 +739,6 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
     undefined,
   )
 
-  // Real protobuf retry row: model output error with >16 KiB stack trace truncated by substr(..., 1, 16384).
   const largeStack = `stack frame\n${'x'.repeat(20_000)}`
   insert.run(
     2,
@@ -885,7 +755,6 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
     undefined,
   )
 
-  // Real protobuf terminal 404 NOT_FOUND with >16 KiB stack trace.
   insert.run(
     3,
     17,
@@ -896,21 +765,11 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
       terminalFlag: true,
     }),
   )
-  const notFound = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: 2 },
-    'end_turn',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_A, { maxIdx: 2 }, 'end_turn'),
+    'NOT_FOUND (404): Requested entity was not found.',
   )
-  assert.deepEqual(notFound, {
-    kind: 'api_error',
-    statusCode: 404,
-    statusName: 'NOT_FOUND',
-    message: 'NOT_FOUND (404): Requested entity was not found.',
-    reachedModel: false,
-  })
 
-  // Real protobuf terminal 401 UNAUTHENTICATED after planner step.
   insert.run(4, 15, Buffer.from('planner step'))
   insert.run(
     5,
@@ -922,22 +781,11 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
       terminalFlag: true,
     }),
   )
-  const unauth = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: 3 },
-    'end_turn',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_A, { maxIdx: 3 }, 'end_turn'),
+    'UNAUTHENTICATED (401): Request had invalid authentication credentials.',
   )
-  assert.deepEqual(unauth, {
-    kind: 'api_error',
-    statusCode: 401,
-    statusName: 'UNAUTHENTICATED',
-    message:
-      'UNAUTHENTICATED (401): Request had invalid authentication credentials.',
-    reachedModel: true,
-  })
 
-  // Unstructured terminal protobuf error (e.g. post-retry-exhaustion network EOF) surfaces short_error without binary prefix garbage.
   insert.run(
     6,
     17,
@@ -950,20 +798,11 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
       terminalFlag: true,
     }),
   )
-  const networkErr = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: 5 },
-    'end_turn',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_A, { maxIdx: 5 }, 'end_turn'),
+    'agent executor error: generating and executing: request failed: Post "https://example.invalid/stream": EOF',
   )
-  assert.deepEqual(networkErr, {
-    kind: 'api_error',
-    message:
-      'agent executor error: generating and executing: request failed: Post "https://example.invalid/stream": EOF',
-    reachedModel: false,
-  })
 
-  // Quota error in protobuf preserves retryDelay from nested field [24, 3, 10].
   insert.run(
     7,
     17,
@@ -975,18 +814,11 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
       terminalFlag: true,
     }),
   )
-  const quotaErr = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: 6 },
-    'end_turn',
+  assert.equal(
+    await readConversationStepError(brainRoot, ID_A, { maxIdx: 6 }, 'end_turn'),
+    'Quota exhausted or rate limited (retry in 45s).',
   )
-  assert.equal(quotaErr?.kind, 'quota_exhausted')
-  assert.equal(quotaErr?.statusCode, 429)
-  assert.equal(quotaErr?.statusName, 'RESOURCE_EXHAUSTED')
-  assert.equal(quotaErr?.retryAfterMs, 45_000)
 
-  // Length-varint byte collision: 55-byte ('7') and 57-byte ('9') short_error strings must still match \b classifiers.
   insert.run(
     8,
     17,
@@ -995,13 +827,15 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
       terminalFlag: true,
     }),
   )
-  const sigCollision = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: 7 },
-    'end_turn',
+  assert.match(
+    (await readConversationStepError(
+      brainRoot,
+      ID_A,
+      { maxIdx: 7 },
+      'end_turn',
+    )) ?? '',
+    /new session/i,
   )
-  assert.equal(sigCollision?.kind, 'invalid_thinking_signature')
 
   insert.run(
     9,
@@ -1011,15 +845,16 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
       terminalFlag: true,
     }),
   )
-  const quotaCollision = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: 8 },
-    'end_turn',
+  assert.match(
+    (await readConversationStepError(
+      brainRoot,
+      ID_A,
+      { maxIdx: 8 },
+      'end_turn',
+    )) ?? '',
+    /Quota exhausted/,
   )
-  assert.equal(quotaCollision?.kind, 'quota_exhausted')
 
-  // Corrupt overlong varint trailing a valid protobuf retry message fails closed and does not hide the step as a retry.
   const corruptVarint = Buffer.concat([
     encodeStepErrorPayload({
       shortError: 'API error (attempt 1): temporary 503',
@@ -1027,11 +862,7 @@ test('readConversationStepError filters protobuf retry rows including >16 KiB tr
     Buffer.alloc(12, 0x80),
   ])
   insert.run(10, 17, corruptVarint)
-  const corruptErr = await readConversationStepError(
-    brainRoot,
-    ID_A,
-    { maxIdx: 9 },
-    'end_turn',
+  assert.ok(
+    await readConversationStepError(brainRoot, ID_A, { maxIdx: 9 }, 'end_turn'),
   )
-  assert.equal(corruptErr?.kind, 'api_error')
 })

@@ -175,8 +175,6 @@ const terminalTurnStates = (events: ProviderEvent[]) =>
         event.type === 'session.turn' && event.state !== 'started',
     )
     .map((event) => event.state)
-const itemIdentifiers = (items: readonly ProviderTimelineItem[]) =>
-  items.map((item) => (item.type === 'tool_call' ? item.callId : item.type))
 
 function withBrainTool(
   name: string,
@@ -1536,53 +1534,25 @@ test('real AGY transcript shapes locate checkpoints across anonymous tools, back
   )
 })
 
-test('alignReplayTools handles windowed ACP slices (M > N) and ambiguous window fallbacks', () => {
+test('alignReplayTools aligns exact, post-compaction suffix, and positional tool slices', () => {
   const row = (step_index: number, path: string) => ({
     step_index,
     type: 'PLANNER_RESPONSE',
     status: 'DONE',
     tool_calls: [{ name: 'default_api:read_file', args: { Path: path } }],
   })
-  const snapshots = new Map<string, { rawInput?: unknown }>([
-    ['c1', { rawInput: { Path: '/b' } }],
-    ['c2', { rawInput: { Path: '/c' } }],
-  ])
-  // Unique M > N window: Brain has [/a, /b, /c, /d], ACP replays [/b, /c]
-  const uniqueWindow = alignReplayTools(
-    [row(0, '/a'), row(2, '/b'), row(4, '/c'), row(6, '/d')],
-    new Map(),
-    [],
+  assert.deepEqual(
+    alignReplayTools([row(0, '/a'), row(2, '/b')], ['c1', 'c2']),
     ['c1', 'c2'],
-    snapshots,
   )
-  assert.deepEqual(uniqueWindow.alignedIds, [undefined, 'c1', 'c2', undefined])
-  assert.deepEqual([...uniqueWindow.verifiedAcpToolIds], ['c1', 'c2'])
-
-  // Ambiguous M > N window: Brain has [/b, /c, /b, /c], ACP replays [/b, /c]
-  const ambiguousWindow = alignReplayTools(
-    [row(0, '/b'), row(2, '/c'), row(4, '/b'), row(6, '/c')],
-    new Map(),
-    [],
-    ['c1', 'c2'],
-    snapshots,
+  assert.deepEqual(
+    alignReplayTools(
+      [row(0, '/a'), row(2, '/b'), row(4, '/c'), row(6, '/d')],
+      ['c1', 'c2'],
+    ),
+    ['c1', 'c2', undefined, undefined],
   )
-  assert.deepEqual(ambiguousWindow.alignedIds, ['c1', 'c2'])
-  assert.equal(ambiguousWindow.verifiedAcpToolIds.size, 0)
-
-  // Ambiguous M < N forked suffix: ACP has 2 identical [/b] windows, Brain suffix at step 10 falls back to N - M
-  const suffixSnapshots = new Map<string, { rawInput?: unknown }>([
-    ['p1', { rawInput: { Path: '/b' } }],
-    ['p2', { rawInput: { Path: '/b' } }],
-  ])
-  const ambiguousSuffix = alignReplayTools(
-    [row(10, '/b')],
-    new Map(),
-    [],
-    ['p1', 'p2'],
-    suffixSnapshots,
-  )
-  assert.deepEqual(ambiguousSuffix.alignedIds, ['p2'])
-  assert.deepEqual([...ambiguousSuffix.verifiedAcpToolIds], ['p2'])
+  assert.deepEqual(alignReplayTools([row(10, '/b')], ['p1', 'p2']), ['p2'])
 })
 
 async function assertMixedBatchAnchors(
@@ -1703,28 +1673,6 @@ test('checkpoint shift preserves per-tool metadata identity', async () => {
   assert.ok(lastA?.detail.type === 'read' && lastA.detail.content === 'A')
   const lastB = tools.filter((t) => t.callId === 'b').at(-1)
   assert.ok(lastB?.detail.type === 'read' && lastB.detail.content === 'B')
-
-  // Live deferred-anonymous path across split poll batches with an intervening CHECKPOINT
-  const projector = new BrainTranscriptProjector('live')
-  projector.bindLiveToolCallIds([], new Set())
-  projector.observeRows(nativeRows.slice(0, 1))
-  assert.deepEqual(projector.project(nativeRows[0]), [])
-  projector.syncMetadata(
-    {
-      messages: [],
-      readIds: new Set(),
-      unconsumedHighPriority: [],
-      consumedNonUserCount: 0,
-      stepCallIds: new Map([
-        [2, 'a'],
-        [3, 'b'],
-      ]),
-    },
-    [],
-  )
-  projector.observeRows(nativeRows.slice(1))
-  const resolved = projector.resolveToolIdentities()
-  assert.deepEqual(itemIdentifiers(resolved), ['a', 'b'])
 })
 
 test('unverified positional tool cannot recover a different ACP call result', async () => {

@@ -86,7 +86,7 @@ paseo run --provider agy "Explain this repository"
 
 - [参考文档](docs/reference.md)：启动配置、模式与权限、工具卡片、持久化、上下文与配额行为说明。
 - [开发与发布](docs/development.md)：开发环境、源码结构、测试验证、打包与发布流程。
-- [架构说明](docs/architecture.md)：面向贡献者的 ACP、Brain、SQLite 与运行时池内部设计。
+- [架构说明](docs/architecture.md)：面向贡献者的 ACP、Brain、SQLite 与运行时内部设计。
 - [插件市场概览 (English)](OVERVIEW.md) · [插件市场概览 (简体中文)](OVERVIEW.zh-CN.md)
 
 ## 许可证

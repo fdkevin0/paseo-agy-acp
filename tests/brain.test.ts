@@ -15,18 +15,17 @@ import {
 import { join } from 'node:path'
 import { MessageChannel } from 'node:worker_threads'
 import {
-  advanceForegroundCursor,
-  BackgroundWorkProbe,
   captureRuntimeEpoch,
   hasActiveBackgroundWork,
-  settleBrainTurn,
+  settleBrainTurn as settleBrainTurnReal,
   watchBrain,
   type BrainWatchHandle,
-  type ForegroundAcpSegment,
+  type SettleBrainOptions,
 } from '../server/brain.ts'
 import {
   compactionEvents,
   createEventCollector,
+  deferred,
   flushObs,
   sequenceDouble,
   toolCalls,
@@ -45,7 +44,6 @@ import {
   BrainNode,
   BrainTranscriptProjector,
 } from '../server/brain-projector.ts'
-import { BrainTurnObservation } from '../server/brain-observer.ts'
 import {
   child,
   done,
@@ -79,20 +77,108 @@ function alive<T>(promise: Promise<T>): Promise<T> {
 function closeHandles(handles: readonly BrainWatchHandle[]): void {
   for (const close of handles) close()
 }
+type ForegroundAcpSegment =
+  | { type: 'assistant_message'; text: string }
+  | { type: 'reasoning'; text: string }
+  | { type: 'tool_call'; callId: string }
+
+class ManualReader extends TranscriptReader {
+  private reads = 0
+  private waiting = false
+  private finished = false
+  private gate = deferred<void>()
+  private arrived = deferred<void>()
+  private done = deferred<void>()
+
+  override async read(root: string, nativeId: string) {
+    if (this.reads++ > 0 && !this.finished) {
+      this.waiting = true
+      this.arrived.resolve()
+      await this.gate.promise
+    }
+    return super.read(root, nativeId)
+  }
+
+  async poll() {
+    if (this.finished) return
+    if (!this.waiting)
+      await Promise.race([this.arrived.promise, this.done.promise])
+    if (this.finished) return
+    this.waiting = false
+    const release = this.gate
+    this.gate = deferred()
+    this.arrived = deferred()
+    release.resolve()
+    await Promise.race([this.arrived.promise, this.done.promise])
+  }
+
+  finish() {
+    if (this.finished) return
+    this.finished = true
+    this.gate.resolve()
+    this.arrived.resolve()
+    this.done.resolve()
+  }
+
+  async dispose() {
+    this.finish()
+  }
+}
+
 function manualObs(
+  _root?: string,
+  _nativeId?: string,
+  _minStepIndex = -1,
+  _onItem: (item: ProviderTimelineItem) => void = () => {},
+) {
+  return new ManualReader()
+}
+
+function settleBrainTurn(
   root: string,
   nativeId: string,
-  minStepIndex = -1,
-  onItem: (item: ProviderTimelineItem) => void = () => {},
+  sessionId: string,
+  onItem: (
+    item: ProviderTimelineItem,
+    ts?: string,
+    toolResult?: { rawOutput: unknown },
+  ) => void,
+  opts: SettleBrainOptions & {
+    observation?: ManualReader
+    foregroundAcp?: readonly ForegroundAcpSegment[]
+  } = {},
 ) {
-  return new BrainTurnObservation(
-    root,
-    nativeId,
-    'p',
-    minStepIndex,
-    { isCurrent: () => true, onUsage: () => {}, onItem },
-    60_000,
-  )
+  const { observation, foregroundAcp, ...rest } = opts
+  const fgText =
+    rest.foregroundText ??
+    foregroundAcp
+      ?.filter(
+        (s): s is { type: 'assistant_message'; text: string } =>
+          s.type === 'assistant_message',
+      )
+      .map((s) => s.text)
+      .join('')
+  const fgTools =
+    rest.foregroundToolCallIds ??
+    foregroundAcp
+      ?.filter(
+        (s): s is { type: 'tool_call'; callId: string } =>
+          s.type === 'tool_call',
+      )
+      .map((s) => s.callId)
+  if (observation)
+    rest.signal?.addEventListener('abort', () => observation.finish(), {
+      once: true,
+    })
+  const promise = settleBrainTurnReal(root, nativeId, sessionId, onItem, {
+    ...rest,
+    ...(fgText ? { foregroundText: fgText } : {}),
+    ...(fgTools ? { foregroundToolCallIds: fgTools } : {}),
+    ...(observation
+      ? { reader: observation, pollIntervalMs: rest.pollIntervalMs ?? 1 }
+      : {}),
+  })
+  return observation ? promise.finally(() => observation.finish()) : promise
 }
 function createStepTracker() {
   const emitter = new EventEmitter()
@@ -1973,29 +2059,34 @@ test('a resumed child watcher skips its history and continues turn IDs', async (
   let handle: BrainWatchHandle | undefined
   try {
     await f.put(child, [message(0, parent, 'work'), done(1, 'First reply')])
-    handle = watchBrain(f.root, child, 'c', collector.emit, 5, () => true, {
-      afterStep: 1,
-      turnSeq: 3,
-    })
+    handle = watchBrain(f.root, child, 'c', collector.emit, 5, () => true)
     await handle.ready
+    await handle.cancel()
+    assert.equal(handle.isStopped(), true)
+    const beforeResume = events.length
+    handle.resume()
+    assert.equal(handle.isStopped(), false)
+    await handle.flush()
     assert.equal(
       events.length,
-      0,
-      'history up to the resume point is not replayed',
+      beforeResume,
+      'history before resume is not replayed',
     )
     await appendFile(
       f.path(child),
       encode([message(2, parent, 'more'), done(3, 'Second reply')]),
     )
     await collector.wait(
-      (e) => e.type === 'session.turn' && e.state === 'completed',
+      (e) =>
+        e.type === 'session.turn' &&
+        e.turnId === 'c:turn:2' &&
+        e.state === 'completed',
     )
-    assert.deepEqual(turnAndReplySummary(events), [
-      'c:turn:4:started',
+    assert.deepEqual(turnAndReplySummary(events.slice(beforeResume)), [
+      'c:turn:2:started',
       'Second reply',
-      'c:turn:4:completed',
+      'c:turn:2:completed',
     ])
-    assert.equal(handle.isStopped(), false)
     await handle.cancel()
     assert.equal(handle.isStopped(), true)
   } finally {
@@ -2137,6 +2228,14 @@ test(
         },
       ]
       await f.put(child, rows)
+      class CountingReader extends TranscriptReader {
+        override async read(r: string, id: string) {
+          const res = await super.read(r, id)
+          polls++
+          pollEvents.emit(String(polls))
+          return res
+        }
+      }
       handle = watchBrain(
         f.root,
         child,
@@ -2145,10 +2244,9 @@ test(
         5,
         undefined,
         undefined,
-        () => {
-          polls++
-          pollEvents.emit(String(polls))
-        },
+        undefined,
+        undefined,
+        new CountingReader(),
       )
       await handle.ready
       const file = await open(f.path(child), 'r+')
@@ -2311,40 +2409,38 @@ test('a child woken after an interrupted tool call completes its new turn', asyn
 
 test('resuming after a drained cancel neither repeats nor skips child rows', async () => {
   const f = await fixture()
-  const first: ProviderEvent[] = []
-  const secondCollector = createEventCollector()
-  const second = secondCollector.events
-  let resumed: BrainWatchHandle | undefined
+  const collector = createEventCollector()
+  let handle: BrainWatchHandle | undefined
   try {
     await f.put(child, [message(0, parent, 'work')])
-    const old = watchBrain(f.root, child, 'c', (e) => first.push(e), 5)
-    await old.ready
+    handle = watchBrain(f.root, child, 'c', collector.emit, 5)
+    await handle.ready
     // Written before the cancel request but not yet polled.
     await appendFile(f.path(child), encode([done(1, 'Before cancel')]))
-    const canceling = old.cancel()
-    assert.equal(old.isStopping(), true, 'canceling already counts as stopping')
-    await canceling
-    resumed = watchBrain(
-      f.root,
-      child,
-      'c',
-      secondCollector.emit,
-      5,
-      () => true,
-      old.resumePoint(),
-    )
-    await resumed.ready
+    await handle.cancel()
+    assert.equal(handle.isStopped(), true)
+    const beforeResume = collector.events.length
+    handle.resume()
     await appendFile(
       f.path(child),
       encode([message(2, parent, 'again'), done(3, 'After resume')]),
     )
-    await secondCollector.wait(
-      (e) => e.type === 'session.turn' && e.state === 'completed',
+    await collector.wait(
+      (e) =>
+        e.type === 'session.turn' &&
+        e.turnId === 'c:turn:2' &&
+        e.state === 'completed',
     )
-    assert.deepEqual(assistantTextsFromEvents(first), ['Before cancel'])
-    assert.deepEqual(assistantTextsFromEvents(second), ['After resume'])
+    assert.deepEqual(
+      assistantTextsFromEvents(collector.events.slice(0, beforeResume)),
+      ['Before cancel'],
+    )
+    assert.deepEqual(
+      assistantTextsFromEvents(collector.events.slice(beforeResume)),
+      ['After resume'],
+    )
   } finally {
-    resumed?.()
+    handle?.()
     await f.close()
   }
 })
@@ -2982,18 +3078,7 @@ test('API/stream retries recover after 4s and multiple interruptions; unfinished
     }
     const step2Seen = once(stepEvents, '2')
     const step4Seen = once(stepEvents, '4')
-    const obs = new BrainTurnObservation(
-      f.root,
-      parent,
-      'p',
-      -1,
-      {
-        isCurrent: () => true,
-        onUsage: () => {},
-        onItem: (item) => items.push(item),
-      },
-      60_000,
-    )
+    const obs = manualObs()
     let finished = false
     const pending = alive(
       settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
@@ -3189,7 +3274,6 @@ async function startRetryWatcher(
     60_000,
     undefined,
     undefined,
-    undefined,
     80,
   )
   t.after(() => handle())
@@ -3328,15 +3412,18 @@ test('retry warnings retain background and subagent associations', () => {
     content: 'Tool is running as a background task with task id: task',
   })
   projector.project(interrupted(5))
+  const subs = [
+    { conversationId: child, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 0 },
+  ]
   assert.equal(projector.hasBackground(), true)
-  assert.equal(projector.touchedSubagentIds().has(child), true)
+  assert.deepEqual(projector.activeChildIds(subs, 0), [child])
   projector.project({
     step_index: 6,
     type: 'ERROR_MESSAGE',
     content: 'Real failure',
   })
   assert.equal(projector.hasBackground(), false)
-  assert.equal(projector.touchedSubagentIds().size, 0)
+  assert.deepEqual(projector.activeChildIds(subs, 0), [])
 })
 
 test('a missing transcript during retry cannot report success', async (t) => {
@@ -3353,7 +3440,6 @@ test('a missing transcript during retry cannot report success', async (t) => {
       (event) => events.push(event),
       60_000,
       () => false,
-      undefined,
       undefined,
       50,
     )
@@ -4345,8 +4431,6 @@ test(
       message(9, 'second-inbox-message', 'Continue after the response'),
     ])
     const items: ProviderTimelineItem[] = []
-    const usage = new Map<number, number>()
-    let wakeupInput: number | undefined
     const running = alive(
       settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
         signal: abort.signal,
@@ -4362,18 +4446,10 @@ test(
           { type: 'assistant_message', text: 'Reads finished.' },
         ],
         toolSnapshot: (id) => snapshots.get(id),
-        onStep: (step) => {
-          tracker.onStep(step)
-          usage.set(step, wakeupInput ?? 0)
-        },
-        onWakeupState: (state) => {
-          wakeupInput = state.wakeupUsage?.inputTokens
-        },
+        onStep: tracker.onStep,
       }),
     )
     await tracker.waitFor(9)
-    assert.equal(usage.get(8), 0)
-    assert.deepEqual(items.filter(isTerminalToolCall), [])
     await appendFile(
       f.path(parent),
       encode([
@@ -4443,8 +4519,6 @@ test(
       { step_index: 8, type: 'GENERIC', status: 'DONE', content: 'post 1' },
     ])
     const items: ProviderTimelineItem[] = []
-    const usage = new Map<number, number>()
-    let wakeupInput: number | undefined
     const running = alive(
       settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
         signal: abort.signal,
@@ -4456,17 +4530,10 @@ test(
           { type: 'assistant_message', text: 'in-rpc reply' },
         ],
         toolSnapshot: (id) => snapshots.get(id),
-        onStep: (step) => {
-          tracker.onStep(step)
-          usage.set(step, wakeupInput ?? 0)
-        },
-        onWakeupState: (state) => {
-          wakeupInput = state.wakeupUsage?.inputTokens
-        },
+        onStep: tracker.onStep,
       }),
     )
     await tracker.waitFor(8)
-    assert.equal(usage.get(5), 0)
     await appendFile(
       f.path(parent),
       encode([
@@ -4587,7 +4654,7 @@ test('running empty ACP content followed by status-only completion still recover
 
 test('anonymous live ask_question GENERIC(DONE) resumes foreground_active instead of staying foreground_idle', () => {
   const node = new BrainNode(parent, 'p', { allowInitialSpawnPrompt: false })
-  node.projector.bindLiveToolCallIds([], new Set())
+  node.projector.bindToolCallIds([])
   node.ingest({ step_index: 1, type: 'USER_INPUT', content: 'ask me' })
   node.ingest({
     step_index: 2,
@@ -4852,108 +4919,6 @@ test('in-RPC high-priority continuation is suppressed and excluded from wakeupUs
   }
 })
 
-test('advanceForegroundCursor handles partial offsets, allowSkip boundaries, and tool_call offsets', () => {
-  const segments = [
-    { type: 'assistant_message' as const, text: 'AlphaBetaGamma' },
-    { type: 'tool_call' as const, callId: 'call-1' },
-    { type: 'assistant_message' as const, text: 'OK' },
-    { type: 'assistant_message' as const, text: 'OK' },
-  ]
-  const msg = (text: string): ProviderTimelineItem => ({
-    type: 'assistant_message',
-    id: 'm',
-    text,
-  })
-  const tool = (callId: string): ProviderTimelineItem => ({
-    type: 'tool_call',
-    id: 't',
-    callId,
-    name: 'read_file',
-    status: 'running',
-    error: null,
-    detail: { type: 'unknown', input: null, output: null },
-  })
-
-  // Partial-offset matches advance sequentially through a merged segment.
-  const c1 = advanceForegroundCursor(
-    segments,
-    { index: 0, offset: 0 },
-    msg('Alpha') as Extract<
-      ProviderTimelineItem,
-      { type: 'assistant_message' }
-    >,
-    false,
-  )
-  assert.deepEqual(c1, { index: 0, offset: 5 })
-
-  // allowSkip=false rejects mid-segment mismatch, while allowSkip=true finds the later substring.
-  assert.equal(
-    advanceForegroundCursor(
-      segments,
-      c1!,
-      msg('Gamma') as Extract<
-        ProviderTimelineItem,
-        { type: 'assistant_message' }
-      >,
-      false,
-    ),
-    undefined,
-  )
-  const c2 = advanceForegroundCursor(
-    segments,
-    c1!,
-    msg('Gamma') as Extract<
-      ProviderTimelineItem,
-      { type: 'assistant_message' }
-    >,
-    true,
-  )
-  assert.deepEqual(c2, { index: 1, offset: 0 })
-
-  // tool_call requires offset === 0 when allowSkip=false, but can skip ahead when allowSkip=true.
-  assert.equal(
-    advanceForegroundCursor(
-      segments,
-      { index: 0, offset: 5 },
-      tool('call-1') as Extract<ProviderTimelineItem, { type: 'tool_call' }>,
-      false,
-    ),
-    undefined,
-  )
-  const c3 = advanceForegroundCursor(
-    segments,
-    { index: 0, offset: 5 },
-    tool('call-1') as Extract<ProviderTimelineItem, { type: 'tool_call' }>,
-    true,
-  )
-  assert.deepEqual(c3, { index: 2, offset: 0 })
-
-  // Repeated identical text consumes one segment at a time and stops after exhaustion.
-  const c4 = advanceForegroundCursor(
-    segments,
-    c3!,
-    msg('OK') as Extract<ProviderTimelineItem, { type: 'assistant_message' }>,
-    false,
-  )
-  assert.deepEqual(c4, { index: 3, offset: 0 })
-  const c5 = advanceForegroundCursor(
-    segments,
-    c4!,
-    msg('OK') as Extract<ProviderTimelineItem, { type: 'assistant_message' }>,
-    false,
-  )
-  assert.deepEqual(c5, { index: 4, offset: 0 })
-  assert.equal(
-    advanceForegroundCursor(
-      segments,
-      c5!,
-      msg('OK') as Extract<ProviderTimelineItem, { type: 'assistant_message' }>,
-      false,
-    ),
-    undefined,
-  )
-})
-
 test('re-waking a child across turns isolates prior failed grandchildren while retaining current-turn grandchildren across multi-wakeups', async () => {
   const f = await fixture()
   const grandchild2 = '55555555-5555-4555-8555-555555555555'
@@ -5159,7 +5124,6 @@ test('re-waking a child after Turn-1 retry timeout succeeds without Turn-1 retry
       'child',
       (e) => childEvents.push(e),
       5,
-      undefined,
       undefined,
       undefined,
       40,
@@ -5531,7 +5495,6 @@ test('follow-up send_message to a child stalled in retryPending never deadlocks 
       5,
       () => true,
       undefined,
-      undefined,
       40,
     )
     handles.push(childWatch)
@@ -5632,7 +5595,6 @@ test('follow-up send_message to a child stalled in retryPending never deadlocks 
       (e) => stEvents.push(e),
       5,
       () => false,
-      undefined,
       undefined,
       40,
     )
@@ -5774,19 +5736,16 @@ test('watchBrain does not advance turnFloor past child ERROR_MESSAGE on grandchi
       60_000,
       undefined,
       undefined,
-      undefined,
       200,
     )
     await handle.ready
     assert.equal(handle.isRunning(), true)
-    assert.equal(handle.resumePoint().afterStep, 1)
     // The retry warning arms its deadline on its own read pass, before the report lands.
     await appendFile(
       f.path(child),
       encode([message(2, grandchild, 'late grandchild report')]),
     )
     await handle.flush()
-    assert.equal(handle.resumePoint().afterStep, 2)
     assert.equal(handle.isRunning(), true)
     t.mock.timers.tick(200)
     await handle.flush()
@@ -6209,13 +6168,16 @@ test('historical question-continuation USER_INPUT preserves turnStartStep and to
   ]
 
   // A persisted continuation follows an unlogged question.
+  const subs = [
+    { conversationId: child, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 0 },
+  ]
   const replayNode = new BrainNode(parent, 'p', {
     allowInitialSpawnPrompt: false,
   })
   ingestAll(replayNode, spawnAndAsk(10))
   assert.equal(replayNode.turnStartStep, 10)
   assert.equal(replayNode.projector.hasPendingQuestion(), true)
-  assert.deepEqual([...replayNode.projector.touchedSubagentIds()], [child])
+  assert.deepEqual(replayNode.activeChildIds(subs, 9), [child])
 
   replayNode.ingest({
     step_index: 13,
@@ -6228,7 +6190,7 @@ test('historical question-continuation USER_INPUT preserves turnStartStep and to
     'question-continuation USER_INPUT must preserve turnStartStep when pending question is unconsumed',
   )
   assert.deepEqual(
-    [...replayNode.projector.touchedSubagentIds()],
+    replayNode.activeChildIds(subs, 9),
     [child],
     'question-continuation USER_INPUT must preserve touchedSubagents',
   )
@@ -6241,7 +6203,7 @@ test('historical question-continuation USER_INPUT preserves turnStartStep and to
     content: 'new turn',
   })
   assert.equal(replayNode.turnStartStep, 15)
-  assert.deepEqual([...replayNode.projector.touchedSubagentIds()], [])
+  assert.deepEqual(replayNode.activeChildIds(subs, 14), [])
 
   // Stateless replay of woken ask_question preserves node.wokeUp and works when a sibling tool precedes ask_question.
   const wokenReplayNode = new BrainNode(parent, 'p', {
@@ -6447,8 +6409,8 @@ test('isWokenActive and captureRuntimeEpoch fence pre-restart artifacts while de
   const epoch = await captureRuntimeEpoch(f.root, staleParent)
   assert.ok(epoch)
   assert.equal(epoch.afterStepIndex, 5)
-  assert.equal(epoch.preEpochReadIds.has('msg-deficit'), true)
-  assert.equal(epoch.ignoredMessages.has('msg-unread'), true)
+  assert.equal(epoch.ignoredMessageIds.has('msg-deficit'), true)
+  assert.equal(epoch.ignoredMessageIds.has('msg-unread'), true)
   assert.equal(epoch.ignoredSubagentIds.has(child), true)
   assert.equal(epoch.ignoredSubagentIds.has(racedChild), true)
   assert.equal(
@@ -6567,8 +6529,8 @@ test('drained pre-epoch ignored wakeup that logs post-epoch cannot offset a late
   const epoch = await captureRuntimeEpoch(f.root, parent)
   assert.ok(epoch)
   assert.equal(epoch.afterStepIndex, 2)
-  assert.equal(epoch.preEpochReadIds.has('msg-old'), true)
-  assert.equal(epoch.ignoredMessages.has('msg-unread'), true)
+  assert.equal(epoch.ignoredMessageIds.has('msg-old'), true)
+  assert.equal(epoch.ignoredMessageIds.has('msg-unread'), true)
 
   // Post-epoch turn drains the pre-epoch unread wakeup AND writes its SYSTEM_MESSAGE row.
   await f.deliver(parent, child, 'unread', true, 'msg-unread')
@@ -6636,8 +6598,8 @@ test('monotonic captureRuntimeEpoch preserves epoch fence across an O_TRUNC 0-by
     })
     assert.ok(duringTruncate)
     assert.equal(duringTruncate.afterStepIndex, 3)
-    assert.equal(duringTruncate.preEpochReadIds.has('msg-read'), true)
-    assert.equal(duringTruncate.ignoredMessages.has('msg-unread'), true)
+    assert.equal(duringTruncate.ignoredMessageIds.has('msg-read'), true)
+    assert.equal(duringTruncate.ignoredMessageIds.has('msg-unread'), true)
     assert.equal(duringTruncate.ignoredSubagentIds.has(child), true)
   })
 })
@@ -6655,7 +6617,7 @@ test('no-LF pre-epoch SYSTEM_MESSAGE completed later stays fenced and does not s
   const epoch = await captureRuntimeEpoch(f.root, parent)
   assert.ok(epoch)
   assert.equal(epoch.afterStepIndex, 3)
-  assert.equal(epoch.preEpochReadIds.has('msg-late'), true)
+  assert.equal(epoch.ignoredMessageIds.has('msg-late'), true)
 
   await appendFile(
     f.path(parent),
@@ -6854,466 +6816,6 @@ test(
     )
   },
 )
-
-type RecordedFileRead = {
-  position: number | null
-  length: number
-  bytesRead: number
-}
-
-type RecordedTranscriptPass = {
-  reset: boolean
-  stepIndices: number[]
-  fileReads: RecordedFileRead[]
-}
-
-function createRecordingReaderFactory() {
-  const passes: RecordedTranscriptPass[] = []
-  let created = 0
-  let activeReads: RecordedFileRead[] = []
-  const recordingOpen: typeof open = async (path, flags, mode) => {
-    const handle = await open(path, flags, mode)
-    return {
-      stat: () => handle.stat(),
-      close: () => handle.close(),
-      read: async (
-        buffer: Buffer,
-        offset: number,
-        length: number,
-        position: number | null,
-      ) => {
-        const result = await handle.read(buffer, offset, length, position)
-        activeReads.push({ position, length, bytesRead: result.bytesRead })
-        return result
-      },
-    } as unknown as Awaited<ReturnType<typeof open>>
-  }
-  class RecordingTranscriptReader extends TranscriptReader {
-    constructor() {
-      super(recordingOpen)
-      created++
-    }
-    override async read(root: string, nativeId: string) {
-      const fileReads: RecordedFileRead[] = []
-      activeReads = fileReads
-      const result = await super.read(root, nativeId)
-      passes.push({
-        reset: result.reset,
-        stepIndices: result.rows.map((row) => Number(row.step_index)),
-        fileReads,
-      })
-      return result
-    }
-  }
-  return {
-    passes,
-    createdCount: () => created,
-    createReader: () => new RecordingTranscriptReader(),
-  }
-}
-
-test('BackgroundWorkProbe reads incrementally across appends and tracks background task lifecycle', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  const spy = createRecordingReaderFactory()
-  const probe = new BackgroundWorkProbe(spy.createReader)
-  const taskId = `${parent}/task-bg-1`
-
-  const initialRows: Row[] = [
-    { step_index: 0, type: 'USER_INPUT', content: 'x'.repeat(16_384) },
-    done(1, 'idle'),
-  ]
-  const initialSize = Buffer.byteLength(encode(initialRows))
-  await f.put(parent, initialRows)
-
-  assert.equal(await probe.hasActiveWork(f.root, parent), false)
-  assert.equal(spy.createdCount(), 1)
-  assert.equal(spy.passes.length, 1)
-  assert.equal(spy.passes[0].reset, true)
-  assert.deepEqual(spy.passes[0].stepIndices, [0, 1])
-  assert.deepEqual(spy.passes[0].fileReads, [
-    { position: 0, length: initialSize, bytesRead: initialSize },
-  ])
-
-  const startTaskBytes = encode([
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'bg-1',
-          name: 'run_command',
-          args: { CommandLine: 'sleep 30' },
-        },
-      ],
-    },
-    {
-      step_index: 3,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${taskId}\n`,
-    },
-  ])
-  const startTaskSize = Buffer.byteLength(startTaskBytes)
-  await appendFile(f.path(parent), startTaskBytes)
-
-  assert.equal(await probe.hasActiveWork(f.root, parent), true)
-  assert.equal(spy.createdCount(), 1)
-  assert.equal(spy.passes.length, 2)
-  assert.equal(spy.passes[1].reset, false)
-  assert.deepEqual(spy.passes[1].stepIndices, [2, 3])
-  assert.deepEqual(spy.passes[1].fileReads.at(-1), {
-    position: initialSize,
-    length: startTaskSize,
-    bytesRead: startTaskSize,
-  })
-
-  const finishTaskBytes = encode([
-    {
-      step_index: 4,
-      type: 'SYSTEM_MESSAGE',
-      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-08T17:00:00Z sender=${taskId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskId}" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
-    },
-    done(5, 'all done'),
-  ])
-  const finishTaskSize = Buffer.byteLength(finishTaskBytes)
-  await appendFile(f.path(parent), finishTaskBytes)
-
-  assert.equal(await probe.hasActiveWork(f.root, parent), false)
-  assert.equal(spy.createdCount(), 1)
-  assert.equal(spy.passes.length, 3)
-  assert.equal(spy.passes[2].reset, false)
-  assert.deepEqual(spy.passes[2].stepIndices, [4, 5])
-  assert.deepEqual(spy.passes[2].fileReads.at(-1), {
-    position: initialSize + startTaskSize,
-    length: finishTaskSize,
-    bytesRead: finishTaskSize,
-  })
-})
-
-test('BackgroundWorkProbe respects includeDaemons, recovers from O_TRUNC rewrites, and resets on runtimeEpoch change', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  const spy = createRecordingReaderFactory()
-  const probe = new BackgroundWorkProbe(spy.createReader)
-  const daemonTaskId = `${parent}/task-daemon`
-  const rewriteTaskId = `${parent}/task-rewrite`
-
-  await f.put(parent, [
-    { step_index: 0, type: 'USER_INPUT', content: 'schedule cron' },
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'cron-1',
-          name: 'schedule',
-          args: {
-            CronExpression: '*/5 * * * *',
-            IsDaemon: true,
-            Prompt: 'tick',
-          },
-        },
-      ],
-    },
-    {
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${daemonTaskId}\n`,
-    },
-    done(3, 'scheduled'),
-  ])
-
-  assert.equal(
-    await probe.hasActiveWork(f.root, parent, { includeDaemons: false }),
-    false,
-  )
-  assert.equal(
-    await probe.hasActiveWork(f.root, parent, { includeDaemons: true }),
-    true,
-  )
-  assert.equal(spy.createdCount(), 1)
-  assert.equal(spy.passes[1].reset, false)
-  assert.deepEqual(spy.passes[1].stepIndices, [])
-
-  // In-place O_TRUNC rewrite replacing the daemon with a non-daemon background task.
-  await f.rewrite(parent, [
-    { step_index: 0, type: 'USER_INPUT', content: 'rewritten' },
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'bg-rw',
-          name: 'run_command',
-          args: { CommandLine: 'sleep 10' },
-        },
-      ],
-    },
-    {
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${rewriteTaskId}\n`,
-    },
-  ])
-
-  assert.equal(await probe.hasActiveWork(f.root, parent), true)
-  assert.equal(spy.createdCount(), 1)
-  assert.equal(spy.passes[2].reset, true)
-  assert.deepEqual(spy.passes[2].stepIndices, [0, 1, 2])
-
-  // Capturing a new runtimeEpoch fences the pre-epoch background task and resets probe state.
-  const epoch = await captureRuntimeEpoch(f.root, parent)
-  assert.ok(epoch)
-  assert.equal(
-    await probe.hasActiveWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-  assert.equal(spy.createdCount(), 2)
-  assert.equal(spy.passes[3].reset, true)
-
-  // Post-epoch unread/read wakeup tracking works incrementally and survives O_TRUNC under the same epoch.
-  await f.deliver(parent, child, 'fresh', true, 'msg-fresh')
-  assert.equal(
-    await probe.hasActiveWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    true,
-  )
-  assert.equal(spy.createdCount(), 2)
-  assert.equal(spy.passes[4].reset, false)
-
-  await appendFile(
-    f.path(parent),
-    encode([message(3, child, 'fresh'), done(4, 'handled')]),
-  )
-  assert.equal(
-    await probe.hasActiveWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-  assert.equal(spy.createdCount(), 2)
-  assert.equal(spy.passes[5].reset, false)
-  assert.deepEqual(spy.passes[5].stepIndices, [3, 4])
-
-  await f.rewrite(parent, [
-    { step_index: 0, type: 'USER_INPUT', content: 'rewritten' },
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'bg-rw',
-          name: 'run_command',
-          args: { CommandLine: 'sleep 10' },
-        },
-      ],
-    },
-    {
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${rewriteTaskId}\n`,
-    },
-    message(3, child, 'fresh'),
-    done(4, 'handled after rewrite'),
-  ])
-  assert.equal(
-    await probe.hasActiveWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-  assert.equal(spy.createdCount(), 2)
-  assert.equal(spy.passes[6].reset, true)
-})
-
-test('BackgroundWorkProbe.sync warms the cursor and serializes concurrent calls on the lane', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  const spy = createRecordingReaderFactory()
-  const probe = new BackgroundWorkProbe(spy.createReader)
-  const taskId = `${parent}/task-sync`
-
-  const initialRows: Row[] = [
-    { step_index: 0, type: 'USER_INPUT', content: 'y'.repeat(16_384) },
-    done(1, 'warm'),
-  ]
-  const initialSize = Buffer.byteLength(encode(initialRows))
-  await f.put(parent, initialRows)
-
-  await probe.sync(f.root, parent)
-  assert.equal(spy.createdCount(), 1)
-  assert.equal(spy.passes.length, 1)
-  assert.equal(spy.passes[0].reset, true)
-  assert.deepEqual(spy.passes[0].stepIndices, [0, 1])
-
-  assert.equal(await probe.hasActiveWork(f.root, parent), false)
-  assert.equal(spy.createdCount(), 1)
-  assert.equal(spy.passes.length, 2)
-  assert.equal(spy.passes[1].reset, false)
-  assert.deepEqual(spy.passes[1].stepIndices, [])
-  const probeBytesRead = spy.passes[1].fileReads.reduce(
-    (sum, r) => sum + r.bytesRead,
-    0,
-  )
-  assert.ok(
-    probeBytesRead < initialSize,
-    `expected warmed hasActiveWork to avoid rescanning full ${initialSize}-byte transcript (read ${probeBytesRead})`,
-  )
-
-  // Concurrent sync() + hasActiveWork() serialize without interleaving on the shared reader.
-  const readerGate = createGatedChildReader(parent)
-  let inFlightReads = 0
-  let maxConcurrentReads = 0
-  const serializedOrder: string[] = []
-  const gatedProbe = new BackgroundWorkProbe(() => {
-    const inner = readerGate.createTranscriptReader()
-    return new (class extends TranscriptReader {
-      override async read(root: string, nativeId: string) {
-        inFlightReads++
-        maxConcurrentReads = Math.max(maxConcurrentReads, inFlightReads)
-        try {
-          return await inner.read(root, nativeId)
-        } finally {
-          inFlightReads--
-        }
-      }
-    })()
-  })
-  t.after(() => readerGate.release())
-  readerGate.arm()
-  const syncPromise = gatedProbe
-    .sync(f.root, parent)
-    .then(() => serializedOrder.push('sync'))
-  await readerGate.entered
-  await appendFile(
-    f.path(parent),
-    encode([
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'bg-sync',
-            name: 'run_command',
-            args: { CommandLine: 'sleep 20' },
-          },
-        ],
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${taskId}\n`,
-      },
-    ]),
-  )
-  const activePromise = gatedProbe.hasActiveWork(f.root, parent).then((res) => {
-    serializedOrder.push('hasActiveWork')
-    return res
-  })
-  readerGate.release()
-  const [, active] = await Promise.all([syncPromise, activePromise])
-  assert.equal(active, true)
-  assert.equal(maxConcurrentReads, 1)
-  assert.deepEqual(serializedOrder, ['sync', 'hasActiveWork'])
-})
-
-test('BackgroundWorkProbe fails closed on corrupt appended JSONL and recovers from raced empty-reset rewrites', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  const parent = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
-  const taskId = 'bg-corrupt-guard'
-
-  // 1. Corrupt appended JSONL line on a warm probe must reject (fail closed) rather than resetting node to false.
-  const corruptProbe = new BackgroundWorkProbe()
-  await f.put(parent, [
-    { step_index: 0, type: 'USER_INPUT', content: 'start' },
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'bg-1',
-          name: 'run_command',
-          args: { CommandLine: 'sleep 30' },
-        },
-      ],
-    },
-    {
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${taskId}\n`,
-    },
-  ])
-  assert.equal(await corruptProbe.hasActiveWork(f.root, parent), true)
-
-  await appendFile(f.path(parent), '{"step_index":3,"type":"broken"\n')
-  await assert.rejects(corruptProbe.hasActiveWork(f.root, parent), SyntaxError)
-
-  // 2. Raced mid-O_TRUNC rewrite returning { rows: [], reset: true } on first read retries once and ingests replacement rows.
-  const replacementRows = [
-    { step_index: 0, type: 'USER_INPUT', content: 'rewritten' },
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'bg-2',
-          name: 'run_command',
-          args: { CommandLine: 'sleep 30' },
-        },
-      ],
-    },
-    {
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${taskId}\n`,
-    },
-  ]
-  const readResponses: Array<Awaited<ReturnType<TranscriptReader['read']>>> = [
-    {
-      rows: [
-        { step_index: 0, type: 'USER_INPUT', content: 'initial' },
-        done(1, 'idle'),
-      ],
-      reset: true,
-      mtimeMs: T0,
-    },
-    { rows: [], reset: true, mtimeMs: T0 },
-    { rows: replacementRows, reset: true, mtimeMs: T0 },
-  ]
-  const racedProbe = new BackgroundWorkProbe(
-    () =>
-      new (class extends TranscriptReader {
-        override async read() {
-          return readResponses.shift()!
-        }
-      })(),
-  )
-  assert.equal(await racedProbe.hasActiveWork(f.root, parent), false)
-  assert.equal(await racedProbe.hasActiveWork(f.root, parent), true)
-  assert.equal(readResponses.length, 0)
-})
 
 test('schedule with IsDaemon: true is a standing daemon while non-daemon CronExpression stays blocking and counts down MaxIterations', async (t) => {
   const f = await fixture()
@@ -7756,18 +7258,7 @@ test('settleBrainTurn resets stall watchdog after a host-sleep clock jump and st
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
 
   const items: ProviderTimelineItem[] = []
-  const obs = new BrainTurnObservation(
-    f.root,
-    parent,
-    'p',
-    -1,
-    {
-      isCurrent: () => true,
-      onUsage: () => {},
-      onItem: (item) => items.push(item),
-    },
-    200,
-  )
+  const obs = manualObs()
   const abort = new AbortController()
   t.after(async () => {
     abort.abort()
@@ -8012,25 +7503,16 @@ test('settleBrainTurn ignores stale readHiddenError when transcript settles mid-
   t.after(() => f.close())
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
 
-  // 1. Transcript settles while readHiddenError is in flight: foldVersion invalidates the stale check.
+  // 1. Transcript settles while readHiddenError is in flight: stale check is discarded.
   const sRace = randomUUID()
   await f.put(sRace, [{ step_index: 1, type: 'USER_INPUT', content: 'race' }])
-  const obsRace = new BrainTurnObservation(
-    f.root,
-    sRace,
-    'race',
-    -1,
-    { isCurrent: () => true, onUsage: () => {}, onItem: () => {} },
-    60_000,
-  )
-  t.after(() => obsRace.dispose())
   let releaseHidden!: (value: string | undefined) => void
   let markEntered!: () => void
   const hiddenStarted = new Promise<void>((resolve) => {
     markEntered = resolve
   })
   const racePromise = settleBrainTurn(f.root, sRace, 'race', () => {}, {
-    observation: obsRace,
+    pollIntervalMs: 5,
     stallTimeoutMs: 120_000,
     readHiddenError: () => {
       markEntered()
@@ -8044,7 +7526,6 @@ test('settleBrainTurn ignores stale readHiddenError when transcript settles mid-
     { step_index: 1, type: 'USER_INPUT', content: 'race' },
     done(2, 'actually completed'),
   ])
-  await flushObs(obsRace)
   releaseHidden('NOT_FOUND (404): stale error')
   const raceResult = await racePromise
   assert.equal(raceResult.status, 'completed')
@@ -8052,14 +7533,7 @@ test('settleBrainTurn ignores stale readHiddenError when transcript settles mid-
   // 2. Genuine stall with no hidden error still triggers final readHiddenError check and stalls cleanly.
   const sStall = randomUUID()
   await f.put(sStall, [{ step_index: 1, type: 'USER_INPUT', content: 'hang' }])
-  const obsStall = new BrainTurnObservation(
-    f.root,
-    sStall,
-    'stall',
-    -1,
-    { isCurrent: () => true, onUsage: () => {}, onItem: () => {} },
-    60_000,
-  )
+  const obsStall = manualObs()
   t.after(() => obsStall.dispose())
   let hiddenCalls = 0
   const stallPromise = settleBrainTurn(f.root, sStall, 'stall', () => {}, {
