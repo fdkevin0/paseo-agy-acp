@@ -1,7555 +1,2168 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { randomUUID as uid } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
-import { test, type TestContext } from 'node:test'
-import {
-  mkdir,
-  open,
-  readFile,
-  writeFile,
-  appendFile,
-  rename,
-  rm,
-  symlink,
-} from 'node:fs/promises'
+import * as fs from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { test, type TestContext } from 'node:test'
 import { MessageChannel } from 'node:worker_threads'
-import {
-  captureRuntimeEpoch,
-  hasActiveBackgroundWork,
-  settleBrainTurn as settleBrainTurnReal,
-  watchBrain,
-  type BrainWatchHandle,
-  type SettleBrainOptions,
-} from '../server/brain.ts'
-import {
-  compactionEvents,
-  createEventCollector,
-  deferred,
-  flushObs,
-  sequenceDouble,
-  toolCalls,
-  writeFileAtomic,
-} from './helpers.ts'
-import recordedWakeup from './fixtures/agy-1.5.12-wakeup.json' with { type: 'json' }
-import {
-  countRowMessages,
-  isRestartNotice,
-  readInboxState,
-  readLastStepIndex,
-  readSubagents,
-  TranscriptReader,
-} from '../server/brain-io.ts'
-import {
-  BrainNode,
-  BrainTranscriptProjector,
-} from '../server/brain-projector.ts'
-import {
-  child,
-  done,
-  encode,
-  fixture,
-  grandchild,
-  invoke,
-  message,
-  parent,
-  report,
-  type Row,
-} from './brain-fixtures.ts'
-import { SubagentRegistry } from '../server/subagents.ts'
+import * as B from '../server/brain.ts'
+import * as BS from '../server/brain-store.ts'
 import { Timeline } from '../server/mapping.ts'
+import { SubagentRegistry } from '../server/subagents.ts'
 import type {
-  ProviderEvent,
-  ProviderTimelineItem,
+  ProviderEvent as Ev,
+  ProviderTimelineItem as Item,
 } from '@getpaseo/plugin/server/provider'
+import * as F from './brain-fixtures.ts'
+import * as H from './helpers.ts'
 
+const { BrainNode } = B
+const { StepDedupe, TranscriptReader } = BS
+const { child: C, done, encode, errorStep: err, genericStep: gen } = F
+const { grandchild: G, invoke: inv, message: msg, parent: P } = F
+const { plannerStep: pln, report: rep, userStep: usr } = F
 const T0 = 1_700_000_000_000
+const R_ALL =
+  '[Notice] All your subagents and background tasks have been stopped due to server restart.'
+const R_BG =
+  '[Notice] All your background tasks have been stopped due to server restart.'
+const R_SHORT =
+  '[Notice] All your subagents and background tasks have been stopped'
+const ib0: BS.InboxState = {
+  messages: [],
+  readIds: new Set(),
+  unconsumedHighPriority: [],
+  consumedNonUserCount: 0,
+  stepCallIds: new Map(),
+}
 
-/** settleBrainTurn's poll timer is unref'd; hold the event loop open while awaiting it. */
-function alive<T>(promise: Promise<T>): Promise<T> {
+type R = F.Row
+type Rec = Record<string, unknown>
+type ToolI = H.ToolCallTimelineItem
+type SettleO = B.SettleBrainOptions & { obs?: ManualReader }
+type Ep = Awaited<ReturnType<typeof B.captureRuntimeEpoch>>
+type Col = ReturnType<typeof H.createEventCollector>
+type TcSpec = readonly [string, string?, Rec?]
+type TurnF = { sid?: string; turnId?: string; match?: RegExp; exact?: string }
+
+const eq: typeof assert.equal = assert.equal
+const deq: typeof assert.deepEqual = assert.deepEqual
+const ok: typeof assert.ok = assert.ok
+const ids = (n: number) => Array.from({ length: n }, uid)
+const alive = <T>(p: Promise<T>): Promise<T> => {
   const { port1, port2 } = new MessageChannel()
   port1.on('message', () => {})
-  return promise.finally(() => {
-    port1.close()
-    port2.close()
-  })
+  return p.finally(() => (port1.close(), port2.close()))
 }
-function closeHandles(handles: readonly BrainWatchHandle[]): void {
-  for (const close of handles) close()
-}
-type ForegroundAcpSegment =
-  | { type: 'assistant_message'; text: string }
-  | { type: 'reasoning'; text: string }
-  | { type: 'tool_call'; callId: string }
 
 class ManualReader extends TranscriptReader {
-  private reads = 0
-  private waiting = false
-  private finished = false
-  private gate = deferred<void>()
-  private arrived = deferred<void>()
-  private done = deferred<void>()
-
-  override async read(root: string, nativeId: string) {
-    if (this.reads++ > 0 && !this.finished) {
-      this.waiting = true
-      this.arrived.resolve()
-      await this.gate.promise
+  private n = 0
+  private w = false
+  private end = false
+  private g = H.deferred<void>()
+  private a = H.deferred<void>()
+  private fin = H.deferred<void>()
+  override async read(root: string, id: string) {
+    if (this.n++ > 0 && !this.end) {
+      this.w = true
+      this.a.resolve()
+      await this.g.promise
     }
-    return super.read(root, nativeId)
+    return super.read(root, id)
   }
-
   async poll() {
-    if (this.finished) return
-    if (!this.waiting)
-      await Promise.race([this.arrived.promise, this.done.promise])
-    if (this.finished) return
-    this.waiting = false
-    const release = this.gate
-    this.gate = deferred()
-    this.arrived = deferred()
-    release.resolve()
-    await Promise.race([this.arrived.promise, this.done.promise])
+    if (this.end) return
+    if (!this.w) await Promise.race([this.a.promise, this.fin.promise])
+    if (this.end) return
+    this.w = false
+    const rel = this.g
+    ;[this.g, this.a] = [H.deferred(), H.deferred()]
+    rel.resolve()
+    await Promise.race([this.a.promise, this.fin.promise])
   }
-
   finish() {
-    if (this.finished) return
-    this.finished = true
-    this.gate.resolve()
-    this.arrived.resolve()
-    this.done.resolve()
-  }
-
-  async dispose() {
-    this.finish()
+    if (this.end) return
+    this.end = true
+    this.g.resolve()
+    this.a.resolve()
+    this.fin.resolve()
   }
 }
 
-function manualObs(
-  _root?: string,
-  _nativeId?: string,
-  _minStepIndex = -1,
-  _onItem: (item: ProviderTimelineItem) => void = () => {},
-) {
-  return new ManualReader()
+type DelO = { id?: string; name?: string; body?: string; read?: boolean }
+type WO = {
+  poll?: number
+  pAct?: () => boolean
+  retryMs?: number
+  reader?: BS.TranscriptReader
 }
+type RegEx = Partial<ConstructorParameters<typeof SubagentRegistry>[0]>
 
-function settleBrainTurn(
-  root: string,
-  nativeId: string,
-  sessionId: string,
-  onItem: (
-    item: ProviderTimelineItem,
-    ts?: string,
-    toolResult?: { rawOutput: unknown },
-  ) => void,
-  opts: SettleBrainOptions & {
-    observation?: ManualReader
-    foregroundAcp?: readonly ForegroundAcpSegment[]
-  } = {},
-) {
-  const { observation, foregroundAcp, ...rest } = opts
-  const fgText =
-    rest.foregroundText ??
-    foregroundAcp
-      ?.filter(
-        (s): s is { type: 'assistant_message'; text: string } =>
-          s.type === 'assistant_message',
-      )
-      .map((s) => s.text)
-      .join('')
-  const fgTools =
-    rest.foregroundToolCallIds ??
-    foregroundAcp
-      ?.filter(
-        (s): s is { type: 'tool_call'; callId: string } =>
-          s.type === 'tool_call',
-      )
-      .map((s) => s.callId)
-  if (observation)
-    rest.signal?.addEventListener('abort', () => observation.finish(), {
-      once: true,
-    })
-  const promise = settleBrainTurnReal(root, nativeId, sessionId, onItem, {
-    ...rest,
-    ...(fgText ? { foregroundText: fgText } : {}),
-    ...(fgTools ? { foregroundToolCallIds: fgTools } : {}),
-    ...(observation
-      ? { reader: observation, pollIntervalMs: rest.pollIntervalMs ?? 1 }
-      : {}),
-  })
-  return observation ? promise.finally(() => observation.finish()) : promise
-}
-function createStepTracker() {
-  const emitter = new EventEmitter()
-  let highest = -1
-  return {
-    onStep(step: number) {
-      highest = Math.max(highest, step)
-      emitter.emit(String(step))
-    },
-    waitFor(step: number): Promise<unknown> {
-      if (highest >= step) return Promise.resolve()
-      return once(emitter, String(step))
-    },
+async function mkFix(t: TestContext) {
+  const f = await F.fixture()
+  t.after(() => f.close())
+  const U = undefined
+  const mkObs = () => {
+    const [obs, abort] = [new ManualReader(), new AbortController()]
+    t.after(() => (abort.abort(), obs.finish()))
+    return { obs, abort }
   }
-}
-function projectAll(projector: BrainTranscriptProjector, rows: readonly Row[]) {
-  for (const row of rows) projector.project(row)
-}
-function ingestAll(node: BrainNode, rows: readonly Row[]) {
-  for (const row of rows) node.ingest(row)
-}
-function eventKindSummary(event: ProviderEvent): string {
-  if (event.type === 'session.turn') return `turn:${event.state}`
-  if (event.type === 'timeline.item') {
-    const status = 'status' in event.item ? event.item.status : ''
-    return `${event.item.type}:${status}`
+  const settle = (id: string, o: SettleO = {}, onI = (_: Item) => {}) => {
+    const { obs, ...rest } = o
+    if (obs)
+      rest.signal?.addEventListener('abort', () => obs.finish(), { once: true })
+    const pi = obs ? 1 : 5
+    const opts = { pollIntervalMs: pi, ...rest, ...(obs && { reader: obs }) }
+    const p = alive(B.settleBrainTurn(f.root, id, 'p', onI, opts))
+    return obs ? p.finally(() => obs.finish()) : p
   }
-  return event.type
-}
-function itemTag(item: ProviderTimelineItem): string {
-  if (item.type === 'tool_call')
-    return `${item.type}:${item.callId}:${item.status}`
-  const text = 'text' in item ? item.text : ''
-  return `${item.type}:${text}`
-}
-function toolCallIdOrType(item: ProviderTimelineItem): string {
-  return item.type === 'tool_call' ? `${item.callId}:${item.status}` : item.type
-}
-function errorIdOrType(item: ProviderTimelineItem): string {
-  return item.type === 'error' ? item.id : item.type
-}
-function shellOutput(
-  item: Extract<ProviderTimelineItem, { type: 'tool_call' }>,
-): string {
-  return item.detail.type === 'shell' ? (item.detail.output?.trim() ?? '') : ''
-}
-function isTerminalToolCall(
-  item: ProviderTimelineItem,
-): item is Extract<ProviderTimelineItem, { type: 'tool_call' }> {
-  return item.type === 'tool_call' && item.status !== 'running'
-}
-function completedToolOutputs(
-  items: readonly ProviderTimelineItem[],
-): [string | undefined, string | undefined][] {
-  const result: [string | undefined, string | undefined][] = []
-  for (const item of items) {
-    if (
-      item.type !== 'tool_call' ||
-      item.status !== 'completed' ||
-      item.detail.type === 'unknown'
+  const start = (id: string, o: SettleO = {}) => {
+    const { obs, abort } = mkObs()
+    const [items, em] = [[] as Item[], new EventEmitter()]
+    let [hi, doneF] = [-1, false]
+    const onStep = (s: number) => ((hi = Math.max(hi, s)), em.emit(String(s)))
+    const opts = { signal: abort.signal, obs, onStep, ...o }
+    const onI = (i: Item) => items.push(i)
+    const run = settle(id, opts, onI).then((r) => ((doneF = true), r))
+    const wait = (s: number) => (hi >= s ? Promise.resolve() : once(em, `${s}`))
+    const tickIdle = async (ms: number) => (
+      t.mock.timers.tick(ms),
+      await H.flushObs(obs),
+      eq(doneF, false)
     )
-      continue
-    const text =
-      item.detail.type === 'shell'
-        ? item.detail.output
-        : item.detail.type === 'plain_text'
-          ? item.detail.text
-          : ''
-    result.push([item.callId, text])
+    const waitIdle = async (s: number) => (
+      await wait(s),
+      await H.flushObs(obs),
+      eq(doneF, false)
+    )
+    const isDone = () => doneF
+    return { obs, abort, items, wait, run, tickIdle, waitIdle, isDone }
   }
-  return result
-}
-function turnStates(events: readonly ProviderEvent[]): string[] {
-  return events
-    .filter(
-      (e): e is Extract<ProviderEvent, { type: 'session.turn' }> =>
-        e.type === 'session.turn',
-    )
-    .map((e) => e.state)
-}
-function turnIdsAndStates(events: readonly ProviderEvent[]): string[] {
-  return events
-    .filter(
-      (e): e is Extract<ProviderEvent, { type: 'session.turn' }> =>
-        e.type === 'session.turn',
-    )
-    .map((e) => `${e.turnId}:${e.state}`)
-}
-function assistantTextsFromEvents(events: readonly ProviderEvent[]): string[] {
-  return events
-    .filter(
-      (
-        e,
-      ): e is Extract<ProviderEvent, { type: 'timeline.item' }> & {
-        item: Extract<ProviderTimelineItem, { type: 'assistant_message' }>
-      } => e.type === 'timeline.item' && e.item.type === 'assistant_message',
-    )
-    .map((e) => e.item.text)
-}
-function turnAndReplySummary(events: readonly ProviderEvent[]): string[] {
-  const result: string[] = []
-  for (const e of events) {
-    if (e.type === 'session.turn') result.push(`${e.turnId}:${e.state}`)
-    else if (e.type === 'timeline.item' && e.item.type === 'assistant_message')
-      result.push(e.item.text)
+  type ActO = Parameters<typeof B.hasActiveBackgroundWork>[2]
+  const act = (id: string, o?: ActO) => B.hasActiveBackgroundWork(f.root, id, o)
+  const actD = (id: string, ep?: Ep) =>
+    act(id, { includeDaemons: true, ...(ep && { runtimeEpoch: ep }) })
+  const sub = (p: string, c: string, s?: number, cid?: string) =>
+    f.subagent(p, c, 'SUBAGENT_STATE_ALIVE', s, cid)
+  const watchRaw = (...a: Parameters<typeof B.watchBrain>) => {
+    const h = B.watchBrain(...a)
+    t.after(() => h())
+    return h
   }
-  return result
-}
-
-test('parent waits for the terminal child report, then its own response, without timestamp assumptions', async () => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const items: ProviderTimelineItem[] = []
-  const obs = manualObs(f.root, parent, -1, (item) => items.push(item))
-  let running: Promise<unknown> | undefined
-  try {
-    await f.put(parent, invoke(child))
-    await f.subagent(parent, child)
-    await f.put(child, [
-      message(0, parent, 'work'),
-      ...report(
-        parent,
-        'Report quotes: All your subagents and background tasks have been',
-      ),
-      {
-        step_index: 4,
-        type: 'PLANNER_RESPONSE',
-        tool_calls: [
-          { id: 'work', name: 'view_file', args: { Path: '/tmp/input' } },
-        ],
-      },
-    ])
-    const progressMsgId = await f.deliver(
-      parent,
-      child,
-      'Report quotes: All your subagents and background tasks have been',
-      false,
-    )
-    const steps = createStepTracker()
-    const step4Seen = steps.waitFor(4)
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        signal: abort.signal,
-        minStepIndex: -1,
-        observation: obs,
-        onStep: steps.onStep,
-      }),
-    ).then((result) => {
-      settled = true
-      return result
-    })
-    await step4Seen
-    await flushObs(obs)
-    assert.equal(settled, false, 'an unfinished child cannot settle the parent')
-    await f.deliver(
-      parent,
-      child,
-      'Report quotes: All your subagents and background tasks have been',
-      true,
-      progressMsgId,
-    )
-    const step6Seen = steps.waitFor(6)
-    await appendFile(
-      f.path(parent),
-      encode([
-        message(
-          5,
-          child,
-          'Report quotes: All your subagents and background tasks have been',
-        ),
-        done(6, 'still waiting'),
-      ]),
-    )
-    await flushObs(obs)
-    await step6Seen
-    await flushObs(obs)
-    assert.equal(
-      settled,
-      false,
-      'an earlier progress report cannot stand in for the final report',
-    )
-    const finalMsgId = await f.deliver(parent, child, 'Final report', false)
-    await appendFile(
-      f.path(child),
-      encode([
-        {
-          step_index: 5,
-          type: 'GENERIC',
-          status: 'DONE',
-          content: 'read complete',
-        },
-        ...report(parent, 'Final report', 6),
-      ]),
-    )
-    await flushObs(obs)
-    await flushObs(obs)
-    assert.equal(
-      settled,
-      false,
-      'unread final report in parent inbox must block parent completion',
-    )
-    await f.deliver(parent, child, 'Final report', true, finalMsgId)
-    const step7Seen = steps.waitFor(7)
-    await appendFile(
-      f.path(parent),
-      encode([message(7, child, 'Final report')]),
-    )
-    await flushObs(obs)
-    await step7Seen
-    await flushObs(obs)
-    assert.equal(
-      settled,
-      false,
-      'delivery must be followed by a parent response',
-    )
-    await appendFile(
-      f.path(parent),
-      encode([
-        {
-          ...done(8, 'Summary'),
-          input_tokens: 100,
-          output_tokens: 20,
-          cache_read_tokens: 30,
-        },
-      ]),
-    )
-    await flushObs(obs)
-    assert.deepEqual(await running, {
-      status: 'completed',
-      lastStepUsage: {
-        inputTokens: 100,
-        outputTokens: 20,
-        cachedReadTokens: 30,
-      },
-      wokeUp: true,
-      wakeupUsage: {
-        inputTokens: 100,
-        outputTokens: 20,
-        cachedReadTokens: 30,
-      },
-    })
-    assert.equal(
-      items.some((item) => item.type === 'assistant_message'),
-      false,
-    )
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running
-    await f.close()
+  const del = (
+    to: string,
+    fr: string,
+    s: number,
+    cid: string,
+    o: DelO = {},
+  ) => {
+    const [id, name] = [o.id ?? cid, o.name ?? 'send_message']
+    const tool = { conversationId: fr, stepIndex: s, name, callId: cid }
+    return f.deliver(to, fr, o.body ?? id, o.read ?? true, id, tool)
   }
-})
-
-test('nested child completion uses delivered reports and sending to parent never creates a dependency cycle', async () => {
-  const f = await fixture()
-  const collector = createEventCollector()
-  let stop: BrainWatchHandle | undefined
-  try {
-    await f.subagent(child, grandchild)
-    await f.put(grandchild, [
-      message(0, child, 'work'),
-      ...report(child, 'Grandchild report'),
-    ])
-    await f.deliver(child, grandchild, 'Grandchild report', true)
-    await f.subagent(parent, child)
-    await f.put(child, [
-      message(0, parent, 'work'),
-      ...invoke(grandchild).slice(1),
-      message(5, grandchild, 'Grandchild report'),
-      ...report(parent, 'Child report', 6),
-    ])
-    stop = watchBrain(f.root, child, 'c', collector.emit, 5)
-    await collector.wait(
-      (event) => event.type === 'session.turn' && event.state === 'completed',
-    )
-    await f.deliver(parent, child, 'Child report', true)
-    await f.put(parent, [
-      ...invoke(child),
-      message(5, child, 'Child report'),
-      done(6, 'Summary'),
-    ])
-    assert.deepEqual(await settleBrainTurn(f.root, parent, 'p', () => {}), {
-      status: 'completed',
-      lastStepUsage: undefined,
-      wokeUp: true,
-    })
-  } finally {
-    stop?.()
-    await f.close()
+  const delBg = (
+    to: string,
+    tid: string,
+    s: number,
+    cid: string,
+    id: string,
+    body: string,
+  ) => del(to, tid, s, cid, { id, name: 'run_command', body })
+  const watch = async (id: string, sid = 'child', o: WO = {}) => {
+    const ev: Ev[] = []
+    const push = (e: Ev) => ev.push(e)
+    const { poll = 5, pAct, retryMs, reader } = o
+    const h = watchRaw(f.root, id, sid, push, poll, pAct, U, retryMs, U, reader)
+    await h.ready
+    return { h, ev }
   }
-})
-
-test('quoted restart notices do not clear background work', () => {
-  const projector = new BrainTranscriptProjector(parent)
-  const notice =
-    '[Notice] All your subagents and background tasks have been stopped due to server restart.'
-  projectAll(projector, invoke(child))
-  projector.project({
-    step_index: 5,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [{ name: 'run_command', args: { CommandLine: 'work' } }],
-  })
-  projector.project({
-    step_index: 6,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: `Tool is running as a background task with task id: ${parent}/task-6`,
-  })
-  projector.project(message(7, child, notice))
-  projector.project(message(8, 'system', `A report quotes: ${notice}`))
-  assert.equal(projector.hasBackground(), true, 'background work is retained')
-  projector.project(message(9, 'system', notice))
-  assert.equal(projector.hasBackground(), false)
-})
-
-test('watching retains split UTF-8 records, resets on replacement and truncation, and supports cancel', async () => {
-  const f = await fixture()
-  const collector = createEventCollector()
-  const { events } = collector
-  let stop: BrainWatchHandle | undefined
-  try {
-    await f.put(child, [])
-    const bytes = Buffer.from(encode([done(1, '你好')]))
-    const split = bytes.indexOf(Buffer.from('你')) + 1
-    await writeFile(f.path(child), bytes.subarray(0, split))
-    stop = watchBrain(f.root, child, 'c', collector.emit, 5)
-    await stop.ready
-    assert.equal(events.length, 0)
-    await appendFile(f.path(child), bytes.subarray(split))
-    const textSeen = (text: string) =>
-      events.some(
-        (event) =>
-          event.type === 'timeline.item' &&
-          event.item.type === 'assistant_message' &&
-          event.item.text === text,
-      )
-    await collector.waitCondition(() => textSeen('你好'))
-    await collector.wait(
-      (event) => event.type === 'session.turn' && event.state === 'completed',
-    )
-    await writeFile(
-      f.path(child) + '.new',
-      encode([done(2, 'replacement is longer')]),
-    )
-    await rename(f.path(child) + '.new', f.path(child))
-    await collector.waitCondition(() => textSeen('replacement is longer'))
-    await writeFile(f.path(child), encode([done(3, 'short')]))
-    await stop.flush()
-    assert.equal(textSeen('short'), true)
-    const beforeFollowUp = events.length
-    await appendFile(
-      f.path(child),
-      encode([
-        { step_index: 4, type: 'CHECKPOINT', content: 'trailing checkpoint' },
-        { step_index: 5, type: 'USER_INPUT', content: 'Continue' },
-        {
-          step_index: 6,
-          type: 'PLANNER_RESPONSE',
-          tool_calls: [
-            {
-              id: 'hang',
-              name: 'run_command',
-              args: { CommandLine: 'sleep 1' },
-            },
-          ],
-        },
-        { step_index: 7, type: 'ERROR_MESSAGE', content: 'Subagent failed' },
-      ]),
-    )
-    await collector.waitCondition(() =>
-      events
-        .slice(beforeFollowUp)
-        .some(
-          (event) => event.type === 'session.turn' && event.state === 'failed',
-        ),
-    )
-    assert.deepEqual(events.slice(beforeFollowUp).map(eventKindSummary), [
-      'turn:started',
-      'user_message:',
-      'tool_call:running',
-      'error:',
-      'tool_call:failed',
-      'turn:failed',
-    ])
-    const countBeforeCancel = events.length
-    // cancel() drains rows already written, then ignores everything after it resolves.
-    await stop.cancel()
-    assert.equal(stop.isStopped(), true)
-    await appendFile(
-      f.path(child),
-      encode([
-        {
-          step_index: 8,
-          type: 'USER_INPUT',
-          content: 'Ignored after cancel',
-        },
-      ]),
-    )
-    await stop.flush()
-    await stop.cancel()
-    assert.equal(events.length, countBeforeCancel)
-  } finally {
-    stop?.()
-    await f.close()
+  const settleIt = async (id: string, o: SettleO = {}) => {
+    const items: Item[] = []
+    return { ...(await settle(id, o, (i) => items.push(i))), items }
   }
-})
-
-test('Brain rejects escaping session IDs and rows without an integer step', () => {
-  assert.throws(() => watchBrain('/tmp', '../escape', 'c', () => {}))
-  assert.equal(
-    new BrainTranscriptProjector('c').project({ step_index: 'bad' }).length,
-    0,
-  )
-})
-
-test('Brain matches FIFO tool results without fake assistant bubbles or mutating pending IDs', () => {
-  const projector = new BrainTranscriptProjector('child')
-  const initItems = projector.project(message(0, parent, 'Initial task prompt'))
-  assert.deepEqual(initItems, [
-    {
-      type: 'user_message',
-      id: 'child:step:0',
-      text: 'Initial task prompt',
-    },
-  ])
-  const started = projector.project({
-    type: 'PLANNER_RESPONSE',
-    source: 'MODEL',
-    step_index: 1,
-    thinking: 'Thinking',
-    content: 'Checking',
-    tool_calls: [
-      { id: 'one', name: 'run_command', args: { CommandLine: 'echo hello' } },
-      { id: 'two', name: 'read_file', args: { Path: '/missing' } },
-    ],
-  })
-  assert.deepEqual(
-    started.map((i) => i.type),
-    ['reasoning', 'assistant_message', 'tool_call', 'tool_call'],
-  )
-  assert.ok(started[2].type === 'tool_call' && started[2].status === 'running')
-  assert.deepEqual(
-    projector.project({
-      type: 'CHECKPOINT',
-      step_index: 2,
-      content: 'metadata',
-      thinking: 'hidden',
-    }),
-    [],
-  )
-  assert.deepEqual(
-    projector.project({
-      type: 'SYSTEM_MESSAGE',
-      step_index: 2,
-      content: 'metadata',
-      thinking: 'hidden',
-    }),
-    [],
-  )
-  assert.deepEqual(
-    projector.project({
-      type: 'UNKNOWN',
-      step_index: 2,
-      content: 'metadata',
-      thinking: 'hidden',
-    }),
-    [],
-  )
-  const doneItem = projector.project({
-    type: 'GENERIC',
-    source: 'MODEL',
-    step_index: 3,
-    status: 'DONE',
-    content: 'Created At: today\nhello',
-  })
-  assert.equal(doneItem.length, 1)
-  assert.ok(
-    doneItem[0].type === 'tool_call' &&
-      doneItem[0].status === 'completed' &&
-      doneItem[0].detail.type === 'shell',
-  )
-  assert.equal(doneItem[0].id, started[2].id)
-  assert.equal(doneItem[0].callId, started[2].callId)
-  assert.equal(doneItem[0].detail.output, 'Created At: today\nhello')
-  const failed = projector.project({
-    type: 'GENERIC',
-    source: 'MODEL',
-    step_index: 4,
-    status: 'ERROR',
-    error: { message: 'not found' },
-  })
-  assert.ok(
-    failed[0].type === 'tool_call' &&
-      failed[0].status === 'failed' &&
-      failed[0].error,
-  )
-  assert.equal(failed[0].id, started[3].id)
-  assert.ok(
-    failed[0].detail.type === 'read' &&
-      failed[0].detail.content?.includes('not found'),
-  )
-  assert.deepEqual(
-    projector.project({
-      type: 'GENERIC',
-      step_index: 5,
-      content: 'orphan result',
-    }),
-    [],
-  )
-  assert.deepEqual(
-    projector.project({
-      type: 'ERROR_MESSAGE',
-      source: 'SYSTEM',
-      step_index: 6,
-      content: 'Model error',
-    }),
-    [{ type: 'error', id: 'child:step:6:error', message: 'Model error' }],
-  )
-  assert.equal(
-    projector.project({
-      type: 'USER_INPUT',
-      step_index: 7,
-      content: 'hello',
-    })[0].type,
-    'user_message',
-  )
-  assert.equal(projector.hasBackground(), false)
-  const bgTaskId = `${child}/task-9`
-  const bgStarted = projector.project({
-    type: 'PLANNER_RESPONSE',
-    step_index: 8,
-    tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 5' } }],
-  })
-  assert.deepEqual(
-    projector.project({
-      type: 'GENERIC',
-      step_index: 9,
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${bgTaskId}\n`,
-    }),
-    [],
-  )
-  assert.equal(projector.hasBackground(), true)
-  projector.syncMetadata(
-    {
-      messages: [],
-      readIds: new Set(),
-      unconsumedHighPriority: [],
-      consumedNonUserCount: 0,
-      stepCallIds: new Map([[9, 'late-call-id']]),
-    },
-    [],
-  )
-  const bgDone = projector.project({
-    type: 'SYSTEM_MESSAGE',
-    step_index: 10,
-    content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-08T17:00:00Z sender=${bgTaskId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${bgTaskId}" finished with result:\nCommand exited with code 0.\n\nCommand output:\ndone\nLog: file:///tmp/task-9.log\n</SYSTEM_MESSAGE>`,
-  })
-  assert.equal(projector.hasBackground(), false)
-  assert.equal(bgDone.length, 1)
-  assert.equal(
-    bgDone[0].id,
-    bgStarted[0].id,
-    'completed card must keep the emitted running card ID',
-  )
-  assert.ok(
-    bgDone[0].type === 'tool_call' &&
-      bgDone[0].status === 'completed' &&
-      bgDone[0].detail.type === 'shell' &&
-      bgDone[0].detail.output?.includes('done'),
-  )
-})
-
-test('child failure fails the waiting parent instead of leaving it running', async () => {
-  const f = await fixture()
-  const collector = createEventCollector()
-  let stop: BrainWatchHandle | undefined
-  try {
-    await f.put(parent, invoke(child))
-    await f.subagent(parent, child)
-    await f.put(child, [
-      message(0, parent, 'work'),
-      { step_index: 1, type: 'ERROR_MESSAGE', content: 'Child crashed' },
-    ])
-    const result = await settleBrainTurn(f.root, parent, 'p', () => {})
-    assert.equal(result.status, 'failed')
-    assert.match(result.error ?? '', /Child crashed/)
-    stop = watchBrain(f.root, parent, 'p', collector.emit, 5)
-    await collector.wait(
-      (event) => event.type === 'session.turn' && event.state === 'failed',
-    )
-  } finally {
-    stop?.()
-    await f.close()
+  const stall = async (id: string, step: number, ms: number, o: SettleO) => {
+    const s = start(id, o)
+    await s.wait(step)
+    t.mock.timers.tick(ms)
+    await H.flushObs(s.obs)
+    return { res: await s.run, items: s.items }
   }
-})
-
-test('a child can report to its parent and a sibling before completing', async () => {
-  const f = await fixture()
-  try {
-    await f.subagent(parent, child)
-    await f.deliver(parent, child, 'Parent report', true)
-    await f.put(parent, [
-      ...invoke(child),
-      message(5, child, 'Parent report'),
-      done(6, 'Summary'),
-    ])
-    await f.put(child, [
-      message(0, parent, 'work'),
-      ...report(parent, 'Parent report'),
-      ...report(grandchild, 'Sibling report', 4),
-    ])
-    assert.deepEqual(await settleBrainTurn(f.root, parent, 'p', () => {}), {
-      status: 'completed',
-      lastStepUsage: undefined,
-      wokeUp: true,
-    })
-  } finally {
-    await f.close()
-  }
-})
-
-test('silent terminal descendants settle and conditional schedules are released by their wakeup', async () => {
-  const f = await fixture()
-  try {
-    await f.put(parent, invoke(child))
-    await f.subagent(parent, child)
-    await f.subagent(child, grandchild)
-    await f.deliver(child, parent, 'continue', true)
-    await f.put(child, [
-      message(0, parent, 'work'),
-      ...invoke(grandchild).slice(1),
-      {
-        step_index: 5,
-        type: 'PLANNER_RESPONSE',
-        tool_calls: [
-          { id: 'timer', name: 'schedule', args: { TimerCondition: 'any' } },
-        ],
-      },
-      {
-        step_index: 6,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${child}/task-6`,
-      },
-      message(7, parent, 'continue'),
-      done(8),
-    ])
-    await f.put(grandchild, [message(0, child, 'work'), done(1)])
-    assert.deepEqual(await settleBrainTurn(f.root, parent, 'p', () => {}), {
-      status: 'completed',
-      lastStepUsage: undefined,
-    })
-    const projector = new BrainTranscriptProjector(child)
-    const task1 = `${child}/task-1`
-    const timer2 = `${child}/task-2`
-    projector.project({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [
-        { id: 'timer', name: 'schedule', args: { TimerCondition: task1 } },
-      ],
-    })
-    projector.project({
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${timer2}`,
-    })
-    projector.project(message(3, 'unrelated', 'hello'))
-    assert.equal(projector.hasBackground(), true)
-    projector.project(message(4, task1, 'finished'))
-    assert.equal(projector.hasBackground(), false)
-  } finally {
-    await f.close()
-  }
-})
-
-async function assertRetryWaitsForInboxRead(previous: Row) {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs = manualObs(f.root, parent)
-  let running: Promise<unknown> | undefined
-  try {
-    await f.put(parent, [
-      ...invoke(child),
-      ...report(child, 'Retry request', 5),
-      done(8, 'waiting'),
-    ])
-    await f.subagent(parent, child)
-    const retryMsgId = await f.deliver(child, parent, 'Retry request', false)
-    await f.put(child, [message(0, parent, 'work'), previous])
-    const steps = createStepTracker()
-    const step8Seen = steps.waitFor(8)
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        minStepIndex: -1,
-        observation: obs,
-        onStep: steps.onStep,
-      }),
-    ).then((result) => {
-      settled = true
-      return result
-    })
-    await step8Seen
-    await flushObs(obs)
-    assert.equal(
-      settled,
-      false,
-      'the unread message in child inbox must prevent premature settle',
-    )
-    await f.deliver(child, parent, 'Retry request', true, retryMsgId)
-    await appendFile(
-      f.path(child),
-      encode([message(2, parent, 'Retry request'), done(3)]),
-    )
-    await flushObs(obs)
-    assert.deepEqual(await running, {
-      status: 'completed',
-      lastStepUsage: undefined,
-    })
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running
-    await f.close()
-  }
-}
-
-test('retrying an owned child waits for inbox read instead of accepting old DONE or ERROR', async () => {
-  await assertRetryWaitsForInboxRead(done(1))
-  await assertRetryWaitsForInboxRead({
-    step_index: 1,
-    type: 'ERROR_MESSAGE',
-    content: 'Previous error',
-  })
-})
-
-test('an explicit schedule cancellation retains the canceled tool result', () => {
-  const projector = new BrainTranscriptProjector(parent)
-  const timerId = `${parent}/task-2`
-  projector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [
-      { id: 'schedule', name: 'schedule', args: { TimerCondition: 'any' } },
-    ],
-  })
-  projector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: `Tool is running as a background task with task id: ${timerId}`,
-  })
-  const items = projector.project(
-    message(
-      3,
-      timerId,
-      `Task id "${timerId}" was canceled with result:\ncanceled`,
-    ),
-  )
-  assert.equal(projector.hasBackground(), false)
-  assert.equal(items.length, 1)
-  assert.ok(
-    items[0].type === 'tool_call' &&
-      items[0].callId === 'schedule' &&
-      items[0].status === 'canceled',
-  )
-})
-
-test('batched SYSTEM_MESSAGE with multiple task completions resolves all tasks and settles the turn', async () => {
-  const f = await fixture()
-  try {
-    const taskA = `${parent}/task-2`
-    const taskB = `${parent}/task-3`
-    await f.deliver(
-      parent,
-      taskA,
-      `Task id "${taskA}" finished with result:\nCommand exited with code 0.\n\nCommand output:\nalpha\nLog: file:///tmp/task-2.log`,
-      true,
-      'msg-a',
-      {
-        conversationId: parent,
-        stepIndex: 2,
-        callId: 'call-a',
-        name: 'run_command',
-      },
-    )
-    await f.deliver(
-      parent,
-      taskB,
-      `Task id "${taskB}" finished with result:\nCommand exited with code 0.\n\nCommand output:\nbeta\nLog: file:///tmp/task-3.log`,
-      true,
-      'msg-b',
-      {
-        conversationId: parent,
-        stepIndex: 3,
-        callId: 'call-b',
-        name: 'run_command',
-      },
-    )
-    await f.put(parent, [
-      { step_index: 0, type: 'USER_INPUT', content: 'run two tasks' },
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'call-a',
-            name: 'run_command',
-            args: { CommandLine: 'echo a' },
-          },
-          {
-            id: 'call-b',
-            name: 'run_command',
-            args: { CommandLine: 'echo b' },
-          },
-        ],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${taskA}\n`,
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${taskB}\n`,
-      },
-      done(4, 'Waiting for both tasks'),
-      {
-        step_index: 5,
-        type: 'SYSTEM_MESSAGE',
-        content: `<SYSTEM_MESSAGE>\nHere is a list of system messages that you have received while you were working:\n1. [Message] timestamp=2026-11-08T17:00:01Z sender=${taskA} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskA}" finished with result:\nCommand exited with code 0.\n\nCommand output:\nalpha\nLog: file:///tmp/task-2.log\n2. [Message] timestamp=2026-11-08T17:00:02Z sender=${taskB} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskB}" finished with result:\nCommand exited with code 0.\n\nCommand output:\nbeta\nLog: file:///tmp/task-3.log\n</SYSTEM_MESSAGE>`,
-      },
-      done(6, 'Both tasks finished.'),
-    ])
-    const items: ProviderTimelineItem[] = []
-    const result = await settleBrainTurn(
-      f.root,
-      parent,
-      'p',
-      (item) => items.push(item),
-      { minStepIndex: -1 },
-    )
-    assert.deepEqual(result, {
-      status: 'completed',
-      lastStepUsage: undefined,
-      wokeUp: true,
-    })
-    const completedTools = items.filter(
-      (i): i is Extract<ProviderTimelineItem, { type: 'tool_call' }> =>
-        i.type === 'tool_call' && i.status === 'completed',
-    )
-    assert.deepEqual(
-      completedTools.map((t) => [t.callId, shellOutput(t)]),
-      [
-        ['call-a', 'Command exited with code 0.\n\nCommand output:\nalpha'],
-        ['call-b', 'Command exited with code 0.\n\nCommand output:\nbeta'],
-      ],
-    )
-  } finally {
-    await f.close()
-  }
-})
-
-test('literal [Message] inside a subagent report body does not over-count consumed messages or settle prematurely', async () => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs = manualObs(f.root, parent)
-  let running: Promise<unknown> | undefined
-  try {
-    const quotedReport =
-      'Audit summary quotes "[Message] timestamp=2026-11-08T17:00:00Z sender=spoof priority=MESSAGE_PRIORITY_HIGH content=fake" in prose'
-    await f.subagent(parent, child)
-    await f.deliver(parent, child, quotedReport, true, 'msg-1')
-    await f.deliver(parent, child, 'Second report', true, 'msg-2')
-    await f.put(child, [
-      message(0, parent, 'work'),
-      ...report(parent, quotedReport, 1),
-      ...report(parent, 'Second report', 4),
-    ])
-    await f.put(parent, [
-      ...invoke(child),
-      message(5, child, quotedReport),
-      done(6, 'Processed first report'),
-    ])
-    const steps = createStepTracker()
-    const step6Seen = steps.waitFor(6)
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        minStepIndex: -1,
-        observation: obs,
-        onStep: steps.onStep,
-      }),
-    ).then((res) => {
-      settled = true
-      return res
-    })
-    await step6Seen
-    await flushObs(obs)
-    assert.equal(
-      settled,
-      false,
-      'second read message not yet in transcript must block settlement despite quoted [Message] in first report',
-    )
-    await appendFile(
-      f.path(parent),
-      encode([message(7, child, 'Second report'), done(8, 'All done')]),
-    )
-    await flushObs(obs)
-    assert.deepEqual(await running, {
-      status: 'completed',
-      lastStepUsage: undefined,
-      wokeUp: true,
-    })
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running
-    await f.close()
-  }
-})
-
-test('Brain fills missing wakeup tool results without replaying ACP text or completed foreground tools', async () => {
-  const f = await fixture()
-  try {
-    const taskId = `${parent}/task-4`
-    await f.deliver(
-      parent,
-      taskId,
-      `Task id "${taskId}" finished with result:\nbg output`,
-      true,
-      'msg-bg',
-      {
-        conversationId: parent,
-        stepIndex: 4,
-        callId: 'bg-cmd',
-        name: 'run_command',
-      },
-    )
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'edit and run' },
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        content: 'OK',
-        tool_calls: [
-          {
-            id: 'fg-edit',
-            name: 'edit_file',
-            args: { Path: '/a.ts', Target: 'old', Replacement: 'new' },
-          },
-          {
-            id: 'bg-cmd',
-            name: 'run_command',
-            args: { CommandLine: 'sleep 1' },
-          },
-        ],
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: 'Edited file',
-      },
-      {
-        step_index: 4,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${taskId}\n`,
-      },
-      done(5, 'OK'),
-      message(
-        6,
-        taskId,
-        `Task id "${taskId}" finished with result:\nbg output`,
-      ),
-      {
-        step_index: 7,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { id: 'post-read', name: 'read_file', args: { Path: '/a.ts' } },
-        ],
-      },
-      {
-        step_index: 8,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: 'file contents',
-      },
-      done(9, 'OK'),
-    ])
-    const items: ProviderTimelineItem[] = []
-    const snapshots = new Map([
-      [
-        'fg-edit',
-        { toolCallId: 'fg-edit', title: 'Edit', rawOutput: 'ACP output' },
-      ],
-    ])
-    const result = await settleBrainTurn(
-      f.root,
-      parent,
-      'p',
-      (item) => items.push(item),
-      {
-        minStepIndex: 0,
-        toolSnapshot: (id) => snapshots.get(id),
-      },
-    )
-    assert.equal(result.status, 'completed')
-    assert.equal(
-      items.some((i) => i.type === 'tool_call' && i.callId === 'fg-edit'),
-      false,
-      'already-completed foreground tool call must not be re-emitted',
-    )
-    assert.deepEqual(items.map(itemTag), [
-      'tool_call:bg-cmd:completed',
-      'tool_call:post-read:completed',
-    ])
-  } finally {
-    await f.close()
-  }
-})
-
-test('hasActiveBackgroundWork preserves Turn 1 background tasks in Turn 2 and ignores completed or restarted Turn 1 subagents', async () => {
-  const f = await fixture()
-  try {
-    await f.subagent(parent, child)
-    await f.put(child, [message(0, parent, 'work'), done(1, 'Child done')])
-    await f.put(parent, [
-      ...invoke(child),
-      { step_index: 5, type: 'USER_INPUT', content: 'Turn 2 question' },
-      done(6, 'Turn 2 answer'),
-    ])
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent),
-      false,
-      'completed Turn 1 subagent must not be treated as active in Turn 2',
-    )
-
-    // Interrupted Turn 1 subagent followed by server restart notice in parent
-    await f.put(child, [
-      message(0, parent, 'work'),
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        tool_calls: [
-          {
-            id: 'hang',
-            name: 'run_command',
-            args: { CommandLine: 'sleep 60' },
-          },
-        ],
-      },
-    ])
-    await f.put(parent, [
-      ...invoke(child),
-      message(
-        5,
-        'system',
-        '[Notice] All your subagents and background tasks have been stopped due to server restart.',
-      ),
-      { step_index: 6, type: 'USER_INPUT', content: 'Turn 2 after restart' },
-      done(7, 'Turn 2 answer'),
-    ])
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent),
-      false,
-      'Turn 1 subagent stopped before server restart notice must not be active in Turn 2',
-    )
-
-    // Turn 1 background command still running during Turn 2
-    const bgTaskId = `${parent}/task-3`
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'Turn 1 start bg' },
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { id: 'bg', name: 'run_command', args: { CommandLine: 'sleep 30' } },
-        ],
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${bgTaskId}\n`,
-      },
-      done(4, 'Started background task'),
-      { step_index: 5, type: 'USER_INPUT', content: 'Turn 2 while bg runs' },
-      done(6, 'Still working'),
-    ])
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent),
-      true,
-      'Turn 1 background task must remain active across Turn 2 USER_INPUT',
-    )
-
-    // Parent in an active post-RPC Reactive Wakeup turn after all children settled
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'Turn 1' },
-      done(2, 'Foreground idle'),
-      message(3, child, 'Child report'),
-      {
-        step_index: 4,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { id: 'sync-tool', name: 'write_file', args: { Path: '/out.md' } },
-        ],
-      },
-    ])
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent),
-      true,
-      'unsettled post-RPC wakeup turn on parent must count as active work',
-    )
-  } finally {
-    await f.close()
-  }
-})
-
-test('GENERIC rows consume one call each and map native terminal statuses', () => {
-  const projector = new BrainTranscriptProjector('p')
-  const call = (id: string) => ({ id, name: 'run_command', args: {} })
-  const items = [
-    { step_index: 1, type: 'USER_INPUT', content: 'tools' },
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        'running',
-        'waiting',
-        'canceled',
-        'interrupted',
-        'failed',
-      ].map(call),
-    },
-    // agy logs a step once; RUNNING/WAITING rows are never followed by a final row.
-    { step_index: 3, type: 'GENERIC', status: 'RUNNING', content: 'busy' },
-    { step_index: 4, type: 'GENERIC', status: 'WAITING', content: 'approve?' },
-    { step_index: 5, type: 'GENERIC', status: 'CANCELED', content: 'stop' },
-    { step_index: 6, type: 'GENERIC', status: 'INTERRUPTED', content: 'cut' },
-    { step_index: 7, type: 'GENERIC', status: 'ERROR', content: 'boom' },
-  ].flatMap((row) => projector.project(row))
-  assert.deepEqual(
-    items.filter(isTerminalToolCall).map((i) => `${i.callId}:${i.status}`),
-    ['canceled:canceled', 'interrupted:canceled', 'failed:failed'],
-  )
-  assert.equal(projector.hasPending(), false, 'no call is left to misattribute')
-  assert.equal(projector.hasBackground(), false)
-})
-
-test('an in-place O_TRUNC rewrite re-delivers changed steps once and drops unlogged rows', async () => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const items: ProviderTimelineItem[] = []
-  const obs = manualObs(f.root, parent, -1, (item) => items.push(item))
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    const plan = {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [{ id: 'cmd', name: 'run_command', args: {} }],
+  const reg = (emit: (e: Ev) => void, ex: RegEx = {}) => {
+    const no = () => false
+    const base = { sessionId: 'p', cwd: f.root, brainRoot: f.root, emit }
+    const opts = {
+      ...base,
+      capabilities: ['session.subsession'],
+      getNativeId: () => P,
+      isParentTurnActive: () => true,
+      isLoading: no,
+      isUnavailable: no,
+      ...ex,
     }
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'run' },
-      plan,
-      { step_index: 3, type: 'GENERIC', status: 'RUNNING', content: 'busy' },
-    ])
-    const stepEvents = new EventEmitter()
-    const step3Seen = once(stepEvents, '3')
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        signal: abort.signal,
-        observation: obs,
-        shouldUpdateTool: () => true,
-        onStep: (step) => {
-          stepEvents.emit(String(step))
-        },
-      }),
-    ).then((result) => {
-      settled = true
-      return result
-    })
-    await step3Seen
-    await flushObs(obs)
-    assert.equal(settled, false)
-    // Same inode, larger file: only content probes can notice the rewrite.
-    await f.rewrite(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'run' },
-      plan,
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: 'finished ok',
-      },
-      { step_index: 4, type: 'PLANNER_RESPONSE', status: 'GENERATING' },
-    ])
-    await flushObs(obs)
-    assert.equal(settled, false, 'a GENERATING row is superseded, not final')
-    await appendFile(f.path(parent), encode([done(4, 'All done')]))
-    await flushObs(obs)
-    assert.equal((await running).status, 'completed')
-    assert.deepEqual(
-      items.map(toolCallIdOrType),
-      ['cmd:completed'],
-      'the rewritten DONE step is delivered once; unchanged steps are not repeated',
-    )
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
+    const r = new SubagentRegistry(opts)
+    t.after(() => r.closeAll())
+    return r
   }
-})
-
-test('settlement waits for a late USER_INPUT flush within the grace period', async (t) => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs = manualObs(f.root, parent, 0)
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    await f.put(parent, [{ step_index: 0, type: 'USER_INPUT', content: 'old' }])
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        minStepIndex: 0,
-        signal: abort.signal,
-        observation: obs,
-        transcriptGraceMs: 2000,
-      }),
-    ).then((result) => {
-      settled = true
-      return result
-    })
-    await flushObs(obs)
-    t.mock.timers.tick(40)
-    await flushObs(obs)
-    assert.equal(settled, false, 'must not give up before the row is flushed')
-    await appendFile(
-      f.path(parent),
-      encode([
-        { step_index: 1, type: 'USER_INPUT', content: 'new' },
-        {
-          step_index: 2,
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          content: 'hi',
-          input_tokens: 10,
-          cache_read_tokens: 5,
-          output_tokens: 2,
-        },
-      ]),
-    )
-    await flushObs(obs)
-    assert.deepEqual(await running, {
-      status: 'completed',
-      lastStepUsage: { inputTokens: 10, cachedReadTokens: 5, outputTokens: 2 },
-    })
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test('settlement without grace completes immediately when no turn row exists', async () => {
-  const f = await fixture()
-  const obs = manualObs(f.root, parent, 0)
-  try {
-    await f.put(parent, [{ step_index: 0, type: 'USER_INPUT', content: 'old' }])
-    // Unstarted observation only polls once, so resolving proves immediate completion without waiting.
-    assert.deepEqual(
-      await settleBrainTurn(f.root, parent, 'p', () => {}, {
-        minStepIndex: 0,
-        observation: obs,
-      }),
-      { status: 'completed' },
-    )
-  } finally {
-    await obs.dispose()
-    await f.close()
-  }
-})
-
-test('a missing transcript never throws and only waits when the session directory exists', async (t) => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs1 = manualObs(f.root, parent)
-  const obs2 = manualObs(f.root, parent)
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    // Unstarted observation only polls once, so resolving proves no grace applies without a session directory.
-    assert.deepEqual(
-      await settleBrainTurn(f.root, parent, 'p', () => {}, {
-        observation: obs1,
-        transcriptGraceMs: 2000,
-      }),
-      { status: 'completed' },
-    )
-    // Earlier subagents and no transcript used to throw ENOENT.
-    await f.subagent(parent, child)
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        observation: obs2,
-        transcriptGraceMs: 100,
-      }),
-    ).then((result) => {
-      settled = true
-      return result
-    })
-    await flushObs(obs2)
-    t.mock.timers.tick(99)
-    await flushObs(obs2)
-    assert.equal(settled, false, 'directory exists: grace applies')
-    t.mock.timers.tick(1)
-    await flushObs(obs2)
-    assert.deepEqual(await running, { status: 'completed' })
-  } finally {
-    abort.abort()
-    await obs1.dispose()
-    await obs2.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test('settlement stops waiting on an idle transcript without a final response', async (t) => {
-  const f = await fixture()
-  const items: ProviderTimelineItem[] = []
-  const obs = manualObs(f.root, parent, -1, (item) => items.push(item))
-  const abort = new AbortController()
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'run' },
-      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-    ])
-    const steps = createStepTracker()
-    const step2Seen = steps.waitFor(2)
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        signal: abort.signal,
-        observation: obs,
-        stallTimeoutMs: 50,
-        onStep: steps.onStep,
-      }),
-    )
-    await step2Seen
-    t.mock.timers.tick(50)
-    await flushObs(obs)
-    const result = await running
-    running = undefined
-    assert.equal(result.status, 'failed')
-    assert.match(result.error ?? '', /idle for 0s without a final response/)
-    assert.deepEqual(items.map(errorIdOrType), ['p:step:2:stalled'])
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test('a settled ALIVE child does not suspend the parent stall timeout', async (t) => {
-  const f = await fixture()
-  const items: ProviderTimelineItem[] = []
-  const obs = manualObs(f.root, parent, -1, (item) => items.push(item))
-  const abort = new AbortController()
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    // agy keeps finished subagents ALIVE until an explicit kill.
-    await f.subagent(parent, child)
-    await f.deliver(parent, child, 'Report', true, 'report')
-    await f.put(child, [
-      message(0, parent, 'work'),
-      ...report(parent, 'Report'),
-    ])
-    await f.put(parent, [
-      ...invoke(child),
-      message(5, child, 'Report'),
-      { step_index: 6, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-    ])
-    const steps = createStepTracker()
-    const step6Seen = steps.waitFor(6)
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        minStepIndex: -1,
-        signal: abort.signal,
-        observation: obs,
-        stallTimeoutMs: 50,
-        onStep: steps.onStep,
-      }),
-    )
-    await step6Seen
-    t.mock.timers.tick(50)
-    await flushObs(obs)
-    const result = await running
-    running = undefined
-    assert.equal(result.status, 'failed')
-    assert.ok(
-      items.some((i) => i.type === 'error' && i.id.endsWith(':stalled')),
-    )
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test('woken-turn LLM generation after SYSTEM_MESSAGE or completed GENERIC uses wokenStallTimeoutMs and stalls if that cap expires', async (t) => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const items: ProviderTimelineItem[] = []
-  const stalledItems: ProviderTimelineItem[] = []
-  const obs1 = manualObs(f.root, parent, -1, (item) => items.push(item))
-  const obs2 = manualObs(f.root, parent, -1, (item) => stalledItems.push(item))
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  let stalledRunning:
-    Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    await f.subagent(parent, child)
-    await f.deliver(parent, child, 'Report', true, 'report')
-    await f.put(child, [
-      message(0, parent, 'work'),
-      ...report(parent, 'Report'),
-    ])
-    await f.put(parent, [
-      ...invoke(child),
-      message(5, child, 'Report'),
-      {
-        step_index: 6,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'r1', name: 'read_file', args: { Path: '/a.ts' } }],
-      },
-      { step_index: 7, type: 'GENERIC', status: 'DONE', content: 'code' },
-    ])
-    const stepEvents = new EventEmitter()
-    const step7Seen = once(stepEvents, '7')
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        minStepIndex: -1,
-        signal: abort.signal,
-        observation: obs1,
-        stallTimeoutMs: 25,
-        wokenStallTimeoutMs: 200,
-        onStep: (step) => {
-          stepEvents.emit(String(step))
-        },
-      }),
-    ).then((res) => {
-      settled = true
-      return res
-    })
-    await step7Seen
-    t.mock.timers.tick(70)
-    await flushObs(obs1)
-    assert.equal(
-      settled,
-      false,
-      'post-GENERIC LLM generation in a woken turn must not trigger the short stallTimeoutMs',
-    )
-    await appendFile(
-      f.path(parent),
-      encode([
-        {
-          step_index: 8,
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          tool_calls: [
-            { id: 'w1', name: 'write_file', args: { Path: '/out.md' } },
-          ],
-        },
-        { step_index: 9, type: 'GENERIC', status: 'DONE', content: 'Created' },
-        done(10, 'Final synthesis complete.'),
-      ]),
-    )
-    await flushObs(obs1)
-    const result = await running
-    running = undefined
-    assert.equal(result.status, 'completed')
-    assert.equal(
-      items.some((i) => i.type === 'error'),
-      false,
-    )
-    assert.equal(result.wokeUp, true)
-
-    // A woken turn that never produces a follow-up response after SYSTEM_MESSAGE or GENERIC still stalls at wokenStallTimeoutMs.
-    await f.put(parent, [
-      ...invoke(child),
-      message(5, child, 'Report'),
-      {
-        step_index: 6,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'r1', name: 'read_file', args: { Path: '/a.ts' } }],
-      },
-      { step_index: 7, type: 'GENERIC', status: 'DONE', content: 'code' },
-    ])
-    const stepEvents2 = new EventEmitter()
-    const step7Seen2 = once(stepEvents2, '7')
-    let stalledSettled = false
-    stalledRunning = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => stalledItems.push(item), {
-        minStepIndex: -1,
-        signal: abort.signal,
-        observation: obs2,
-        stallTimeoutMs: 20,
-        wokenStallTimeoutMs: 80,
-        onStep: (step) => {
-          stepEvents2.emit(String(step))
-        },
-      }),
-    ).then((res) => {
-      stalledSettled = true
-      return res
-    })
-    await step7Seen2
-    t.mock.timers.tick(79)
-    await flushObs(obs2)
-    assert.equal(
-      stalledSettled,
-      false,
-      'woken stall must wait for wokenStallTimeoutMs (80ms), not stallTimeoutMs (20ms)',
-    )
-    t.mock.timers.tick(1)
-    await flushObs(obs2)
-    const stalledResult = await stalledRunning
-    stalledRunning = undefined
-    assert.equal(stalledResult.status, 'failed')
-    assert.equal(stalledResult.stalled, true)
-    assert.ok(
-      stalledItems.some(
-        (i) => i.type === 'error' && i.id === 'p:step:7:stalled',
-      ),
-    )
-  } finally {
-    abort.abort()
-    await obs1.dispose()
-    await obs2.dispose()
-    await running?.catch(() => undefined)
-    await stalledRunning?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test('unmatched foreground tool calls and permanent consumed-message drift still stall at stallTimeoutMs', async (t) => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs1 = manualObs(f.root, parent)
-  const obs2 = manualObs(f.root, parent)
-  let orphanRunning:
-    Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  let driftRunning:
-    Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    // 1. Unmatched foreground tool call (!wokeUp with hasPending() === true)
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'run' },
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'orphan', name: 'read_file', args: {} }],
-      },
-    ])
-    const orphanSteps = new EventEmitter()
-    const orphanStep2 = once(orphanSteps, '2')
-    orphanRunning = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        observation: obs1,
-        stallTimeoutMs: 30,
-        wokenStallTimeoutMs: 500,
-        onStep: (step) => {
-          orphanSteps.emit(String(step))
-        },
-      }),
-    )
-    await orphanStep2
-    t.mock.timers.tick(30)
-    await flushObs(obs1)
-    const orphanResult = await orphanRunning
-    orphanRunning = undefined
-    assert.equal(orphanResult.status, 'failed')
-    assert.equal(orphanResult.stalled, true)
-
-    // 2. Permanent gap between inbox.consumedNonUserCount and rendered [Message] sender= lines
-    await f.deliver(parent, child, 'Unrendered message', true, 'drift')
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'run' },
-      done(2, 'Done without rendering inbox message'),
-    ])
-    const driftSteps = new EventEmitter()
-    const driftStep2 = once(driftSteps, '2')
-    driftRunning = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        observation: obs2,
-        stallTimeoutMs: 30,
-        wokenStallTimeoutMs: 500,
-        onStep: (step) => {
-          driftSteps.emit(String(step))
-        },
-      }),
-    )
-    await driftStep2
-    t.mock.timers.tick(30)
-    await flushObs(obs2)
-    const driftResult = await driftRunning
-    driftRunning = undefined
-    assert.equal(driftResult.status, 'failed')
-    assert.equal(driftResult.stalled, true)
-  } finally {
-    abort.abort()
-    await obs1.dispose()
-    await obs2.dispose()
-    await orphanRunning?.catch(() => undefined)
-    await driftRunning?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test('a restart notice inside a woken turn keeps accounting for the woken response', async () => {
-  const f = await fixture()
-  try {
-    const notice = message(
-      4,
-      'system',
-      '[Notice] All your subagents and background tasks have been stopped due to server restart.',
-    )
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'go' },
-      done(2, 'Foreground answer'),
-      message(3, child, 'Wake up'),
-      notice,
-      {
-        ...done(5, 'Woken answer after notice'),
-        input_tokens: 10,
-        output_tokens: 2,
-      },
-    ])
-    const items: ProviderTimelineItem[] = []
-    const result = await alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        minStepIndex: -1,
-        pollIntervalMs: 5,
-        stallTimeoutMs: 50,
-      }),
-    )
-    assert.equal(result.status, 'completed')
-    assert.equal(result.wakeupUsage?.inputTokens, 10)
-
-    // The restarted runtime has no woken turn left running, even if a stopped child's report lands after the notice.
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'go' },
-      done(2, 'Foreground answer'),
-      message(3, child, 'Wake up'),
-      notice,
-      message(5, child, 'Late report'),
-    ])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-  } finally {
-    await f.close()
-  }
-})
-
-test('hasActiveBackgroundWork tracks woken and about-to-wake parent turns without false positives from native GENERIC rows', async () => {
-  const f = await fixture()
-  try {
-    await f.subagent(parent, child)
-    await f.deliver(parent, child, 'Report', true, 'report')
-    await f.put(child, [
-      message(0, parent, 'work'),
-      ...report(parent, 'Report'),
-    ])
-
-    // Woken parent awaiting LLM generation after SYSTEM_MESSAGE or GENERIC is active
-    await f.put(parent, [...invoke(child), message(5, child, 'Report')])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-
-    await appendFile(
-      f.path(parent),
-      encode([
-        {
-          step_index: 6,
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          tool_calls: [{ id: 'r1', name: 'read_file', args: {} }],
-        },
-        { step_index: 7, type: 'GENERIC', status: 'DONE', content: 'ok' },
-      ]),
-    )
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-
-    // Once the woken parent emits its final PLANNER_RESPONSE, it is no longer active
-    await appendFile(f.path(parent), encode([done(8, 'All done')]))
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-
-    // Woken parent ending on a CANCELED GENERIC row is not working
-    await f.put(parent, [
-      ...invoke(child),
-      message(5, child, 'Report'),
-      {
-        step_index: 6,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'r1', name: 'read_file', args: {} }],
-      },
-      { step_index: 7, type: 'GENERIC', status: 'CANCELED' },
-    ])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-
-    // A synchronous GENERIC row followed by SYSTEM_MESSAGE without a completed foreground response does not count as woken
-    await f.put(parent, [
-      { step_index: 10, type: 'USER_INPUT', content: '/compact' },
-      { step_index: 11, type: 'GENERIC', status: 'DONE', content: 'compacted' },
-      { step_index: 12, type: 'SYSTEM_MESSAGE', content: 'info' },
-    ])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-
-    // After the foreground goes idle, a wakeup message agy has read but not yet logged is about to wake the parent
-    await f.put(parent, [
-      ...invoke(child),
-      message(5, child, 'Report'),
-      done(6, 'All done'),
-    ])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-    await f.deliver(parent, child, 'Unlogged wakeup', true, 'unlogged')
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-  } finally {
-    await f.close()
-  }
-})
-
-async function assertWaitSuspendsStall(
-  t: TestContext,
-  rows: Row[],
-  lastStep: number,
-  isWaitingOnUser: () => boolean,
-  label: string,
-) {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs = manualObs(f.root, parent)
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    await f.put(parent, rows)
-    const steps = createStepTracker()
-    const stepSeen = steps.waitFor(lastStep)
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        observation: obs,
-        stallTimeoutMs: 20,
-        isWaitingOnUser,
-        onStep: steps.onStep,
-      }),
-    ).then((result) => {
-      settled = true
-      return result
-    })
-    await stepSeen
-    t.mock.timers.tick(100)
-    await flushObs(obs)
-    assert.equal(settled, false, `a pending ${label} is not a stall`)
-    abort.abort()
-    assert.equal((await running).status, 'canceled')
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
-  }
+  const app = (id: string, rows: readonly R[]) =>
+    F.appendTranscript(f.root, id, rows)
+  const bound = (id: string, b: number) =>
+    B.readTurnBoundaryBefore(f.root, id, b)
+  const wire = async (p: string, c: string, s: number, cid: string, r: R[]) => (
+    await sub(p, c, s, cid),
+    await f.put(c, r)
+  )
+  const ex = { mkObs, settle, start, act, actD, sub, watchRaw, del, delBg }
+  return { ...f, ...ex, app, bound, settleIt, stall, watch, wire, reg }
 }
 
-test('a pending approval suspends the stall timeout', (t) =>
-  assertWaitSuspendsStall(
-    t,
-    [
-      { step_index: 1, type: 'USER_INPUT', content: 'run' },
-      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-    ],
-    2,
-    () => true,
-    'approval',
-  ))
-
-test('a pending background task suspends the stall timeout', (t) =>
-  assertWaitSuspendsStall(
-    t,
-    [
-      { step_index: 1, type: 'USER_INPUT', content: 'run' },
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'bg', name: 'run_command', args: {} }],
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${parent}/task-3\n`,
-      },
-      done(4, 'Waiting'),
-    ],
-    4,
-    () => false,
-    'background task',
-  ))
-
-test('unknown subagent states do not count as active background work', async () => {
-  const f = await fixture()
-  try {
-    await f.subagent(parent, child, 'SUBAGENT_STATE_FINISHED')
-    await f.put(child, [message(0, parent, 'work')])
-    await f.put(parent, [...invoke(child)])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-  } finally {
-    await f.close()
-  }
-})
-
-test('readLastStepIndex reads the tail past large rows and torn writes', async () => {
-  const f = await fixture()
-  try {
-    assert.equal(await readLastStepIndex(f.root, parent), -1)
-    const big = 'x'.repeat(200 * 1024)
-    await f.put(parent, [
-      { step_index: 0, type: 'USER_INPUT', content: 'a' },
-      done(1),
-      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: big },
-    ])
-    assert.equal(await readLastStepIndex(f.root, parent), 2)
-    await appendFile(f.path(parent), '{"step_index": 3, "type": "PLAN')
-    assert.equal(await readLastStepIndex(f.root, parent), 2)
-  } finally {
-    await f.close()
-  }
-})
-
-test('a resumed child watcher skips its history and continues turn IDs', async () => {
-  const f = await fixture()
-  const collector = createEventCollector()
-  const { events } = collector
-  let handle: BrainWatchHandle | undefined
-  try {
-    await f.put(child, [message(0, parent, 'work'), done(1, 'First reply')])
-    handle = watchBrain(f.root, child, 'c', collector.emit, 5, () => true)
-    await handle.ready
-    await handle.cancel()
-    assert.equal(handle.isStopped(), true)
-    const beforeResume = events.length
-    handle.resume()
-    assert.equal(handle.isStopped(), false)
-    await handle.flush()
-    assert.equal(
-      events.length,
-      beforeResume,
-      'history before resume is not replayed',
-    )
-    await appendFile(
-      f.path(child),
-      encode([message(2, parent, 'more'), done(3, 'Second reply')]),
-    )
-    await collector.wait(
-      (e) =>
-        e.type === 'session.turn' &&
-        e.turnId === 'c:turn:2' &&
-        e.state === 'completed',
-    )
-    assert.deepEqual(turnAndReplySummary(events.slice(beforeResume)), [
-      'c:turn:2:started',
-      'Second reply',
-      'c:turn:2:completed',
-    ])
-    await handle.cancel()
-    assert.equal(handle.isStopped(), true)
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-async function assertWatcherSurvivesEmptyRewriteWindow(emptyFlushes: number) {
-  const f = await fixture()
-  const events: ProviderEvent[] = []
-  let handle: BrainWatchHandle | undefined
-  try {
-    const rows = [message(0, parent, 'work'), done(1, 'Reply')]
-    await f.put(child, rows)
-    handle = watchBrain(
-      f.root,
-      child,
-      'c',
-      (event) => events.push(event),
-      60_000,
-    )
-    await handle.ready
-    const before = events.length
-    await f.rewrite(
-      child,
-      [...rows, { step_index: 2, type: 'CHECKPOINT' }],
-      async () => {
-        for (let i = 0; i < emptyFlushes; i++) await handle!.flush()
-      },
-    )
-    await handle.flush()
-    assert.equal(events.length, before, 'unchanged steps are not new activity')
-    await appendFile(
-      f.path(child),
-      encode([message(3, parent, 'New work'), done(4, 'New reply')]),
-    )
-    await handle.flush()
-    assert.deepEqual(assistantTextsFromEvents(events), ['Reply', 'New reply'])
-    const beforeCancel = events.length
-    // Cancel drains a rewrite while preserving history identity, then stops future polling.
-    await f.rewrite(
-      child,
-      [
-        ...rows,
-        { step_index: 2, type: 'CHECKPOINT' },
-        message(3, parent, 'New work'),
-        done(4, 'New reply'),
-      ],
-      () => handle!.flush(),
-    )
-    await handle.cancel()
-    const canceled = events.length
-    assert.equal(
-      canceled,
-      beforeCancel,
-      'cancel must not re-emit rewritten history',
-    )
-    assert.equal(handle.isStopped(), true)
-    await appendFile(
-      f.path(child),
-      encode([message(5, parent, 'After cancel'), done(6, 'Invisible')]),
-    )
-    await handle.cancel()
-    assert.equal(events.length, canceled)
-  } finally {
-    handle?.()
-    await f.close()
-  }
+type Fix = Awaited<ReturnType<typeof mkFix>>
+const tc = (s: number, name: string, id?: string, args: Rec = {}): R =>
+  pln(s, { toolCalls: [{ ...(id ? { id } : {}), name, args }] })
+const tcs = (s: number, list: readonly TcSpec[], content?: string): R => {
+  const toolCalls = list.map(([name, id, args = {}]) => ({
+    ...(id ? { id } : {}),
+    name,
+    args,
+  }))
+  return pln(s, { ...(content ? { content } : {}), toolCalls })
 }
-
-test(
-  'a child watcher does not restart turns across a single observed empty rewrite window',
-  { timeout: 5000 },
-  () => assertWatcherSurvivesEmptyRewriteWindow(1),
-)
-
-test(
-  'a child watcher does not restart turns across repeated observed empty rewrite windows',
-  { timeout: 5000 },
-  () => assertWatcherSurvivesEmptyRewriteWindow(3),
-)
-
-test(
-  'canceling an active child during an observed empty rewrite emits one canceled terminal',
-  { timeout: 5000 },
-  async () => {
-    const f = await fixture()
-    const events: ProviderEvent[] = []
-    let handle: BrainWatchHandle | undefined
-    try {
-      const rows = [
-        message(0, parent, 'work'),
-        {
-          step_index: 1,
-          type: 'PLANNER_RESPONSE',
-          status: 'RUNNING',
-          content: 'Still running',
-        },
-      ]
-      await f.put(child, rows)
-      handle = watchBrain(f.root, child, 'c', (event) => events.push(event), 5)
-      await handle.ready
-      assert.equal(handle.isRunning(), true)
-      await f.rewrite(child, rows, () => handle!.cancel())
-      assert.equal(handle.isStopped(), true)
-      assert.deepEqual(turnStates(events), ['started', 'canceled'])
-      const count = events.length
-      await handle.cancel()
-      assert.equal(
-        events.length,
-        count,
-        'a stopped watcher cannot replay restored rows',
-      )
-    } finally {
-      handle?.()
-      await f.close()
-    }
-  },
-)
-
-test(
-  'cancel drains a complete rewritten prefix once even when the next record is partial',
-  { timeout: 5000 },
-  async () => {
-    const f = await fixture()
-    const events: ProviderEvent[] = []
-    let handle: BrainWatchHandle | undefined
-    const pollEvents = new EventEmitter()
-    let polls = 0
-    try {
-      const rows = [
-        { step_index: 0, type: 'USER_INPUT', content: 'work' },
-        {
-          step_index: 1,
-          type: 'PLANNER_RESPONSE',
-          status: 'RUNNING',
-          content: 'old',
-        },
-      ]
-      await f.put(child, rows)
-      class CountingReader extends TranscriptReader {
-        override async read(r: string, id: string) {
-          const res = await super.read(r, id)
-          polls++
-          pollEvents.emit(String(polls))
-          return res
-        }
-      }
-      handle = watchBrain(
-        f.root,
-        child,
-        'c',
-        (e) => events.push(e),
-        5,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        new CountingReader(),
-      )
-      await handle.ready
-      const file = await open(f.path(child), 'r+')
-      try {
-        await file.truncate(0)
-        const target = polls + 2
-        await once(pollEvents, String(target))
-        await file.write(
-          encode([
-            ...rows,
-            {
-              step_index: 2,
-              type: 'PLANNER_RESPONSE',
-              status: 'RUNNING',
-              content: 'NEW COMPLETE ROW',
-            },
-          ]) + '{"step_index":3',
-          0,
-        )
-        await handle.cancel()
-      } finally {
-        await file.close()
-      }
-      assert.deepEqual(assistantTextsFromEvents(events), [
-        'old',
-        'NEW COMPLETE ROW',
-      ])
-      assert.deepEqual(turnStates(events), ['started', 'canceled'])
-    } finally {
-      handle?.()
-      await f.close()
-    }
-  },
-)
-
-test('a rewrite observed mid-O_TRUNC does not end an anchored turn', async () => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs = manualObs(f.root, parent)
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    const rows = [
-      { step_index: 1, type: 'USER_INPUT', content: 'run' },
-      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-    ]
-    await f.put(parent, rows)
-    const stepEvents = new EventEmitter()
-    const step2Seen = once(stepEvents, '2')
-    let settled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        observation: obs,
-        onStep: (step) => {
-          stepEvents.emit(String(step))
-        },
-      }),
-    ).then((result) => {
-      settled = true
-      return result
-    })
-    await step2Seen
-    await flushObs(obs)
-    await f.rewrite(parent, [...rows, done(3, 'ok')], async () => {
-      await flushObs(obs)
-      assert.equal(settled, false, 'an empty file mid-rewrite is not "no turn"')
-    })
-    await flushObs(obs)
-    assert.equal((await running).status, 'completed')
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-const stoppedNotice = (step: number) =>
-  message(
-    step,
-    'system',
-    '[Notice] All your subagents and background tasks have been stopped',
-  )
-const toolCall = (step: number, id: string): Row => ({
-  step_index: step,
-  type: 'PLANNER_RESPONSE',
-  status: 'DONE',
-  tool_calls: [{ id, name: 'run_command', args: {} }],
-})
-
-function assertStoppedCallsDropped(interruption: Row[]) {
-  const projector = new BrainTranscriptProjector('c')
-  const items = [
-    message(0, parent, 'work'),
-    toolCall(1, 'stopped'),
-    ...interruption,
-    message(3, parent, 'continue'),
-    toolCall(4, 'fresh'),
-    { step_index: 5, type: 'GENERIC', status: 'DONE', content: 'out' },
-  ].flatMap((row) => projector.project(row))
-  assert.deepEqual(
-    items
-      .filter(
-        (i): i is Extract<ProviderTimelineItem, { type: 'tool_call' }> =>
-          i.type === 'tool_call' && i.status === 'completed',
-      )
-      .map((i) => i.callId),
-    ['fresh'],
-    'the result belongs to the current response',
-  )
-  assert.equal(projector.hasPending(), false)
+const runR = (s: number, content?: string): R =>
+  pln(s, { status: 'RUNNING', ...(content ? { content } : {}) })
+const doneU = (s: number, content: string, i: number, o: number, c = 0): R => {
+  const cr = c ? { cacheReadTokens: c } : {}
+  return pln(s, { content, inputTokens: i, outputTokens: o, ...cr })
 }
-
-test('stopped calls never linger: restart notices and new responses drop them', () => {
-  assertStoppedCallsDropped([stoppedNotice(2)])
-  assertStoppedCallsDropped([])
+const uTok = (i: number, o: number, c = 0) => ({
+  inputTokens: i,
+  cachedReadTokens: c,
+  outputTokens: o,
 })
-
-test('a child woken after an interrupted tool call completes its new turn', async () => {
-  const f = await fixture()
-  const collector = createEventCollector()
-  const { events } = collector
-  let handle: BrainWatchHandle | undefined
-  try {
-    // Child transcripts have no USER_INPUT: a wakeup is a SYSTEM_MESSAGE.
-    await f.put(child, [
-      message(0, parent, 'work'),
-      toolCall(1, 'stopped'),
-      stoppedNotice(2),
-      message(3, parent, 'continue'),
-      toolCall(4, 'fresh'),
-      { step_index: 5, type: 'GENERIC', status: 'DONE', content: 'out' },
-      done(6, 'Finished'),
-    ])
-    handle = watchBrain(f.root, child, 'c', collector.emit, 5)
-    await collector.wait(
-      (e) => e.type === 'session.turn' && e.state === 'completed',
-    )
-    assert.deepEqual(assistantTextsFromEvents(events), ['Finished'])
-    const finalByCallId = new Map(
-      toolCalls(events).map((call) => [call.callId, call]),
-    )
-    const freshCall = finalByCallId.get('fresh')
-    const stoppedCall = finalByCallId.get('stopped')
-    assert.ok(
-      freshCall?.status === 'completed' &&
-        freshCall.detail.type === 'unknown' &&
-        freshCall.detail.output === 'out',
-    )
-    assert.ok(
-      stoppedCall?.detail.type === 'unknown' &&
-        stoppedCall.detail.output === null,
-      'interrupted tool must not steal the post-wakeup tool result',
-    )
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('resuming after a drained cancel neither repeats nor skips child rows', async () => {
-  const f = await fixture()
-  const collector = createEventCollector()
-  let handle: BrainWatchHandle | undefined
-  try {
-    await f.put(child, [message(0, parent, 'work')])
-    handle = watchBrain(f.root, child, 'c', collector.emit, 5)
-    await handle.ready
-    // Written before the cancel request but not yet polled.
-    await appendFile(f.path(child), encode([done(1, 'Before cancel')]))
-    await handle.cancel()
-    assert.equal(handle.isStopped(), true)
-    const beforeResume = collector.events.length
-    handle.resume()
-    await appendFile(
-      f.path(child),
-      encode([message(2, parent, 'again'), done(3, 'After resume')]),
-    )
-    await collector.wait(
-      (e) =>
-        e.type === 'session.turn' &&
-        e.turnId === 'c:turn:2' &&
-        e.state === 'completed',
-    )
-    assert.deepEqual(
-      assistantTextsFromEvents(collector.events.slice(0, beforeResume)),
-      ['Before cancel'],
-    )
-    assert.deepEqual(
-      assistantTextsFromEvents(collector.events.slice(beforeResume)),
-      ['After resume'],
-    )
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('daemon schedule does not block foreground settlement or trigger interrupt relaunch, keeps includeDaemons true, and clears on MaxIterations or manage_task kill', async () => {
-  const f = await fixture()
-  try {
-    const daemonId = `${parent}/task-2`
-    await f.put(parent, [
-      { step_index: 0, type: 'USER_INPUT', content: 'start daemon cron' },
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'cron-1',
-            name: 'schedule',
-            args: {
-              CronExpression: '*/5 * * * *',
-              Prompt: 'check status',
-              IsDaemon: true,
-              MaxIterations: 2,
-            },
-          },
-        ],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${daemonId}\n`,
-      },
-      done(3, 'Standing cron scheduled.'),
-    ])
-    const settled = await settleBrainTurn(f.root, parent, 'p', () => {}, {
-      minStepIndex: -1,
-    })
-    assert.equal(settled.status, 'completed')
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent),
-      false,
-      'foreground interrupt check excludes standing daemons so they are not killed',
-    )
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-      true,
-      'idle runtime check includes standing daemons',
-    )
-
-    // First cron trigger decrements remaining iterations (2 -> 1), still active
-    await appendFile(
-      f.path(parent),
-      encode([message(4, daemonId, 'check status'), done(5, 'Checked #1.')]),
-    )
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-      true,
-    )
-
-    // Second cron trigger reaches MaxIterations (1 -> 0) and clears the daemon automatically
-    await appendFile(
-      f.path(parent),
-      encode([message(6, daemonId, 'check status'), done(7, 'Checked #2.')]),
-    )
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-      false,
-    )
-
-    // Unlimited daemon clears on explicit manage_task kill
-    const daemon2Id = `${parent}/task-9`
-    await appendFile(
-      f.path(parent),
-      encode([
-        { step_index: 8, type: 'USER_INPUT', content: 'start unlimited cron' },
-        {
-          step_index: 9,
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          tool_calls: [
-            {
-              id: 'cron-2',
-              name: 'schedule',
-              args: {
-                CronExpression: '*/5 * * * *',
-                Prompt: 'check forever',
-                IsDaemon: true,
-              },
-            },
-          ],
-        },
-        {
-          step_index: 10,
-          type: 'GENERIC',
-          status: 'RUNNING',
-          content: `Tool is running as a background task with task id: ${daemon2Id}\n`,
-        },
-        done(11, 'Unlimited cron started.'),
-      ]),
-    )
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-      true,
-    )
-    await appendFile(
-      f.path(parent),
-      encode([
-        { step_index: 12, type: 'USER_INPUT', content: 'stop daemon cron' },
-        {
-          step_index: 13,
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          tool_calls: [
-            {
-              id: 'kill-1',
-              name: 'manage_task',
-              args: { Action: 'kill', TaskId: daemon2Id },
-            },
-          ],
-        },
-        {
-          step_index: 14,
-          type: 'GENERIC',
-          status: 'DONE',
-          content: `Killed task ${daemon2Id}`,
-        },
-        done(15, 'Stopped standing cron.'),
-      ]),
-    )
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-      false,
-    )
-  } finally {
-    await f.close()
-  }
-})
-
-const loadWokenQuestionFixture = async (): Promise<Row[]> =>
-  (
-    await readFile(
-      new URL('./fixtures/woken-question-transcript.jsonl', import.meta.url),
-      'utf8',
-    )
+const cmd = (s: number, id?: string, args: Rec = {}) =>
+  tc(s, 'run_command', id, args)
+const rd = (s: number, id?: string, Path = '/a.ts') =>
+  tc(s, 'read_file', id, { Path })
+const cron = (s: number, id: string, CronExpression: string, ex: Rec = {}) =>
+  tc(s, 'schedule', id, { CronExpression, Prompt: 'p', ...ex })
+const tmr = (s: number, id: string, TimerCondition: string, ex: Rec = {}) =>
+  tc(s, 'schedule', id, { TimerCondition, Prompt: 'p', ...ex })
+const qSpec = (id: string | undefined, q: string, opt = ['A', 'B']): TcSpec => [
+  'ask_question',
+  id,
+  { questions: [{ question: q, options: opt }] },
+]
+const ask = (s: number, q: string, id?: string, opt = ['A', 'B']) =>
+  tcs(s, [qSpec(id, q, opt)])
+const bg = (s: number, tid: string): R =>
+  gen(
+    s,
+    `Tool is running as a background task with task id: ${tid}\n`,
+    'RUNNING',
   )
+const bgRes = (tid: string, out: string, st = 'finished') =>
+  `Task id "${tid}" ${st} with result:\n${out}`
+const bgCmd = (
+  s: number,
+  id: string | undefined,
+  tid: string,
+  a?: Rec,
+): R[] => [cmd(s, id, a), bg(s + 1, tid)]
+const cronBg = (s: number, id: string, expr: string, tid: string, e?: Rec) => [
+  cron(s, id, expr, e),
+  bg(s + 1, tid),
+]
+const dCron = (s: number, id: string, tid: string, ex?: Rec) =>
+  cronBg(s, id, '*/5 * * * *', tid, { IsDaemon: true, ...ex })
+const sp2 = (t: string, s: number, id: string): R[] => [
+  tc(s, 'invoke_subagent', id),
+  gen(s + 1, JSON.stringify({ conversationId: t })),
+]
+const sd2 = (t: string, text: string, s: number, id: string): R[] => [
+  tc(s, 'send_message', id, { Recipient: t, Message: text }),
+  gen(s + 1, 'Message sent'),
+]
+const wake = (s: number, fr: string, b: string, out?: string): R[] => [
+  msg(s, fr, b),
+  out ? done(s + 1, out) : done(s + 1),
+]
+const cDone = (p: string): R[] => [msg(0, p, 'w'), done(1)]
+const cRun = (p: string): R[] => [msg(0, p, 'w'), runR(1)]
+const cErr = (p: string, txt: string): R[] => [msg(0, p, 'w'), err(1, txt)]
+const cRep = (p: string, txt: string): R[] => [msg(0, p, 'w'), ...rep(p, txt)]
+const sysM = (s: number, b: string): R => ({
+  step_index: s,
+  type: 'SYSTEM_MESSAGE',
+  content: `<SYSTEM_MESSAGE>\n${b}\n</SYSTEM_MESSAGE>`,
+})
+const mLine = (n: number, s: string, c: string) =>
+  `${n}. [Message] timestamp=2026-11-08T17:00:0${n}Z sender=${s} priority=MESSAGE_PRIORITY_HIGH content=${c}`
+const INTR_TXT =
+  'Error: The stream was interrupted. Please continue the task you were working on.'
+const intr = (s: number, createdAt?: string): R =>
+  err(s, INTR_TXT, { status: 'DONE', field: 'content', createdAt })
+const oldIntr = (s: number, sec = 0) => intr(s, `2020-01-01T00:00:0${sec}Z`)
+const sysWarn = (s: number, text: string): R =>
+  err(s, text, { source: 'SYSTEM', status: 'DONE', field: 'error' })
+type SnRow = readonly [string, string, unknown?, unknown?]
+const snMap = (list: readonly SnRow[]) => {
+  const m = new Map(
+    list.map(([toolCallId, title, rawInput, rawOutput]) => [
+      toolCallId,
+      {
+        toolCallId,
+        title,
+        ...(rawInput !== undefined && { rawInput }),
+        ...(rawOutput !== undefined && { rawOutput }),
+      },
+    ]),
+  )
+  return (id: string) => m.get(id)
+}
+const acpO = (
+  acpToolCallIds: string[],
+  foregroundText: string,
+  foregroundToolCallIds: string[],
+  sn: readonly SnRow[],
+  ex?: SettleO,
+): SettleO => ({
+  acpToolCallIds,
+  foregroundText,
+  foregroundToolCallIds,
+  toolSnapshot: snMap(sn),
+  ...ex,
+})
+const subItem = (
+  name: 'invoke_subagent' | 'send_message',
+  cid: string,
+  id: string,
+): ToolI => ({
+  type: 'tool_call',
+  id,
+  callId: id,
+  name,
+  status: 'completed',
+  error: null,
+  detail: { type: 'sub_agent', childSessionId: cid, log: '' },
+})
+const subAlive = (conversationId: string, spawnStepIndex = 0) => ({
+  conversationId,
+  state: 'SUBAGENT_STATE_ALIVE',
+  spawnStepIndex,
+})
+const compItem = (s: number, preTokens?: number) => ({
+  type: 'compaction',
+  id: `p:step:${s}:compaction`,
+  status: 'completed',
+  ...(preTokens !== undefined && { preTokens }),
+})
+const t12 = (a: string, b: string) => [
+  'child:turn:1:started',
+  `child:turn:1:${a}`,
+  'child:turn:2:started',
+  `child:turn:2:${b}`,
+]
+const projAll = (p: B.BrainNode, rows: readonly R[]) =>
+  rows.flatMap((r) => p.project(r))
+const ingAll = (n: B.BrainNode, rows: readonly R[]) => {
+  for (const r of rows) n.ingest(r)
+}
+const matchT = (e: Ev, st: string, o?: TurnF) =>
+  e.type === 'session.turn' &&
+  e.state === st &&
+  (!o?.sid || e.sessionId === o.sid) &&
+  (!o?.turnId || e.turnId === o.turnId) &&
+  (!o?.match || o.match.test(e.error?.message ?? '')) &&
+  (!o?.exact || e.error?.message === o.exact)
+const hasTurn = (ev: readonly Ev[], st: string, o?: TurnF) =>
+  ev.some((e) => matchT(e, st, o))
+const waitTurn = (col: Col, st: string, o?: TurnF) =>
+  col.wait((e) => matchT(e, st, o))
+const hasErr = (ev: readonly Ev[]) =>
+  ev.some((e) => e.type === 'timeline.item' && e.item.type === 'error')
+const hasType = (items: readonly Item[], type: Item['type']) =>
+  items.some((i) => i.type === type)
+const isTerm = (i: Item): i is ToolI =>
+  i.type === 'tool_call' && i.status !== 'running'
+const termIds = (items: readonly Item[]) =>
+  items.filter(isTerm).map((i) => i.callId)
+const tStates = (ev: readonly Ev[]) =>
+  H.eventsOf(ev, 'session.turn').map((e) => e.state)
+const tidStates = (ev: readonly Ev[]) =>
+  H.eventsOf(ev, 'session.turn').map((e) => `${e.turnId}:${e.state}`)
+const textsOf = (ev: readonly Ev[]) =>
+  H.eventsOf(ev, 'timeline.item').flatMap((e) =>
+    e.item.type === 'assistant_message' ? [e.item.text] : [],
+  )
+const callIdOf = (i: Item) => (i.type === 'tool_call' ? i.callId : '')
+const errOrType = (i: Item) => (i.type === 'error' ? i.id : i.type)
+const evTag = (e: Ev) =>
+  e.type === 'session.turn'
+    ? `t:${e.state}`
+    : e.type === 'timeline.item'
+      ? `${e.item.type}:${'status' in e.item ? e.item.status : ''}`
+      : e.type
+const toolOut = (i: ToolI) =>
+  i.detail.type === 'shell'
+    ? i.detail.output?.trim()
+    : i.detail.type === 'read'
+      ? i.detail.content
+      : i.detail.type === 'plain_text'
+        ? i.detail.text
+        : i.status
+const toolOuts = (items: readonly Item[]) =>
+  items.filter(isTerm).map((i) => `${i.callId}:${toolOut(i)}`)
+function dedupeReader(root: string, id: string) {
+  const [reader, dedupe] = [new TranscriptReader(), new StepDedupe()]
+  const read = async () => {
+    const res = await reader.read(root, id)
+    if (res.snapshotStepIndices) dedupe.prune(res.snapshotStepIndices)
+    return { ...res, delivered: res.rows.filter((r) => dedupe.fresh(r)) }
+  }
+  return { dedupe, read }
+}
+const readFix = (name: string) =>
+  fs.readFile(new URL(`./fixtures/${name}`, import.meta.url), 'utf8')
+const cpFix = async (): Promise<R> =>
+  JSON.parse(await readFix('checkpoint.sanitized.jsonl'))
+const qFix = async (): Promise<R[]> =>
+  (await readFix('woken-question-transcript.jsonl'))
     .trim()
     .split('\n')
-    .map((line) => JSON.parse(line) as Row)
-
-test('a woken native question is not interrupt-relaunch work but blocks settlement until agy replies', async () => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const items: ProviderTimelineItem[] = []
-  const obs = manualObs(f.root, parent, -1, (item) => items.push(item))
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    const rows = await loadWokenQuestionFixture()
-    await f.put(parent, rows.slice(0, 6))
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-    const checks = new EventEmitter()
-    const questionChecked = once(checks, 'question')
-    let answer: { answerText: string; declined: boolean } | undefined
-    let isSettled = false
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        minStepIndex: -1,
-        signal: abort.signal,
-        observation: obs,
-        takeQuestionAnswer: () => {
-          checks.emit('question')
-          return answer
-        },
-      }),
-    ).then((res) => {
-      isSettled = true
+    .map((l) => JSON.parse(l) as R)
+const chkEp = (ep: Ep, step: number, msgs: string[], subs: string[]) =>
+  deq(
+    [ep?.afterStepIndex, ep?.ignoredMessageIds, ep?.ignoredSubagentIds],
+    [step, new Set(msgs), new Set(subs)],
+  )
+function tlRead(tl: Timeline, id: string, Path: string, empty = false) {
+  const b = {
+    toolCallId: id,
+    title: 'read_file',
+    rawInput: { Path },
+    content: [],
+  }
+  tl.track(
+    tl.update({ sessionUpdate: 'tool_call', status: 'in_progress', ...b })!,
+  )
+  const u = {
+    sessionUpdate: 'tool_call_update' as const,
+    toolCallId: id,
+    status: 'completed' as const,
+    ...(empty && { content: [] }),
+  }
+  tl.track(tl.update(u)!)
+}
+function countReader() {
+  const ev = new EventEmitter()
+  let n = 0
+  class Cnt extends TranscriptReader {
+    override async read(r: string, id: string) {
+      const res = await super.read(r, id)
+      ev.emit(String(++n))
       return res
-    })
-    await questionChecked
-    assert.equal(isSettled, false)
-    const matched = once(checks, 'question')
-    answer = { answerText: '(Recommended) Option 1', declined: false }
-    await flushObs(obs)
-    await matched
-    assert.equal(isSettled, false)
-    await appendFile(
-      f.path(parent),
-      encode([rows[6], done(7, 'Done: (Recommended) Option 1')]),
-    )
-    await flushObs(obs)
-    const settled = await running
-    running = undefined
-    assert.equal(settled.status, 'completed')
-    assert.equal(
-      items.some((item) => item.type === 'assistant_message'),
-      false,
-    )
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test(
-  'a rewritten transcript cannot give a replacement question an anonymous slot’s cached answer',
-  { timeout: 5000 },
-  async (t) => {
-    const f = await fixture()
-    t.after(f.close)
-    const tracker = createStepTracker()
-    const obs = manualObs(f.root, parent)
-    const abort = new AbortController()
-    t.after(() => {
-      abort.abort()
-      return obs.dispose()
-    })
-    const ask = (question: string, id?: string): Row => ({
-      ...done(1, ''),
-      tool_calls: [
-        {
-          id,
-          name: 'ask_question',
-          args: { questions: [{ question, options: ['A', 'B'] }] },
-        },
-      ],
-    })
-    await f.put(parent, [
-      { step_index: 0, type: 'USER_INPUT', content: 'work' },
-      ask('Original question?'),
-      { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'A' },
-      { step_index: 3, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-    ])
-    const items: ProviderTimelineItem[] = []
-    const running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        signal: abort.signal,
-        observation: obs,
-        onStep: tracker.onStep,
-        takeQuestionAnswer: sequenceDouble([
-          () => ({ answerText: 'original answer', declined: false }),
-          () => ({ answerText: 'replacement answer', declined: false }),
-        ]),
-      }),
-    )
-    await tracker.waitFor(3)
-    await writeFileAtomic(
-      f.path(parent),
-      encode([
-        { step_index: 0, type: 'USER_INPUT', content: 'work' },
-        ask('Replacement question?', 'replacement-call'),
-      ]),
-    )
-    await flushObs(obs)
-    assert.equal((await running).status, 'completed')
-    const replacement = items.find(
-      (item) => item.type === 'tool_call' && item.callId === 'replacement-call',
-    )
-    assert.ok(
-      replacement?.type === 'tool_call' &&
-        replacement.detail.type === 'plain_text',
-    )
-    assert.match(replacement.detail.text ?? '', /Answer:\nreplacement answer$/)
-  },
-)
-
-test('ask_question results stay attributed by step next to sibling tool calls', () => {
-  // Mixed [ask_question, run_command] in one PLANNER_RESPONSE preserves FIFO/step attribution
-  const p1 = new BrainTranscriptProjector('s')
-  const mixedLogged = [
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'ask',
-          name: 'ask_question',
-          args: { questions: [{ question: 'Choose', options: ['A', 'B'] }] },
-        },
-        {
-          id: 'cmd',
-          name: 'run_command',
-          args: { CommandLine: 'echo hi' },
-        },
-      ],
-    },
-    {
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'User chose A',
-    },
-    { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'hi' },
-  ].flatMap((row) => p1.project(row))
-  const completedMixed = mixedLogged.filter(
-    (i): i is Extract<ProviderTimelineItem, { type: 'tool_call' }> =>
-      i.type === 'tool_call' && i.status === 'completed',
-  )
-  assert.equal(completedMixed.length, 2)
-  assert.equal(completedMixed[0].callId, 'ask')
-  assert.ok(
-    completedMixed[0].detail.type === 'plain_text' &&
-      completedMixed[0].detail.text?.includes('Answer:\nUser chose A'),
-  )
-  assert.equal(completedMixed[1].callId, 'cmd')
-  assert.ok(
-    completedMixed[1].detail.type === 'shell' &&
-      completedMixed[1].detail.output === 'hi',
-  )
-
-  // When leading ask_question stays unlogged in WAITING (step 2), GENERIC(step 3) still attributes to cmd (step 3)
-  const p2 = new BrainTranscriptProjector('s')
-  const mixedUnlogged = [
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'ask',
-          name: 'ask_question',
-          args: { questions: [{ question: 'Choose', options: ['A', 'B'] }] },
-        },
-        {
-          id: 'cmd',
-          name: 'run_command',
-          args: { CommandLine: 'echo hi' },
-        },
-      ],
-    },
-    { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'hi' },
-  ].flatMap((row) => p2.project(row))
-  const completedUnlogged = mixedUnlogged.filter(
-    (i): i is Extract<ProviderTimelineItem, { type: 'tool_call' }> =>
-      i.type === 'tool_call' && i.status === 'completed',
-  )
-  assert.equal(completedUnlogged.length, 1)
-  assert.equal(completedUnlogged[0].callId, 'cmd')
-  assert.equal(p2.hasPending(), false)
-  assert.equal(p2.consumePendingQuestion(() => true)?.tool.callId, 'ask')
-
-  // A CHECKPOINT between the response and its GENERIC rows shifts the expected step of later calls.
-  const p3 = new BrainTranscriptProjector('s')
-  const checkpointed = [
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'ask',
-          name: 'ask_question',
-          args: { questions: [{ question: 'Choose', options: ['A', 'B'] }] },
-        },
-        { id: 'cmd', name: 'run_command', args: { CommandLine: 'echo hi' } },
-      ],
-    },
-    { step_index: 2, type: 'CHECKPOINT', status: 'DONE' },
-    { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'User chose A' },
-    { step_index: 4, type: 'GENERIC', status: 'DONE', content: 'hi' },
-  ].flatMap((row) => p3.project(row))
-  assert.deepEqual(completedToolOutputs(checkpointed), [
-    ['ask', 'Choose\n  1. A\n  2. B\n\nAnswer:\nUser chose A'],
-    ['cmd', 'hi'],
-  ])
-})
-
-test('countRowMessages aligns with inbox wakeup counts across restart notices, low priority, and batched step 0', () => {
-  const notice =
-    '[Notice] All your subagents and background tasks have been stopped due to server restart.'
-  assert.equal(countRowMessages(message(3, 'system', notice)), 0)
-  assert.equal(
-    countRowMessages({
-      step_index: 4,
-      type: 'SYSTEM_MESSAGE',
-      content:
-        '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-08T17:00:00Z sender=bg-1 priority=MESSAGE_PRIORITY_LOW content=quiet\n</SYSTEM_MESSAGE>',
-    }),
-    0,
-  )
-  assert.equal(
-    countRowMessages({
-      step_index: 0,
-      type: 'SYSTEM_MESSAGE',
-      content: `<SYSTEM_MESSAGE>\n1. [Message] timestamp=2026-11-08T17:00:00Z sender=${parent} priority=MESSAGE_PRIORITY_HIGH content=init\n2. [Message] timestamp=2026-11-08T17:00:01Z sender=${parent} priority=MESSAGE_PRIORITY_HIGH content=followup\n</SYSTEM_MESSAGE>`,
-    }),
-    1,
-  )
-})
-
-test('quoted sender text does not cancel conditional schedule timers while header matches emit canceled item', () => {
-  const projector = new BrainTranscriptProjector(parent)
-  projector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [
-      {
-        id: 'sched-1',
-        name: 'schedule',
-        args: { DurationSeconds: 60, Prompt: 'wake', TimerCondition: 'any' },
-      },
-    ],
-  })
-  projector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: 'Tool is running as a background task with task id: timer-1',
-  })
-  assert.equal(projector.hasBackground(), true)
-
-  // A USER_INPUT or unanchored body text mentioning sender= must not cancel timer-1.
-  const quotedItems = projector.project({
-    step_index: 3,
-    type: 'SYSTEM_MESSAGE',
-    content:
-      '<SYSTEM_MESSAGE>\nBody mentions sender=fake-agent inline without header\n</SYSTEM_MESSAGE>',
-  })
-  assert.deepEqual(quotedItems, [])
-  assert.equal(projector.hasBackground(), true)
-
-  // A genuine [Message] header cancels the conditional timer and emits a canceled tool_call update.
-  const canceledItems = projector.project(message(4, child, 'Subagent report'))
-  assert.equal(projector.hasBackground(), false)
-  assert.equal(canceledItems.length, 1)
-  assert.ok(
-    canceledItems[0]?.type === 'tool_call' &&
-      canceledItems[0].callId === 'sched-1' &&
-      canceledItems[0].status === 'canceled',
-  )
-})
-
-test('readInboxState and readSubagents reject symlinked leaf files', async () => {
-  const f = await fixture()
-  try {
-    const outside = join(f.root, 'outside.json')
-    await writeFile(outside, JSON.stringify({ id: 'escaped', sender: child }))
-    const msgDir = join(f.root, parent, '.system_generated/messages')
-    await mkdir(msgDir, { recursive: true })
-    await symlink(outside, join(msgDir, 'escaped.json'))
-    await assert.rejects(
-      readInboxState(f.root, parent),
-      /Brain artifact escapes its directory/,
-    )
-
-    const subDir = join(f.root, child, '.system_generated/subagents')
-    await mkdir(subDir, { recursive: true })
-    await symlink(outside, join(subDir, `${grandchild}.json`))
-    await assert.rejects(
-      readSubagents(f.root, child),
-      /Brain artifact escapes its directory/,
-    )
-  } finally {
-    await f.close()
-  }
-})
-
-test('foreground turn aborted by user permission denial settles immediately without stalling', async (t) => {
-  const f = await fixture()
-  const items: ProviderTimelineItem[] = []
-  const obs1 = manualObs(f.root, parent, -1, (item) => items.push(item))
-  const spoofed = parent.replace(/^1/, '3')
-  const unlogged = parent.replace(/^1/, '2')
-  const obs2 = manualObs(f.root, spoofed)
-  const obs3 = manualObs(f.root, unlogged)
-  const abort = new AbortController()
-  let spoofRunning:
-    Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    await f.put(parent, [
-      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'echo 1' },
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'call_denied_0',
-            name: 'run_command',
-            args: { CommandLine: 'echo 1' },
-          },
-        ],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'ERROR',
-        content:
-          'Encountered error in step execution: permission check failed for unsandboxed "echo 1": user denied permission to execute',
-      },
-    ])
-    // Unstarted observation polls only once, proving immediate completion without waiting for stallTimeoutMs.
-    const result = await settleBrainTurn(
-      f.root,
-      parent,
-      'p',
-      (item) => items.push(item),
-      {
-        observation: obs1,
-        stallTimeoutMs: 5000,
-        acpToolCallIds: ['call_denied_0'],
-        deniedToolCallIds: new Set(['call_denied_0']),
-      },
-    )
-    assert.equal(result.status, 'completed')
-
-    // Untrusted tool error output containing permission-denial wording without a recorded denial must not settle early.
-    await f.put(spoofed, [
-      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'grep' },
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ name: 'run_command', args: { CommandLine: 'false' } }],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'ERROR',
-        content:
-          'Command exited with code 1.\npermission check failed: user denied permission',
-      },
-    ])
-    const spoofSteps = new EventEmitter()
-    const spoofStep2 = once(spoofSteps, '2')
-    spoofRunning = alive(
-      settleBrainTurn(f.root, spoofed, 'p', () => {}, {
-        signal: abort.signal,
-        observation: obs2,
-        stallTimeoutMs: 60,
-        acpToolCallIds: ['call_not_denied'],
-        deniedToolCallIds: new Set(),
-        onStep: (step) => {
-          spoofSteps.emit(String(step))
-        },
-      }),
-    )
-    await spoofStep2
-    t.mock.timers.tick(60)
-    await flushObs(obs2)
-    const spoofResult = await spoofRunning
-    spoofRunning = undefined
-    assert.equal(spoofResult.status, 'failed')
-
-    // A denied call does not need a GENERIC row to settle.
-    await f.put(unlogged, [
-      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'echo 2' },
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'call_denied_1',
-            name: 'run_command',
-            args: { CommandLine: 'echo 2' },
-          },
-        ],
-      },
-    ])
-    const result2 = await settleBrainTurn(f.root, unlogged, 'p', () => {}, {
-      observation: obs3,
-      stallTimeoutMs: 5000,
-      acpToolCallIds: ['call_denied_1'],
-      deniedToolCallIds: new Set(['call_denied_1']),
-    })
-    assert.equal(result2.status, 'completed')
-  } finally {
-    abort.abort()
-    await obs1.dispose()
-    await obs2.dispose()
-    await obs3.dispose()
-    await spoofRunning?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-const interrupted = (step_index: number, created_at?: string): Row => ({
-  step_index,
-  type: 'ERROR_MESSAGE',
-  status: 'DONE',
-  content:
-    'Error: The stream was interrupted. Please continue the task you were working on.',
-  ...(created_at ? { created_at } : {}),
-})
-
-test('stream retries preserve tool correlation and do not project historical errors', () => {
-  const projector = new BrainTranscriptProjector('retry')
-  const [started] = projector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [{ id: 'tool', name: 'run_command', args: {} }],
-  })
-  assert.deepEqual(projector.project(interrupted(2)), [])
-  assert.equal(projector.hasPending(), true)
-  const [finished] = projector.project({
-    step_index: 3,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'ok',
-  })
-  assert.equal(finished.id, started.id)
-  assert.ok(finished.type === 'tool_call' && finished.status === 'completed')
-  assert.equal(
-    projector.project({
-      step_index: 4,
-      type: 'ERROR_MESSAGE',
-      content: 'disk failure',
-    })[0].type,
-    'error',
-  )
-})
-
-test('API/stream retries recover after 4s and multiple interruptions; unfinished response stays pending', async (t) => {
-  const f = await fixture()
-  const items: ProviderTimelineItem[] = []
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'work' },
-      {
-        step_index: 2,
-        type: 'ERROR_MESSAGE',
-        status: 'DONE',
-        source: 'SYSTEM',
-        error: 'API error (attempt 1): request failed: synthetic timeout',
-      },
-    ])
-    const stepEvents = new EventEmitter()
-    const onStep = (step: number) => {
-      stepEvents.emit(String(step))
     }
-    const step2Seen = once(stepEvents, '2')
-    const step4Seen = once(stepEvents, '4')
-    const obs = manualObs()
-    let finished = false
-    const pending = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        observation: obs,
-        stallTimeoutMs: 50,
-        onStep,
-      }),
-    ).then((result) => {
-      finished = true
-      return result
-    })
-    await step2Seen
-    t.mock.timers.tick(4_000)
-    await flushObs(obs)
-    await appendFile(
-      f.path(parent),
-      encode([
-        interrupted(3),
-        {
-          step_index: 4,
-          type: 'PLANNER_RESPONSE',
-          status: 'RUNNING',
-          thinking: 'still thinking',
-        },
-      ]),
-    )
-    await flushObs(obs)
-    await step4Seen
-    assert.equal(finished, false)
-    await appendFile(f.path(parent), encode([done(5)]))
-    await flushObs(obs)
-    assert.equal((await pending).status, 'completed')
-    assert.equal(
-      items.some((item) => item.type === 'error'),
-      false,
-    )
-  } finally {
-    await f.close()
   }
-})
-
-test('root retry exhaustion is bounded even with retained background work; cancellation wins', async (t) => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs1 = manualObs(f.root, parent)
-  const obs2 = manualObs(f.root, parent)
-  let running: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    const rows: Row[] = [
-      { step_index: 1, type: 'USER_INPUT', content: 'work' },
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        tool_calls: [{ name: 'run_command', args: {} }],
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: 'Tool is running as a background task with task id: task',
-      },
-      interrupted(4),
-    ]
-    await f.put(parent, rows)
-    const steps = createStepTracker()
-    const step4Seen = steps.waitFor(4)
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        observation: obs1,
-        stallTimeoutMs: 30,
-        retryTimeoutMs: 30,
-        onStep: steps.onStep,
-      }),
-    )
-    await step4Seen
-    t.mock.timers.tick(30)
-    await flushObs(obs1)
-    const result = await running
-    running = undefined
-    assert.equal(result.status, 'failed')
-    assert.match(
-      result.error!,
-      /stream was interrupted.*No retry recovery was observed/,
-    )
-    assert.equal(result.stalled, true)
-    const controller = new AbortController()
-    const pending = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: controller.signal,
-        observation: obs2,
-      }),
-    )
-    controller.abort()
-    assert.equal((await pending).status, 'canceled')
-  } finally {
-    abort.abort()
-    await obs1.dispose()
-    await obs2.dispose()
-    await running?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test('child retry recovers and delivers its report before parent completion', async () => {
-  const f = await fixture()
-  const abort = new AbortController()
-  const obs = manualObs(f.root, parent)
-  let pending: Promise<Awaited<ReturnType<typeof settleBrainTurn>>> | undefined
-  try {
-    await f.put(parent, invoke(child))
-    await f.subagent(parent, child)
-    await f.put(child, [interrupted(1)])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-    const stepEvents = new EventEmitter()
-    const step4Seen = once(stepEvents, '4')
-    let finished = false
-    pending = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        observation: obs,
-        stallTimeoutMs: 1000,
-        onStep: (step) => {
-          stepEvents.emit(String(step))
-        },
-      }),
-    ).then((result) => {
-      finished = true
-      return result
-    })
-    await step4Seen
-    await flushObs(obs)
-    assert.equal(finished, false)
-    const msgId = await f.deliver(parent, child, 'report', false)
-    await appendFile(f.path(child), encode(report(parent, 'report', 2)))
-    await f.deliver(parent, child, 'report', true, msgId)
-    await appendFile(
-      f.path(parent),
-      encode([message(5, child, 'report'), done(6)]),
-    )
-    await flushObs(obs)
-    const settled = await pending
-    pending = undefined
-    assert.equal(settled.status, 'completed')
-    assert.equal(settled.wokeUp, true)
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-  } finally {
-    abort.abort()
-    await obs.dispose()
-    await pending?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-test('expired child retry fails parent and active-work checks, recovered history does not', async () => {
-  const f = await fixture()
-  try {
-    await f.put(parent, invoke(child))
-    await f.subagent(parent, child)
-    await f.put(child, [interrupted(1, '2020-01-01T00:00:00Z')])
-    const result = await alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, { pollIntervalMs: 5 }),
-    )
-    assert.equal(result.status, 'failed')
-    assert.match(result.error!, /Subagent .*No retry recovery was observed/)
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-    await appendFile(f.path(child), encode([done(2)]))
-    assert.equal(
-      (
-        await alive(
-          settleBrainTurn(f.root, parent, 'p', () => {}, { pollIntervalMs: 5 }),
-        )
-      ).status,
-      'completed',
-    )
-  } finally {
-    await f.close()
-  }
-})
-
-async function startRetryWatcher(
-  t: TestContext,
-  f: Awaited<ReturnType<typeof fixture>>,
-) {
-  await f.put(child, [interrupted(1)])
-  const events: ProviderEvent[] = []
-  const handle = watchBrain(
-    f.root,
-    child,
-    'c',
-    (event) => events.push(event),
-    60_000,
-    undefined,
-    undefined,
-    80,
-  )
-  t.after(() => handle())
-  await handle.ready
-  assert.equal(handle.isRunning(), true)
-  return { events, handle }
+  return { rdr: new Cnt(), waitMore: (k: number) => once(ev, String(n + k)) }
 }
 
-test('watcher retries recover without failed events, while cancellation and exhaustion stay distinct', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+// ─── Section 1: Dedupe, TranscriptReader & Turn Boundaries ───────────────────
 
-  const recovered = await startRetryWatcher(t, f)
-  await appendFile(
-    f.path(child),
-    encode([
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'RUNNING',
-        thinking: 'retry',
-      },
-    ]),
-  )
-  t.mock.timers.tick(15)
-  await recovered.handle.flush()
-  assert.equal(recovered.handle.isRunning(), true)
-  await appendFile(f.path(child), encode([done(3)]))
-  await recovered.handle.flush()
-  assert.ok(
-    recovered.events.some(
-      (e) => e.type === 'session.turn' && e.state === 'completed',
-    ),
-  )
-  assert.equal(
-    recovered.events.some(
-      (e) => e.type === 'timeline.item' && e.item.type === 'error',
-    ),
-    false,
-  )
-  recovered.handle()
+test('StepDedupe semantic checkpoints, pruning, and watcher checkpoint reuse', async (t) => {
+  const cp = (content: string) => F.checkpointRow(1, { content })
+  const d = new StepDedupe()
+  const b = cp('B')
+  const s0 = [cp('A'), b, { ...b, status: 'CANCELED' }]
+  const seq = [...s0, { ...b, status: 'RUNNING' }, b]
+  const res = seq.map((r) => d.fresh(r))
+  deq(res, [true, false, false, false, false])
+  d.prune(new Set())
+  eq(d.fresh(b), false)
+  d.prune(new Set([0]))
+  const re = [d.fresh(b), d.fresh(pln(1, 'd')), d.fresh(b)]
+  deq(re, [true, true, true])
 
-  const canceled = await startRetryWatcher(t, f)
-  await canceled.handle.cancel()
-  assert.ok(
-    canceled.events.some(
-      (e) => e.type === 'session.turn' && e.state === 'canceled',
-    ),
-  )
-  assert.equal(
-    canceled.events.some(
-      (e) => e.type === 'timeline.item' && e.item.type === 'error',
-    ),
-    false,
-  )
-  canceled.handle()
-
-  const exhausted = await startRetryWatcher(t, f)
-  t.mock.timers.tick(80)
-  await exhausted.handle.flush()
-  assert.ok(
-    exhausted.events.some(
-      (e) => e.type === 'session.turn' && e.state === 'failed',
-    ),
-  )
-  assert.equal(
-    exhausted.events.some(
-      (e) => e.type === 'timeline.item' && e.item.type === 'error',
-    ),
-    false,
-  )
-  exhausted.handle()
+  const f = await mkFix(t)
+  const first = pln(0, { thinking: 'w' })
+  await f.put(P, [first, cp('A')])
+  const { h: w, ev } = await f.watch(P, 's', { poll: 60_000 })
+  eq(H.compactionEvents(ev).length, 1)
+  await f.put(P, [first, b, pln(2, { thinking: 'rev' })])
+  await w.flush()
+  eq(H.compactionEvents(ev).length, 1)
+  await f.put(P, [first, pln(2, { thinking: 'del' })])
+  await w.flush()
+  await f.put(P, [first, b, pln(2, { thinking: 'reused' })])
+  await w.flush()
+  eq(H.compactionEvents(ev).length, 2)
+  await w.cancel()
 })
 
-test('a real failure after a stream warning remains a failure, recovered replay remains completed', async () => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'work' },
-      interrupted(2),
-      {
-        step_index: 3,
-        type: 'ERROR_MESSAGE',
-        content: 'Model request rejected',
-      },
-    ])
-    const items: ProviderTimelineItem[] = []
-    const result = await alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item)),
-    )
-    assert.equal(result.status, 'failed')
-    assert.equal(result.error, 'Model request rejected')
-    assert.equal(items.filter((item) => item.type === 'error').length, 1)
-    await f.put(child, [interrupted(1, '2020-01-01T00:00:00Z'), done(2)])
-    const events: ProviderEvent[] = []
-    handle = watchBrain(f.root, child, 'c', (event) => events.push(event), 5)
-    await handle.ready
-    assert.deepEqual(
-      events.filter((e) => e.type === 'session.turn').map((e) => e.state),
-      ['started', 'completed'],
-    )
-    assert.equal(
-      events.some((e) => e.type === 'timeline.item' && e.item.type === 'error'),
-      false,
-    )
-  } finally {
-    handle?.()
-    await f.close()
+test('TranscriptReader & StepDedupe preserve identities across empty/partial rewrites and prune deletions', async (t) => {
+  const f = await mkFix(t)
+  await f.put(P, [])
+  const dr = dedupeReader(f.root, P)
+  const read = async () => (await dr.read()).delivered
+  const rew = async (h: fs.FileHandle, s: string) => (
+    await h.truncate(0),
+    await h.write(s, 0)
+  )
+  const file = await fs.open(f.path(P), 'w+')
+  t.after(() => file.close())
+  const orig = [pln(0, 'A'), pln(1, 'B')]
+  const enc = encode(orig)
+  await file.write(enc, 0)
+  deq(await read(), orig)
+  await file.truncate(0)
+  deq([await read(), await read()], [[], []])
+  await file.write(enc.slice(0, 12), 0)
+  deq(await read(), [])
+  await fs.appendFile(f.path(P), enc.slice(12))
+  deq(await read(), [])
+  const tail = JSON.stringify(pln(2, 'C'))
+  await fs.appendFile(f.path(P), tail.slice(0, 12))
+  deq(await read(), [])
+  deq(await BS.readTranscriptRows(f.root, P), orig)
+  await fs.appendFile(f.path(P), tail.slice(12) + '\n')
+  deq(await read(), [pln(2, 'C')])
+  const repl = encode([orig[0], pln(1, 'Chg')])
+  await rew(file, repl.slice(0, -5))
+  deq(await read(), [])
+  await fs.appendFile(f.path(P), repl.slice(-5))
+  deq(await read(), [pln(1, 'Chg')])
+  await rew(file, encode([pln(0, 'New')]))
+  deq(await read(), [pln(0, 'New')])
+  await fs.appendFile(f.path(P), '{broken}\n')
+  deq(await read(), [])
+  await assert.rejects(read(), SyntaxError)
+
+  const sId = uid()
+  await f.put(sId, [])
+  const snap = dedupeReader(f.root, sId)
+  const sf = await fs.open(f.path(sId), 'w+')
+  t.after(() => sf.close())
+  const [kept, old, delR] = [pln(0, 'K'), pln(1, 'O'), pln(2, 'D')]
+  await sf.write(encode([kept, old, delR]), 0)
+  deq((await snap.read()).delivered, [kept, old, delR])
+  await sf.truncate(0)
+  eq((await snap.read()).snapshotStepIndices, undefined)
+  const [chg, last] = [pln(1, 'C'), pln(3, 'L')]
+  const [chgL, lastL] = [JSON.stringify(chg), JSON.stringify(last)]
+  await sf.write(encode([kept]) + chgL.slice(0, 12), 0)
+  deq((await snap.read()).delivered, [])
+  eq(snap.dedupe.fresh(delR), false)
+  await fs.appendFile(f.path(sId), chgL.slice(12) + '\n' + lastL.slice(0, 12))
+  deq((await snap.read()).delivered, [chg])
+  await fs.appendFile(f.path(sId), lastL.slice(12) + '\n')
+  const fin = await snap.read()
+  deq([fin.snapshotStepIndices, fin.delivered], [new Set([0, 1, 3]), [last]])
+  await f.app(sId, [delR])
+  deq((await snap.read()).delivered, [delR])
+  await rew(sf, encode([pln(8, 'Ab')]) + '{"step_index":9')
+  eq((await snap.read()).snapshotStepIndices, undefined)
+  await rew(sf, encode([pln(10, 'Gen')]))
+  deq((await snap.read()).snapshotStepIndices, new Set([10]))
+  eq(snap.dedupe.fresh(pln(8, 'Ab')), true)
+  const rFresh = await new TranscriptReader().read(f.root, sId)
+  deq(rFresh.snapshotStepIndices, new Set([10]))
+})
+
+test('resolveChildTurnState and readTurnBoundaryBefore correlate turns, recover torn files, and fail closed', async (t) => {
+  const cNode = new BrainNode(C, C, { allowInitialSpawnPrompt: true })
+  ingAll(cNode, [msg(0, P, 'i'), msg(3, P, 't1'), msg(6, P, 't2')])
+  const m = (id: string, stepIndex: number) => ({
+    id,
+    sender: P,
+    priority: 'MESSAGE_PRIORITY_HIGH',
+    tool: { conversationId: P, stepIndex, name: 'send_message' },
+  })
+  const ib = {
+    ...ib0,
+    messages: [m('t1', 4), m('t2', 7)],
+    readIds: new Set(['t1', 't2']),
+    consumedNonUserCount: 2,
   }
+  const pNode = new BrainNode(P, P, { allowInitialSpawnPrompt: false })
+  const st = B.resolveChildTurnState(pNode, 5, subAlive(C, 2), cNode, ib)
+  deq(st, { status: 'active', minStepIndex: 5, awaitingTurnWakeup: false })
+
+  const f = await mkFix(t)
+  deq(await f.bound(P, 5), { boundary: -1, ready: false })
+  await fs.mkdir(join(f.root, P, '.system_generated/logs'), { recursive: true })
+  await fs.writeFile(f.path(P), '\n')
+  deq(await f.bound(P, 5), { boundary: -1, ready: false })
+  await f.put(P, [usr(0, 't1'), done(1), usr(2, 't2'), done(3)])
+  deq(await f.bound(P, 2), { boundary: 0, ready: true })
+  deq(await f.bound(P, 4), { boundary: 2, ready: true })
+
+  await f.put(C, [msg(0, P, 'i'), msg(1, P, 'w2'), done(2)])
+  const mDir = join(f.root, C, '.system_generated/messages')
+  await fs.mkdir(mDir, { recursive: true })
+  await f.del(C, P, 3, 'sc', { id: 'wc' })
+  await fs.writeFile(join(mDir, 'ic.json'), '{')
+  deq(await f.bound(C, 2), { boundary: -1, ready: true })
+  await f.del(C, P, 0, 'sp', { id: 'ic', name: 'invoke_subagent' })
+  deq(await f.bound(C, 2), { boundary: 1, ready: true })
+
+  const [rp, rw, bad, esc] = ids(4)
+  const rp0 = [usr(0, 't1'), done(1), usr(2, 't2')]
+  await f.put(rp, [...rp0, ...rep(rw, 'w2', 3), done(6)])
+  const rwR = [msg(0, rp, 'i'), msg(1, rp, 't1'), msg(2, rp, 't2'), done(3)]
+  await f.wire(rp, rw, 0, 'sp', rwR)
+  await f.del(rw, rp, 1, 's1', { id: 't1' })
+  await f.del(rw, rp, 4, 's2', { id: 't2' })
+  deq(await f.bound(rw, 3), { boundary: 2, ready: true })
+
+  const mkLogs = (id: string) =>
+    fs.mkdir(join(f.root, id, '.system_generated/logs'), { recursive: true })
+  const out = await fs.mkdtemp(join(tmpdir(), 'agy-esc-'))
+  t.after(() => fs.rm(out, { recursive: true, force: true }))
+  await mkLogs(bad)
+  await fs.writeFile(f.path(bad), '{"step_index":0,broken\n')
+  await assert.rejects(f.bound(bad, 5), SyntaxError)
+  const escF = join(out, 't.jsonl')
+  await fs.writeFile(escF, `${JSON.stringify(usr(0, 'x'))}\n`)
+  await mkLogs(esc)
+  await fs.symlink(escF, f.path(esc))
+  await assert.rejects(f.bound(esc, 5), BS.BrainEscapeError)
 })
 
-test('retry warnings retain background and subagent associations', () => {
-  const projector = new BrainTranscriptProjector('retry')
-  projector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [{ name: 'invoke_subagent', args: {} }],
-  })
-  projector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: JSON.stringify({ conversationId: child }),
-  })
-  projector.project({
-    step_index: 3,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [{ name: 'run_command', args: {} }],
-  })
-  projector.project({
-    step_index: 4,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: 'Tool is running as a background task with task id: task',
-  })
-  projector.project(interrupted(5))
-  const subs = [
-    { conversationId: child, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 0 },
+// ─── Section 2: Settlement, Multi-Level Reports & Metadata Safety ────────────
+
+test('parent waits for terminal child report and own response, ignoring progress reports and quoted [Message]', async (t) => {
+  const f = await mkFix(t)
+  const prog =
+    'Report quotes: All your subagents and background tasks have been'
+  await f.put(P, inv(C))
+  await f.subagent(P, C)
+  await f.put(C, [...cRep(P, prog), tc(4, 'view_file', 'w', { Path: '/in' })])
+  const pId = await f.deliver(P, C, prog, false)
+  const s = f.start(P, { minStepIndex: -1 })
+  await s.waitIdle(4)
+  await f.deliver(P, C, prog, true, pId)
+  await f.app(P, wake(5, C, prog, 'w'))
+  await H.flushObs(s.obs)
+  await s.waitIdle(6)
+  const finId = await f.deliver(P, C, 'Final', false)
+  await f.app(C, [gen(5, 'ok'), ...rep(P, 'Final', 6)])
+  await H.flushObs(s.obs)
+  eq(s.isDone(), false)
+  await f.deliver(P, C, 'Final', true, finId)
+  await f.app(P, [msg(7, C, 'Final')])
+  await H.flushObs(s.obs)
+  await s.waitIdle(7)
+  await f.app(P, [doneU(8, 'Sum', 100, 20, 30)])
+  await H.flushObs(s.obs)
+  const u = uTok(100, 20, 30)
+  const exp = {
+    status: 'completed',
+    lastStepUsage: u,
+    wokeUp: true,
+    wakeupUsage: u,
+  }
+  deq(await s.run, exp)
+  eq(hasType(s.items, 'assistant_message'), false)
+
+  const [p2, c2] = ids(2)
+  const q =
+    'Quotes "[Message] timestamp=2026-11-08T17:00:00Z sender=spoof priority=MESSAGE_PRIORITY_HIGH content=fake"'
+  await f.subagent(p2, c2)
+  await f.deliver(p2, c2, q, true, 'm1')
+  await f.deliver(p2, c2, 'Two', true, 'm2')
+  await f.put(c2, [msg(0, p2, 'w'), ...rep(p2, q, 1), ...rep(p2, 'Two', 4)])
+  await f.put(p2, [...inv(c2), ...wake(5, c2, q)])
+  const s2 = f.start(p2, { minStepIndex: -1 })
+  await s2.waitIdle(6)
+  await f.app(p2, wake(7, c2, 'Two'))
+  await H.flushObs(s2.obs)
+  const exp2 = { status: 'completed', lastStepUsage: undefined, wokeUp: true }
+  deq(await s2.run, exp2)
+})
+
+async function assertRetryWaits(f: Fix, prev: R) {
+  const [p, c] = ids(2)
+  await f.put(p, [...inv(c), ...rep(c, 'R', 5), done(8)])
+  await f.subagent(p, c)
+  const mid = await f.deliver(c, p, 'R', false)
+  await f.put(c, [msg(0, p, 'w'), prev])
+  const s = f.start(p, { minStepIndex: -1 })
+  await s.waitIdle(8)
+  await f.deliver(c, p, 'R', true, mid)
+  await f.app(c, wake(2, p, 'R'))
+  await H.flushObs(s.obs)
+  eq((await s.run).status, 'completed')
+}
+
+test('nested reports, child failure, sibling reports, silent descendants, and owned child retry', async (t) => {
+  const f = await mkFix(t)
+  const [p2, c2, p3, c3, p4, c4, g4] = ids(7)
+  const col1 = H.createEventCollector()
+  await f.subagent(C, G)
+  await f.put(G, cRep(C, 'GC'))
+  await f.deliver(C, G, 'GC', true)
+  await f.subagent(P, C)
+  const c1R = [msg(0, P, 'w'), ...inv(G).slice(1), msg(5, G, 'GC')]
+  await f.put(C, [...c1R, ...rep(P, 'C', 6)])
+  f.watchRaw(f.root, C, 'c', col1.emit, 5)
+  await waitTurn(col1, 'completed')
+  await f.deliver(P, C, 'C', true)
+  await f.put(P, [...inv(C), ...wake(5, C, 'C')])
+  eq((await f.settle(P)).wokeUp, true)
+
+  await f.put(p2, inv(c2))
+  await f.subagent(p2, c2)
+  await f.put(c2, cErr(p2, 'Child crashed'))
+  assert.match((await f.settle(p2)).error ?? '', /Child crashed/)
+  ok(hasTurn((await f.watch(p2, 'p')).ev, 'failed'))
+
+  await f.subagent(p3, c3)
+  await f.deliver(p3, c3, 'P', true)
+  await f.put(p3, [...inv(c3), ...wake(5, c3, 'P')])
+  await f.put(c3, [...cRep(p3, 'P'), ...rep(G, 'Sib', 4)])
+  eq((await f.settle(p3)).status, 'completed')
+
+  await f.put(p4, inv(c4))
+  await f.subagent(p4, c4)
+  await f.subagent(c4, g4)
+  await f.deliver(c4, p4, 'go', true)
+  const c4a = [msg(0, p4, 'w'), ...inv(g4).slice(1), tmr(5, 't', 'any')]
+  await f.put(c4, [...c4a, bg(6, `${c4}/t6`), ...wake(7, p4, 'go')])
+  await f.put(g4, cDone(c4))
+  eq((await f.settle(p4)).status, 'completed')
+
+  const proj = new BrainNode(C)
+  const tRows = [
+    tmr(1, 't', `${C}/t1`),
+    bg(2, `${C}/t2`),
+    msg(3, 'other', 'hi'),
   ]
-  assert.equal(projector.hasBackground(), true)
-  assert.deepEqual(projector.activeChildIds(subs, 0), [child])
-  projector.project({
-    step_index: 6,
-    type: 'ERROR_MESSAGE',
-    content: 'Real failure',
-  })
-  assert.equal(projector.hasBackground(), false)
-  assert.deepEqual(projector.activeChildIds(subs, 0), [])
+  projAll(proj, tRows)
+  eq(proj.hasBackground(), true)
+  proj.project(msg(4, `${C}/t1`, 'fin'))
+  eq(proj.hasBackground(), false)
+
+  await assertRetryWaits(f, done(1))
+  await assertRetryWaits(f, err(1, 'Prev'))
 })
 
-test('a missing transcript during retry cannot report success', async (t) => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    await f.put(child, [interrupted(1)])
-    const events: ProviderEvent[] = []
-    handle = watchBrain(
-      f.root,
-      child,
-      'c',
-      (event) => events.push(event),
-      60_000,
-      () => false,
-      undefined,
-      50,
-    )
-    await handle.ready
-    assert.equal(handle.isRunning(), true)
-    await rm(f.path(child))
-    await handle.flush()
-    assert.equal(handle.isRunning(), true)
-    t.mock.timers.tick(50)
-    await handle.flush()
-    assert.ok(
-      events.some((e) => e.type === 'session.turn' && e.state === 'failed'),
-    )
-    assert.equal(
-      events.some((e) => e.type === 'session.turn' && e.state === 'completed'),
-      false,
-    )
-  } finally {
-    handle?.()
-    await f.close()
-  }
+test('unknown subagent states, readLastStepIndex, symlink rejection, and torn spawn metadata recovery', async (t) => {
+  const f = await mkFix(t)
+  await f.subagent(P, C, 'SUBAGENT_STATE_FINISHED')
+  await f.put(C, [msg(0, P, 'w')])
+  await f.put(P, inv(C))
+  eq(await f.act(P), false)
+
+  const big = uid()
+  eq(await BS.readLastStepIndex(f.root, big), -1)
+  await f.put(big, [usr(0, 'a'), done(1), pln(2, 'x'.repeat(200 * 1024))])
+  await fs.appendFile(f.path(big), '{"step_index": 3, "type": "PLAN')
+  eq(await BS.readLastStepIndex(f.root, big), 2)
+
+  const out = join(f.root, 'outside.json')
+  await fs.writeFile(out, JSON.stringify({ id: 'esc', sender: C }))
+  const mDir = join(f.root, big, '.system_generated/messages')
+  const sDir = join(f.root, C, '.system_generated/subagents')
+  await fs.mkdir(mDir, { recursive: true })
+  await fs.mkdir(sDir, { recursive: true })
+  await fs.symlink(out, join(mDir, 'esc.json'))
+  await fs.symlink(out, join(sDir, `${G}.json`))
+  await assert.rejects(BS.readInboxState(f.root, big), /Brain artifact escapes/)
+  await assert.rejects(BS.readSubagents(f.root, C), /Brain artifact escapes/)
+
+  const [tp, tcId] = ids(2)
+  await F.writeSubagent(f.root, tp, tcId, { spawnStepIndex: 0, skipInit: true })
+  const cDir = join(f.root, tcId, '.system_generated/messages')
+  await fs.mkdir(cDir, { recursive: true })
+  await f.del(tcId, tp, 9, 'sc', { id: 'w1', read: false })
+  await fs.writeFile(join(cDir, 'i1.json'), '{')
+  const [b] = await BS.readSubagents(f.root, tp)
+  deq([b.spawnCallId, b.spawnStepIndex], [undefined, 0])
+  await f.del(tcId, tp, 4, 'spawn-1', { id: 'i1', name: 'invoke_subagent' })
+  const [a] = await BS.readSubagents(f.root, tp)
+  deq([a.spawnCallId, a.spawnStepIndex], ['spawn-1', 4])
 })
 
-test('a busy sibling cannot hide another child retry timeout', async () => {
-  const f = await fixture()
-  try {
-    await f.put(parent, invoke(child))
-    await f.subagent(parent, child)
-    await f.subagent(parent, grandchild)
-    await f.put(child, [
-      { step_index: 1, type: 'PLANNER_RESPONSE', thinking: 'busy' },
-    ])
-    await f.put(grandchild, [interrupted(1, '2020-01-01T00:00:00Z')])
-    const result = await alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, { pollIntervalMs: 5 }),
-    )
-    assert.equal(result.status, 'failed')
-    assert.equal(result.stalled, true)
-    assert.match(result.error!, new RegExp(grandchild))
-  } finally {
-    await f.close()
-  }
-})
+// ─── Section 3: Projector, Tool Attribution, Tasks/Daemons & Restart Notices ─
 
-test('cancellation observed while ingesting wins over a terminal failure', async () => {
-  const f = await fixture()
-  const controller = new AbortController()
-  try {
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'work' },
-      interrupted(2),
-      { step_index: 3, type: 'ERROR_MESSAGE', content: 'final failure' },
-    ])
-    const result = await alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: controller.signal,
-        onStep: () => controller.abort(),
-      }),
+function assertStoppedDropped(inter: R[]) {
+  const p = new BrainNode('c')
+  const r0 = [msg(0, P, 'w'), cmd(1, 'stop'), ...inter]
+  const rows = [...r0, msg(3, P, 'go'), cmd(4, 'fresh'), gen(5, 'out')]
+  const doneIds = projAll(p, rows)
+    .filter(
+      (i): i is ToolI => i.type === 'tool_call' && i.status === 'completed',
     )
-    assert.equal(result.status, 'canceled')
-  } finally {
-    await f.close()
-  }
-})
-
-test('quiet DONE completes root and child turns instead of stalling them', async () => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    const quiet = {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      thinking: 'No further reply',
-    }
-    await f.put(parent, [{ step_index: 1, type: 'USER_INPUT' }, quiet])
-    assert.equal(
-      (
-        await alive(
-          settleBrainTurn(f.root, parent, 'p', () => {}, {
-            stallTimeoutMs: 50,
-            pollIntervalMs: 5,
-          }),
-        )
-      ).status,
-      'completed',
-    )
-    await f.put(child, [quiet])
-    const events: ProviderEvent[] = []
-    handle = watchBrain(f.root, child, 'c', (event) => events.push(event), 5)
-    await handle.ready
-    assert.equal(handle.isRunning(), false)
-    assert.ok(
-      events.some(
-        (event) => event.type === 'session.turn' && event.state === 'completed',
-      ),
-    )
-    await f.subagent(parent, child)
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('root retry wait uses its own bounded policy and can recover with a quiet DONE', async (t) => {
-  const f = await fixture()
-  const controller = new AbortController()
-  const obs = manualObs(f.root, parent)
-  let pending: ReturnType<typeof settleBrainTurn> | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT' },
-      {
-        step_index: 2,
-        type: 'ERROR_MESSAGE',
-        status: 'DONE',
-        source: 'SYSTEM',
-        error: 'API error (attempt 1): request failed: synthetic timeout',
-      },
-    ])
-    const stepEvents = new EventEmitter()
-    const step2Seen = once(stepEvents, '2')
-    let finished = false
-    pending = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: controller.signal,
-        observation: obs,
-        stallTimeoutMs: 5,
-        retryTimeoutMs: 60_000,
-        onStep: (step) => {
-          stepEvents.emit(String(step))
-        },
-      }),
-    ).then((result) => {
-      finished = true
-      return result
-    })
-    await step2Seen
-    t.mock.timers.tick(25)
-    await flushObs(obs)
-    assert.equal(
-      finished,
-      false,
-      'the ordinary stall must not cut short a retry',
-    )
-    await appendFile(
-      f.path(parent),
-      encode([
-        {
-          step_index: 3,
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          thinking: 'Quiet recovery',
-        },
-      ]),
-    )
-    await flushObs(obs)
-    assert.equal((await pending).status, 'completed')
-  } finally {
-    controller.abort()
-    await obs.dispose()
-    await pending?.catch(() => undefined)
-    await f.close()
-  }
-})
-
-async function assertExpiredRetryRetainsTask(
-  f: Awaited<ReturnType<typeof fixture>>,
-  expired: Row,
-  IsDaemon: boolean,
-) {
-  await f.put(parent, [
-    { step_index: 1, type: 'USER_INPUT' },
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [{ name: 'run_command', args: { IsDaemon } }],
-    },
-    {
-      step_index: 3,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: 'Tool is running as a background task with task id: retained',
-    },
-    expired,
-  ])
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), !IsDaemon)
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-    true,
-  )
+    .map((i) => i.callId)
+  deq(doneIds, ['fresh'])
+  eq(p.hasPending(), false)
 }
 
-test('expired retries do not hide retained processes, daemon policy, unread messages or active descendants', async () => {
-  const f = await fixture()
-  try {
-    const expired = interrupted(4, '2020-01-01T00:00:00Z')
-    await assertExpiredRetryRetainsTask(f, expired, false)
-    await assertExpiredRetryRetainsTask(f, expired, true)
-    await f.put(parent, [{ step_index: 1, type: 'USER_INPUT' }, expired])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-    await f.deliver(parent, child, 'unread report', false)
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-    await f.subagent(parent, child)
-    await f.put(child, [
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'RUNNING',
-        thinking: 'active child',
-      },
-    ])
-    await f.deliver(parent, child, 'unread report', true)
-    // Use a fresh root inbox to isolate live descendants from unread-message detection.
-    await rm(join(f.root, parent, '.system_generated/messages'), {
-      recursive: true,
-      force: true,
-    })
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-  } finally {
-    await f.close()
-  }
+test('projector rejects invalid steps/IDs, matches FIFO tools, maps GENERIC statuses, and keeps bg card IDs', async (t) => {
+  assert.throws(() => B.watchBrain('/tmp', '../escape', 'c', () => {}))
+  eq(new BrainNode('c').project({ step_index: 'bad' }).length, 0)
+
+  const p = new BrainNode('child')
+  const m0 = { type: 'user_message', id: 'child:step:0', text: 'Init' }
+  deq(p.project(msg(0, P, 'Init')), [m0])
+  const c1: TcSpec = ['run_command', 'one', { CommandLine: 'hi' }]
+  const c2: TcSpec = ['read_file', 'two', { Path: '/m' }]
+  const st = p.project({ ...tcs(1, [c1, c2], 'C'), thinking: 'T' })
+  const types = st.map((i) => i.type)
+  deq(types, ['reasoning', 'assistant_message', 'tool_call', 'tool_call'])
+  const ign = ['CHECKPOINT', 'SYSTEM_MESSAGE', 'UNKNOWN'].flatMap((type) =>
+    p.project({ type, step_index: 2, content: 'm' }),
+  )
+  deq(ign, [])
+  const [d1] = p.project(gen(3, 'hello'))
+  const [f1] = p.project(
+    gen(4, undefined, 'ERROR', { error: { message: 'nf' } }),
+  )
+  deq([d1.id, f1.id, p.project(gen(5, 'orph')).length], [st[2].id, st[3].id, 0])
+  const e6 = { type: 'error', id: 'child:step:6:error', message: 'Err' }
+  deq(p.project(err(6, 'Err', { source: 'SYSTEM', field: 'content' })), [e6])
+  eq(p.project(usr(7, 'hi'))[0].type, 'user_message')
+
+  const bgTid = `${C}/t9`
+  const bgSt = p.project(cmd(8, undefined, { CommandLine: 'sleep' }))
+  deq(p.project(bg(9, bgTid)), [])
+  p.syncMetadata({ ...ib0, stepCallIds: new Map([[9, 'late']]) }, [])
+  const bgDn = p.project(
+    msg(10, bgTid, `${bgRes(bgTid, 'done')}\nLog: file:///tmp/t.log`),
+  )
+  deq([p.hasBackground(), bgDn[0].id], [false, bgSt[0].id])
+  deq(toolOuts(bgDn), [`${callIdOf(bgSt[0])}:done`])
+
+  const gp = new BrainNode('p')
+  const gNames = 'run wait can int fail'.split(' ')
+  const gCalls: TcSpec[] = gNames.map((id) => ['run_command', id])
+  const g1 = [usr(1, 't'), tcs(2, gCalls), gen(3, 'b', 'RUNNING')]
+  const g2 = [gen(4, 'w', 'WAITING'), gen(5, 's', 'CANCELED')]
+  const g3 = [gen(6, 'c', 'INTERRUPTED'), gen(7, 'e', 'ERROR')]
+  const gIts = projAll(gp, [...g1, ...g2, ...g3])
+  const gSt = gIts.filter(isTerm).map((i) => `${i.callId}:${i.status}`)
+  deq(gSt, ['can:canceled', 'int:canceled', 'fail:failed'])
+
+  const f = await mkFix(t)
+  const [tA, tB] = [`${P}/t2`, `${P}/t3`]
+  const rTxt = (tid: string, o: string) =>
+    `${bgRes(tid, `out:${o}`)}\nLog: file:///tmp/t.log`
+  await f.delBg(P, tA, 2, 'ca', 'ma', rTxt(tA, 'a'))
+  await f.delBg(P, tB, 3, 'cb', 'mb', rTxt(tB, 'b'))
+  const batch = `${mLine(1, tA, rTxt(tA, 'a'))}\n${mLine(2, tB, rTxt(tB, 'b'))}`
+  const ca: TcSpec = ['run_command', 'ca', { CommandLine: 'a' }]
+  const cb: TcSpec = ['run_command', 'cb', { CommandLine: 'b' }]
+  const b0 = [usr(0, 'two'), tcs(1, [ca, cb]), bg(2, tA), bg(3, tB)]
+  await f.put(P, [...b0, done(4), sysM(5, batch), done(6)])
+  const rB = await f.settleIt(P, { minStepIndex: -1 })
+  eq(rB.wokeUp, true)
+  deq(toolOuts(rB.items), ['ca:out:a', 'cb:out:b'])
 })
 
-test('child registry forwards the shared retry policy to its watcher', async (t) => {
+test('restart notices, stopped calls, ask_question step attribution, and countRowMessages', () => {
+  const rp = new BrainNode(P)
+  const r0 = [...inv(C), ...bgCmd(5, undefined, `${P}/t6`)]
+  projAll(rp, [...r0, msg(7, C, R_ALL), msg(8, 'system', `Q: ${R_ALL}`)])
+  eq(rp.hasBackground(), true)
+  rp.project(msg(9, 'system', R_ALL))
+  eq(rp.hasBackground(), false)
+
+  const bgOnly = msg(4, 'system', R_BG)
+  deq(
+    [BS.isRestartNotice(bgOnly), BS.isRestartNotice(msg(4, C, R_BG))],
+    [true, false],
+  )
+  const bp = new BrainNode(P)
+  const dSp: TcSpec = ['run_command', 'd', { IsDaemon: true }]
+  const twoT = tcs(1, [['run_command', 'b'], dSp])
+  projAll(bp, [twoT, bg(2, `${P}/tb`), bg(3, `${P}/td`)])
+  bp.project(bgOnly)
+  deq([bp.hasBackground(), bp.hasDaemons()], [false, false])
+
+  assertStoppedDropped([msg(2, 'system', R_SHORT)])
+  assertStoppedDropped([])
+
+  const cHi: TcSpec = ['run_command', 'cmd', { CommandLine: 'hi' }]
+  const askPair = tcs(1, [qSpec('ask', 'Ch'), cHi])
+  const want = ['ask:Ch\n  1. A\n  2. B\n\nAnswer:\nA', 'cmd:hi']
+  const a1 = projAll(new BrainNode('s'), [askPair, gen(2, 'A'), gen(3, 'hi')])
+  deq(toolOuts(a1), want)
+  const p2 = new BrainNode('s')
+  deq(toolOuts(projAll(p2, [askPair, gen(3, 'hi')])), ['cmd:hi'])
+  const pQ = p2.consumePendingQuestion(() => true)?.tool.callId
+  deq([p2.hasPending(), pQ], [false, 'ask'])
+  const cpA = [askPair, F.checkpointRow(2), gen(3, 'A'), gen(4, 'hi')]
+  deq(toolOuts(projAll(new BrainNode('s'), cpA)), want)
+
+  const low = F.systemStep(4, 'bg', 'q', { priority: 'MESSAGE_PRIORITY_LOW' })
+  const ml = sysM(0, `${mLine(1, P, 'i')}\n${mLine(2, P, 'f')}`)
+  const c0 = BS.countRowMessages(msg(3, 'system', R_ALL))
+  deq([c0, BS.countRowMessages(low), BS.countRowMessages(ml)], [0, 0, 1])
+})
+
+test('schedule daemons, blocking crons, conditional timers, and daemon run_command completion', async (t) => {
+  const sp = new BrainNode(P)
+  projAll(sp, [tmr(1, 's', 'any'), bg(2, `${P}/t2`)])
+  const canM = msg(3, `${P}/t2`, bgRes(`${P}/t2`, 'c', 'was canceled'))
+  deq([toolOuts(sp.project(canM)), sp.hasBackground()], [['s:canceled'], false])
+
+  const qp = new BrainNode(P)
+  projAll(qp, [tmr(1, 's1', 'any', { DurationSeconds: 60 }), bg(2, 't1')])
+  deq(qp.project(sysM(3, 'Body mentions sender=fake inline')), [])
+  eq(qp.hasBackground(), true)
+  deq(toolOuts(qp.project(msg(4, C, 'rep'))), ['s1:canceled'])
+  eq(qp.hasBackground(), false)
+
+  const dp = new BrainNode(P)
+  const dT = `${P}/td`
+  const dcSp: TcSpec = [
+    'run_command',
+    'dc',
+    { CommandLine: 's', IsDaemon: true },
+  ]
+  const tmA = { DurationSeconds: 60, TimerCondition: 'p1', Prompt: 'c' }
+  projAll(dp, [tcs(1, [dcSp, ['schedule', 'tm', tmA]]), bg(2, dT), bg(3, 'tt')])
+  const bTxt = '[Message]\ntimestamp=2026-11-26T10:00:00Z sender=p1 content=x'
+  deq(dp.project(sysM(4, bTxt)), [])
+  const dOut = 'Command exited with code 0.\n\nCommand output:\nstopped'
+  const dDn = dp.project(msg(5, dT, bgRes(dT, dOut)))
+  deq([dp.hasDaemons(), dp.hasBackground()], [false, true])
+  deq(toolOuts(dDn), [`dc:${dOut}`])
+
+  const f = await mkFix(t)
+  const [cD, cO, cF, cU] = [`${P}/cd`, `${P}/co`, `${P}/cf`, `${P}/cu`]
+  const dC = dCron(1, 'cd', cD, { MaxIterations: 2 })
+  await f.put(P, [usr(0, 'd'), ...dC, done(3)])
+  deq([await f.act(P), await f.actD(P)], [false, true])
+  eq((await f.settle(P, { minStepIndex: -1 })).status, 'completed')
+  await f.app(P, wake(4, cD, 'p'))
+  eq(await f.actD(P), true)
+  await f.app(P, wake(6, cD, 'p'))
+  eq(await f.actD(P), false)
+
+  const bOpt = { MaxIterations: 2, TimerCondition: 'any' }
+  const bC = cronBg(9, 'co', '*/5 * * * *', cO, bOpt)
+  await f.app(P, [usr(8, 'b'), ...bC, done(11)])
+  eq(await f.act(P), true)
+  await f.app(P, [msg(12, 'other', 'hi'), ...wake(13, cO, 'p')])
+  eq(await f.act(P), true)
+  await f.app(P, wake(15, cO, 'p'))
+  eq(await f.act(P), false)
+  eq((await f.settle(P, { minStepIndex: 7 })).status, 'completed')
+
+  const cfA = { CronExpression: '0 * * * *', Prompt: 'p', IsDaemon: false }
+  const cuA = { CronExpression: '*/5 * * * *', Prompt: 'p', IsDaemon: true }
+  const uT = tcs(18, [
+    ['schedule', 'cf', cfA],
+    ['schedule', 'cu', cuA],
+  ])
+  await f.app(P, [usr(17, 'u'), uT, bg(19, cF), bg(20, cU), done(21)])
+  await f.app(P, wake(22, cF, 'p'))
+  eq(await f.act(P), true)
+  const k1: TcSpec = ['manage_task', 'k1', { Action: 'kill', TaskId: cF }]
+  const k2: TcSpec = ['manage_task', 'k2', { Action: 'kill', TaskId: cU }]
+  const k0 = [usr(24, 'stop'), tcs(25, [k1, k2]), gen(26, 'k')]
+  await f.app(P, [...k0, gen(27, 'k'), done(28)])
+  deq([await f.act(P), await f.actD(P)], [false, false])
+
+  const bp = new BrainNode(P)
+  projAll(bp, cronBg(1, 'b', '   ', `${P}/tb`))
+  deq([bp.hasBackground(), bp.hasDaemons()], [true, false])
+})
+
+// ─── Section 4: Watcher Lifecycle, Rewrite Resilience & SubagentRegistry ─────
+
+test('watcher handles split UTF-8, rename/truncate, cancel drain, resume, and interrupted tool wakeups', async (t) => {
+  const f = await mkFix(t)
+  const col = H.createEventCollector()
+  const { events } = col
+  await f.put(C, [])
+  const bytes = Buffer.from(encode([done(1, '你好')]))
+  const sp = bytes.indexOf(Buffer.from('你')) + 1
+  await fs.writeFile(f.path(C), bytes.subarray(0, sp))
+  const w = f.watchRaw(f.root, C, 'c', col.emit, 5)
+  await w.ready
+  eq(events.length, 0)
+  await fs.appendFile(f.path(C), bytes.subarray(sp))
+  await col.waitCondition(() => textsOf(events).includes('你好'))
+  await waitTurn(col, 'completed')
+  await fs.writeFile(f.path(C) + '.new', encode([done(2, 'longer')]))
+  await fs.rename(f.path(C) + '.new', f.path(C))
+  await col.waitCondition(() => textsOf(events).includes('longer'))
+  await fs.writeFile(f.path(C), encode([done(3, 's')]))
+  await w.flush()
+  eq(textsOf(events).includes('s'), true)
+  const bF = events.length
+  const f0 = [{ step_index: 4, type: 'CHECKPOINT' }, usr(5, 'Go')]
+  await f.app(C, [...f0, cmd(6, 'hang'), err(7, 'Fail')])
+  await col.waitCondition(() => hasTurn(events.slice(bF), 'failed'))
+  const wF =
+    't:started user_message: tool_call:running error: tool_call:failed t:failed'
+  deq(events.slice(bF).map(evTag), wF.split(' '))
+  const bC = events.length
+  await w.cancel()
+  await f.app(C, [usr(8, 'Ign')])
+  await w.flush()
+  await w.cancel()
+  deq([w.isStopped(), events.length], [true, bC])
+
+  const [c2, c4] = ids(2)
+  const [col2, col4] = [H.createEventCollector(), H.createEventCollector()]
+  await f.put(c2, [msg(0, P, 'w')])
+  const h2 = f.watchRaw(f.root, c2, 'c', col2.emit, 5, () => true)
+  await h2.ready
+  await f.app(c2, [done(1, 'Before')])
+  await h2.cancel()
+  const b2 = col2.events.length
+  h2.resume()
+  await h2.flush()
+  eq(col2.events.length, b2)
+  await f.app(c2, wake(2, P, 'a', 'After'))
+  await waitTurn(col2, 'completed', { turnId: 'c:turn:2' })
+  const t2Ev = col2.events.slice(b2)
+  deq(textsOf(col2.events.slice(0, b2)), ['Before'])
+  deq(tidStates(t2Ev), ['c:turn:2:started', 'c:turn:2:completed'])
+  deq(textsOf(t2Ev), ['After'])
+
+  const c4a = [msg(0, P, 'w'), cmd(1, 'stop'), msg(2, 'system', R_SHORT)]
+  const c4b = [msg(3, P, 'go'), cmd(4, 'fresh'), gen(5, 'out'), done(6, 'Fin')]
+  await f.put(c4, [...c4a, ...c4b])
+  f.watchRaw(f.root, c4, 'c', col4.emit, 5)
+  await waitTurn(col4, 'completed')
+  const byId = new Map(H.toolCalls(col4.events).map((c) => [c.callId, c]))
+  const stop = byId.get('stop')
+  deq(textsOf(col4.events), ['Fin'])
+  eq(byId.get('fresh')?.status, 'completed')
+  eq(stop?.detail.type === 'unknown' && stop.detail.output, null)
+})
+
+test('O_TRUNC rewrites preserve anchored turns, avoid turn restarts, and drain partial prefixes on cancel', async (t) => {
+  const f = await mkFix(t)
+  const rows = wake(0, P, 'w', 'R1')
+  await f.put(C, rows)
+  const w0 = await f.watch(C, 'c', { poll: 60_000 })
+  const b0 = w0.ev.length
+  const cpRow = { step_index: 2, type: 'CHECKPOINT' }
+  const fl2 = async () => (await w0.h.flush(), await w0.h.flush())
+  await f.rewrite(C, [...rows, cpRow], fl2)
+  await w0.h.flush()
+  eq(w0.ev.length, b0)
+  await f.app(C, wake(3, P, 'N', 'R2'))
+  await w0.h.flush()
+  deq(textsOf(w0.ev), ['R1', 'R2'])
+  const bCan = w0.ev.length
+  await f.rewrite(C, [...rows, cpRow, ...wake(3, P, 'N', 'R2')], () =>
+    w0.h.flush(),
+  )
+  await w0.h.cancel()
+  await f.app(C, wake(5, P, 'A', 'Inv'))
+  await w0.h.cancel()
+  deq([w0.ev.length, w0.h.isStopped()], [bCan, true])
+
+  const [cRunId, cPart, p2] = ids(3)
+  const runRows = [msg(0, P, 'w'), runR(1, 'Run')]
+  await f.put(cRunId, runRows)
+  const w1 = await f.watch(cRunId, 'c')
+  await f.rewrite(cRunId, runRows, () => w1.h.cancel())
+  deq([w1.h.isStopped(), tStates(w1.ev)], [true, ['started', 'canceled']])
+
+  const baseRows = [usr(0, 'w'), runR(1, 'old')]
+  await f.put(cPart, baseRows)
+  const { rdr, waitMore } = countReader()
+  const w2 = await f.watch(cPart, 'c', { reader: rdr })
+  const file = await fs.open(f.path(cPart), 'r+')
+  t.after(() => file.close())
+  await file.truncate(0)
+  await waitMore(2)
+  await file.write(encode([...baseRows, runR(2, 'NEW')]) + '{"step_index":3', 0)
+  await w2.h.cancel()
+  deq(textsOf(w2.ev), ['old', 'NEW'])
+  deq(tStates(w2.ev), ['started', 'canceled'])
+
+  const plan = cmd(2, 'cmd')
+  await f.put(P, [usr(1, 'r'), plan, gen(3, 'b', 'RUNNING')])
+  const s1 = f.start(P, { shouldUpdateTool: () => true })
+  await s1.waitIdle(3)
+  const g4 = pln(4, { status: 'GENERATING' })
+  await f.rewrite(P, [usr(1, 'r'), plan, gen(3, 'ok'), g4])
+  await H.flushObs(s1.obs)
+  eq(s1.isDone(), false)
+  await f.app(P, [done(4)])
+  await H.flushObs(s1.obs)
+  eq((await s1.run).status, 'completed')
+  deq(toolOuts(s1.items), ['cmd:completed'])
+
+  const anc = [usr(1, 'r'), runR(2)]
+  await f.put(p2, anc)
+  const s2 = f.start(p2)
+  await s2.waitIdle(2)
+  const midChk = async () => (await H.flushObs(s2.obs), eq(s2.isDone(), false))
+  await f.rewrite(p2, [...anc, done(3)], midChk)
+  await H.flushObs(s2.obs)
+  eq((await s2.run).status, 'completed')
+})
+
+function gatedReader(target: string) {
+  let armed = false
+  const entered = H.deferred<void>()
+  const gate = H.deferred<void>()
+  class Gated extends TranscriptReader {
+    override async read(root: string, id: string) {
+      if (armed && id === target)
+        ((armed = false), entered.resolve(), await gate.promise)
+      return super.read(root, id)
+    }
+  }
+  return {
+    arm: () => (armed = true),
+    entered: entered.promise,
+    release: () => gate.resolve(),
+    create: () => new Gated(),
+  }
+}
+
+test('SubagentRegistry retry forwarding, cancel races, nested flushActive, and forceStopAll isolation', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: T0 })
-  const f = await fixture()
-  const events: ProviderEvent[] = []
-  const registry = new SubagentRegistry({
-    sessionId: 'p',
-    cwd: f.root,
-    brainRoot: f.root,
-    capabilities: ['session.subsession'],
-    emit: (event) => events.push(event),
-    getNativeId: () => parent,
-    isParentTurnActive: () => true,
-    isLoading: () => false,
-    isUnavailable: () => false,
+  const f = await mkFix(t)
+  const [c1, c2, c3, g3, c4, c4b] = ids(6)
+  type LK = 'invoke_subagent' | 'send_message'
+  const lk = (r: SubagentRegistry, s: string, n: LK, c: string, id: string) =>
+    r.linkSubsession(s, P, subItem(n, c, id))
+
+  const ev1: Ev[] = []
+  const reg1 = f.reg((e) => ev1.push(e), { retryTimeoutMs: 50 })
+  await f.put(c1, [intr(1, new Date(T0 - 1000).toISOString())])
+  lk(reg1, 'p', 'invoke_subagent', c1, 'sp')
+  await reg1.waitCurrentReady()
+  ok(hasTurn(ev1, 'failed', { sid: `p:child:${c1}` }))
+  eq(reg1.hasRunningChildren(), false)
+
+  const col2 = H.createEventCollector()
+  const reg2 = f.reg(col2.emit)
+  await f.put(c2, cRun(P))
+  lk(reg2, 'p', 'invoke_subagent', c2, 'sp')
+  await waitTurn(col2, 'started', { sid: `p:child:${c2}` })
+  await Promise.all(reg2.cancelRunning())
+  deq([reg2.hasRunningChildren(), reg2.isChildResumable(c2)], [false, true])
+  lk(reg2, 'p', 'send_message', c2, 'm1')
+  eq(reg2.hasRunningChildren(), true)
+  await reg2.cancelAll()
+  eq(reg2.hasRunningChildren(), false)
+  await f.app(c2, [done(2)])
+  lk(reg2, 'p', 'send_message', c2, 'm2')
+  await waitTurn(col2, 'completed', { sid: `p:child:${c2}` })
+
+  const ev3: Ev[] = []
+  const reg3 = f.reg((e) => ev3.push(e), { sessionId: 's' })
+  await f.put(c3, [msg(0, P, 'w')])
+  await f.put(g3, cErr(c3, 'gc fail'))
+  lk(reg3, 's', 'invoke_subagent', c3, 'sp')
+  await reg3.waitNestedReady()
+  await f.sub(c3, g3, 1, 'gc')
+  await f.put(c3, [msg(0, P, 'w'), ...sp2(g3, 1, 'gc'), done(3)])
+  await reg3.flushActive()
+  ok(hasTurn(ev3, 'failed', { sid: `s:child:${g3}` }))
+
+  const col4 = H.createEventCollector()
+  const gate = gatedReader(c4)
+  t.after(() => gate.release())
+  const reg4 = f.reg(col4.emit, { createTranscriptReader: gate.create })
+  await f.put(c4, cRun(P))
+  lk(reg4, 'p', 'invoke_subagent', c4, 's1')
+  await reg4.waitCurrentReady()
+  gate.arm()
+  const stale = reg4.cancelAll()
+  await gate.entered
+  reg4.forceStopAll()
+  const msgIt = subItem('send_message', c4b, 'm2')
+  await f.subagent(P, c4b)
+  eq(await reg4.prepareMessageItem(msgIt), true)
+  await f.put(c4b, cRun(P))
+  reg4.linkSubsession('p', P, msgIt)
+  await reg4.waitCurrentReady()
+  gate.release()
+  await stale
+  deq([reg4.hasChild(c4b), reg4.hasRunningChildren()], [true, true])
+  await f.app(c4b, [done(2)])
+  await waitTurn(col4, 'completed', { sid: `p:child:${c4b}` })
+  eq(hasTurn(col4.events, 'canceled', { sid: `p:child:${c4b}` }), false)
+})
+
+// ─── Section 5: Stalls, Grace, Denials, Retries & Hidden SQLite Errors ───────
+
+async function assertWaitSuspends(
+  f: Fix,
+  rows: R[],
+  step: number,
+  waitUser: () => boolean,
+) {
+  const id = uid()
+  await f.put(id, rows)
+  const s = f.start(id, { stallTimeoutMs: 20, isWaitingOnUser: waitUser })
+  await s.wait(step)
+  await s.tickIdle(100)
+  s.abort.abort()
+  eq((await s.run).status, 'canceled')
+}
+
+test('settlement grace period handles late USER_INPUT, missing transcripts, and zero-grace exits', async (t) => {
+  const f = await mkFix(t)
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  await f.put(P, [usr(0, 'old')])
+  const s1 = f.start(P, { minStepIndex: 0, transcriptGraceMs: 2000 })
+  await H.flushObs(s1.obs)
+  await s1.tickIdle(40)
+  await f.app(P, [usr(1, 'new'), doneU(2, 'hi', 10, 2, 5)])
+  await H.flushObs(s1.obs)
+  deq(await s1.run, { status: 'completed', lastStepUsage: uTok(10, 2, 5) })
+
+  const [noG, miss] = ids(2)
+  await f.put(noG, [usr(0, 'old')])
+  const rNoG = await f.settle(noG, { minStepIndex: 0, obs: f.mkObs().obs })
+  const rMiss = await f.settle(miss, {
+    obs: f.mkObs().obs,
+    transcriptGraceMs: 2000,
+  })
+  deq([rNoG.status, rMiss.status], ['completed', 'completed'])
+  await f.subagent(miss, C)
+  const s4 = f.start(miss, { transcriptGraceMs: 100 })
+  await H.flushObs(s4.obs)
+  await s4.tickIdle(99)
+  t.mock.timers.tick(1)
+  await H.flushObs(s4.obs)
+  eq((await s4.run).status, 'completed')
+})
+
+test('stall timeouts, woken stall caps, sleep-jump watchdog reset, and suspension conditions', async (t) => {
+  const f = await mkFix(t)
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  await f.put(P, [usr(1, 'r'), runR(2)])
+  const r1 = await f.stall(P, 2, 50, { stallTimeoutMs: 50 })
+  eq(r1.res.status, 'failed')
+  deq(r1.items.map(errOrType), ['p:step:2:stalled'])
+
+  const [p3, p5, p6, p7] = ids(4)
+  await f.subagent(p3, C)
+  await f.deliver(p3, C, 'R', true, 'r')
+  await f.put(C, cRep(p3, 'R'))
+  const wMid: R[] = [...inv(C), msg(5, C, 'R'), rd(6, 'r1'), gen(7, 'c')]
+  await f.put(p3, wMid)
+  const o3 = { minStepIndex: -1, stallTimeoutMs: 25, wokenStallTimeoutMs: 200 }
+  const s3 = f.start(p3, o3)
+  await s3.wait(7)
+  await s3.tickIdle(70)
+  const wRow = tc(8, 'write_file', 'w1', { Path: '/o' })
+  await f.app(p3, [wRow, gen(9, 'ok'), done(10)])
+  await H.flushObs(s3.obs)
+  deq([(await s3.run).wokeUp, hasType(s3.items, 'error')], [true, false])
+
+  await f.put(p3, wMid)
+  const o4 = { minStepIndex: -1, stallTimeoutMs: 20, wokenStallTimeoutMs: 80 }
+  const s4 = f.start(p3, o4)
+  await s4.wait(7)
+  await s4.tickIdle(79)
+  t.mock.timers.tick(1)
+  await H.flushObs(s4.obs)
+  eq((await s4.run).stalled, true)
+
+  const stallO = { stallTimeoutMs: 30, wokenStallTimeoutMs: 500 }
+  await f.put(p5, [usr(1, 'r'), rd(2, 'orph')])
+  eq((await f.stall(p5, 2, 30, stallO)).res.stalled, true)
+  await f.deliver(p6, C, 'U', true, 'drift')
+  await f.put(p6, [usr(1, 'r'), done(2)])
+  eq((await f.stall(p6, 2, 30, stallO)).res.stalled, true)
+
+  await f.put(p7, [usr(1, 'r'), runR(2)])
+  const s7 = f.start(p7, { pollIntervalMs: 200, stallTimeoutMs: 12_000 })
+  await s7.wait(2)
+  await s7.tickIdle(15_200)
+  await s7.tickIdle(10_000)
+  t.mock.timers.tick(2_000)
+  await H.flushObs(s7.obs)
+  assert.match(String((await s7.run).error), /idle for 12s/)
+
+  await assertWaitSuspends(f, [usr(1, 'r'), runR(2)], 2, () => true)
+  const bgR = [usr(1, 'r'), ...bgCmd(2, 'bg', `${P}/t3`), done(4)]
+  await assertWaitSuspends(f, bgR, 4, () => false)
+})
+
+test('woken restart accounting, hasActiveBackgroundWork woken probes, and foreground permission denials', async (t) => {
+  const f = await mkFix(t)
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const notice = msg(4, 'system', R_ALL)
+  const r0 = [usr(1, 'g'), done(2), msg(3, C, 'W'), notice]
+  await f.put(P, [...r0, doneU(5, 'ok', 10, 2)])
+  const rRst = await f.settle(P, { minStepIndex: -1, stallTimeoutMs: 50 })
+  eq(rRst.wakeupUsage?.inputTokens, 10)
+  await f.put(P, [...r0, msg(5, C, 'L')])
+  eq(await f.act(P), false)
+
+  const [pW, pDen, pSpoof, pUnlog] = ids(4)
+  await f.subagent(pW, C)
+  await f.deliver(pW, C, 'R', true, 'r')
+  await f.put(C, cRep(pW, 'R'))
+  await f.put(pW, [...inv(C), msg(5, C, 'R')])
+  eq(await f.act(pW), true)
+  await f.app(pW, [rd(6, 'r1'), gen(7, 'ok')])
+  eq(await f.act(pW), true)
+  await f.app(pW, [done(8)])
+  eq(await f.act(pW), false)
+  const canR = [...inv(C), msg(5, C, 'R'), rd(6, 'r1')]
+  await f.put(pW, [...canR, gen(7, undefined, 'CANCELED')])
+  eq(await f.act(pW), false)
+  const cmpS = { step_index: 12, type: 'SYSTEM_MESSAGE', content: 'i' }
+  await f.put(pW, [usr(10, '/compact'), gen(11, 'ok'), cmpS])
+  eq(await f.act(pW), false)
+  await f.put(pW, [...inv(C), ...wake(5, C, 'R')])
+  await f.deliver(pW, C, 'U', true, 'u')
+  eq(await f.act(pW), true)
+
+  const denErr = gen(2, 'permission check failed: user denied', 'ERROR')
+  await f.put(pDen, [usr(0, 'e'), cmd(1, 'd0'), denErr])
+  const denO = (id: string) => ({
+    obs: f.mkObs().obs,
+    stallTimeoutMs: 5000,
+    acpToolCallIds: [id],
+    deniedToolCallIds: new Set([id]),
+  })
+  eq((await f.settle(pDen, denO('d0'))).status, 'completed')
+  await f.put(pSpoof, [usr(0, 'g'), cmd(1), denErr])
+  const spO = {
+    stallTimeoutMs: 60,
+    acpToolCallIds: ['ok'],
+    deniedToolCallIds: new Set<string>(),
+  }
+  eq((await f.stall(pSpoof, 2, 60, spO)).res.status, 'failed')
+  await f.put(pUnlog, [usr(0, 'e'), cmd(1, 'd1')])
+  eq((await f.settle(pUnlog, denO('d1'))).status, 'completed')
+})
+
+test('stream/API retries preserve correlation, recover or exhaust cleanly, and obey cancellation/quiet DONE', async (t) => {
+  const rp = new BrainNode('r')
+  projAll(rp, [...sp2(C, 1, 'inv'), ...bgCmd(3, undefined, 't'), intr(5)])
+  const subs = [subAlive(C)]
+  deq([rp.hasBackground(), rp.activeChildIds(subs, 0)], [true, [C]])
+  rp.project(err(6, 'Real'))
+  deq([rp.hasBackground(), rp.activeChildIds(subs, 0)], [false, []])
+
+  const f = await mkFix(t)
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  await f.put(P, [usr(1), sysWarn(2, 'API error (attempt 1): timeout')])
+  const s1 = f.start(P, { stallTimeoutMs: 50 })
+  await s1.wait(2)
+  t.mock.timers.tick(4_000)
+  await H.flushObs(s1.obs)
+  await f.app(P, [intr(3), pln(4, { status: 'RUNNING', thinking: 't' })])
+  await H.flushObs(s1.obs)
+  await s1.waitIdle(4)
+  await f.app(P, [done(5)])
+  await H.flushObs(s1.obs)
+  deq([(await s1.run).status, hasType(s1.items, 'error')], ['completed', false])
+
+  const [pAbId, cW, cMiss, pFail, cRepId, pMulti] = ids(6)
+  await f.put(pAbId, [usr(1), ...bgCmd(2, undefined, 't'), intr(4)])
+  const ac = new AbortController()
+  const pAb = f.settle(pAbId, { signal: ac.signal, obs: f.mkObs().obs })
+  ac.abort()
+  eq((await pAb).status, 'canceled')
+
+  await f.put(cW, [intr(1)])
+  const rec = await f.watch(cW, 'c', { poll: 60_000, retryMs: 80 })
+  await f.app(cW, [runR(2), done(3)])
+  await rec.h.flush()
+  deq([hasTurn(rec.ev, 'completed'), hasErr(rec.ev)], [true, false])
+  rec.h()
+  await f.put(cW, [intr(1)])
+  const can = await f.watch(cW, 'c', { poll: 60_000, retryMs: 80 })
+  await can.h.cancel()
+  deq([hasTurn(can.ev, 'canceled'), hasErr(can.ev)], [true, false])
+
+  await f.put(cMiss, [intr(1)])
+  const wM = await f.watch(cMiss, 'c', {
+    poll: 60_000,
+    pAct: () => false,
+    retryMs: 50,
+  })
+  await fs.rm(f.path(cMiss))
+  await wM.h.flush()
+  eq(wM.h.isRunning(), true)
+  t.mock.timers.tick(50)
+  await wM.h.flush()
+  deq([hasTurn(wM.ev, 'failed'), hasTurn(wM.ev, 'completed')], [true, false])
+
+  await f.put(pFail, [usr(1), intr(2), err(3, 'Rejected')])
+  const rf = await f.settle(pFail)
+  deq([rf.status, rf.error], ['failed', 'Rejected'])
+
+  await f.put(cRepId, [oldIntr(1), done(2)])
+  deq(tStates((await f.watch(cRepId, 'c')).ev), ['started', 'completed'])
+
+  const c2 = new AbortController()
+  await f.put(pMulti, [usr(1), oldIntr(2, 0), oldIntr(3, 1)])
+  const onStep = H.sequenceDouble([() => {}, () => {}, () => c2.abort()])
+  const rM = await f.settle(pMulti, {
+    signal: c2.signal,
+    onStep,
     retryTimeoutMs: 50,
   })
-  try {
-    await f.put(child, [interrupted(1, new Date(T0 - 1000).toISOString())])
-    registry.linkSubsession('p', parent, {
-      type: 'tool_call',
-      id: 'spawn',
-      callId: 'spawn',
-      name: 'invoke_subagent',
-      status: 'completed',
-      error: null,
-      detail: { type: 'sub_agent', childSessionId: child, log: '' },
-    })
-    await registry.waitCurrentReady()
-    assert.ok(
-      events.some(
-        (event) =>
-          event.type === 'session.turn' &&
-          event.sessionId === `p:child:${child}` &&
-          event.state === 'failed',
-      ),
-    )
-    assert.equal(registry.hasRunningChildren(), false)
-  } finally {
-    registry.closeAll()
-    await f.close()
-  }
+  deq([rM.status, rM.error], ['canceled', undefined])
 })
 
-test('SubagentRegistry resumeChild racing cancelRunning and cancelAll does not resurrect stopped watchers', async (t) => {
-  const f = await fixture()
-  const collector = createEventCollector()
-  const registry = new SubagentRegistry({
-    sessionId: 'p',
-    cwd: f.root,
-    brainRoot: f.root,
-    capabilities: ['session.subsession'],
-    emit: collector.emit,
-    getNativeId: () => parent,
-    isParentTurnActive: () => true,
-    isLoading: () => false,
-    isUnavailable: () => false,
-  })
-  t.after(async () => {
-    registry.closeAll()
-    await f.close()
-  })
-  await f.put(child, [
-    message(0, parent, 'work'),
-    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
+test('child retry recovery, expired child/sibling timeouts, and retained active work on expired root retry', async (t) => {
+  const f = await mkFix(t)
+  await f.put(P, inv(C))
+  await f.subagent(P, C)
+  await f.put(C, [intr(1)])
+  eq(await f.act(P), true)
+  const s = f.start(P, { stallTimeoutMs: 1000 })
+  await s.waitIdle(4)
+  const mid = await f.deliver(P, C, 'r', false)
+  await f.app(C, rep(P, 'r', 2))
+  await f.deliver(P, C, 'r', true, mid)
+  await f.app(P, wake(5, C, 'r'))
+  await H.flushObs(s.obs)
+  eq((await s.run).wokeUp, true)
+  eq(await f.act(P), false)
+
+  const [pSib, cBusy, cDead, pRet, cRet] = ids(5)
+  await f.put(pSib, inv(cBusy))
+  await f.subagent(pSib, cBusy)
+  await f.subagent(pSib, cDead)
+  await f.put(cBusy, [runR(1)])
+  await f.put(cDead, [oldIntr(1)])
+  const rSib = await f.settle(pSib)
+  deq([rSib.status, rSib.stalled], ['failed', true])
+  assert.match(rSib.error!, new RegExp(cDead))
+
+  const exp = oldIntr(4)
+  await f.put(pRet, [
+    usr(1),
+    ...bgCmd(2, undefined, 't', { IsDaemon: false }),
+    exp,
   ])
-  registry.linkSubsession('p', parent, {
-    type: 'tool_call',
-    id: 'spawn',
-    callId: 'spawn',
-    name: 'invoke_subagent',
-    status: 'completed',
-    error: null,
-    detail: { type: 'sub_agent', childSessionId: child, log: '' },
-  })
-  await collector.wait(
-    (event) =>
-      event.type === 'session.turn' &&
-      event.sessionId === `p:child:${child}` &&
-      event.state === 'started',
-  )
-
-  await Promise.all(registry.cancelRunning())
-  assert.equal(registry.hasRunningChildren(), false)
-  assert.equal(registry.isChildResumable(child), true)
-
-  registry.linkSubsession('p', parent, {
-    type: 'tool_call',
-    id: 'msg-1',
-    callId: 'msg-1',
-    name: 'send_message',
-    status: 'completed',
-    error: null,
-    detail: { type: 'sub_agent', childSessionId: child, log: '' },
-  })
-  assert.equal(registry.hasRunningChildren(), true)
-  await Promise.all(registry.cancelRunning())
-  assert.equal(registry.hasRunningChildren(), false)
-  assert.equal(registry.isChildResumable(child), true)
-
-  registry.linkSubsession('p', parent, {
-    type: 'tool_call',
-    id: 'msg-2',
-    callId: 'msg-2',
-    name: 'send_message',
-    status: 'completed',
-    error: null,
-    detail: { type: 'sub_agent', childSessionId: child, log: '' },
-  })
-  await registry.cancelAll()
-  assert.equal(registry.hasRunningChildren(), false)
-
-  await appendFile(f.path(child), encode([done(2, 'child finished')]))
-  registry.linkSubsession('p', parent, {
-    type: 'tool_call',
-    id: 'msg-3',
-    callId: 'msg-3',
-    name: 'send_message',
-    status: 'completed',
-    error: null,
-    detail: { type: 'sub_agent', childSessionId: child, log: '' },
-  })
-  await collector.wait(
-    (event) =>
-      event.type === 'session.turn' &&
-      event.sessionId === `p:child:${child}` &&
-      event.state === 'completed',
-  )
-  assert.equal(registry.hasRunningChildren(), false)
+  deq([await f.act(pRet), await f.actD(pRet)], [true, true])
+  await f.put(pRet, [
+    usr(1),
+    ...bgCmd(2, undefined, 't', { IsDaemon: true }),
+    exp,
+  ])
+  deq([await f.act(pRet), await f.actD(pRet)], [false, true])
+  await f.put(pRet, [usr(1), exp])
+  eq(await f.act(pRet), false)
+  await f.deliver(pRet, cRet, 'u', false)
+  eq(await f.act(pRet), true)
+  await f.subagent(pRet, cRet)
+  await f.put(cRet, [runR(1)])
+  const mPath = join(f.root, pRet, '.system_generated/messages')
+  await fs.rm(mPath, { recursive: true, force: true })
+  eq(await f.act(pRet), true)
 })
 
-test('cancel wins after multiple exhausted warnings are ingested', async () => {
-  const f = await fixture()
-  const controller = new AbortController()
-  try {
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT' },
-      interrupted(2, '2020-01-01T00:00:00Z'),
-      interrupted(3, '2020-01-01T00:00:01Z'),
-    ])
-    const result = await alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: controller.signal,
-        onStep: sequenceDouble([() => {}, () => {}, () => controller.abort()]),
-        retryTimeoutMs: 50,
-      }),
-    )
-    assert.equal(result.status, 'canceled')
-    assert.equal(result.error, undefined)
-  } finally {
-    await f.close()
+test('settleBrainTurn surfaces hidden SQLite errors during retries, discards stale races, and checks before stalling', async (t) => {
+  const f = await mkFix(t)
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const [s3, sRace, sStall] = ids(3)
+  await f.put(s3, [usr(1, 'r'), sysWarn(2, 'API error (attempt 8): EOF')])
+  const r3 = await f.settle(s3, {
+    retryTimeoutMs: 15 * 60_000,
+    readHiddenError: async () => 'exec EOF',
+  })
+  deq([r3.status, r3.stalled, r3.error], ['failed', undefined, 'exec EOF'])
+
+  await f.put(sRace, [usr(1, 'r')])
+  const [entered, hidden] = [
+    H.deferred<void>(),
+    H.deferred<string | undefined>(),
+  ]
+  const rdH = () => (entered.resolve(), hidden.promise)
+  const raceP = f.settle(sRace, {
+    stallTimeoutMs: 120_000,
+    readHiddenError: rdH,
+  })
+  await entered.promise
+  await f.put(sRace, [usr(1, 'r'), done(2)])
+  hidden.resolve('stale')
+  eq((await raceP).status, 'completed')
+
+  await f.put(sStall, [usr(1, 'h')])
+  const { obs } = f.mkObs()
+  let calls = 0
+  const oS = {
+    obs,
+    stallTimeoutMs: 500,
+    readHiddenError: async () => (calls++, undefined),
   }
+  const stallP = f.settle(sStall, oS)
+  await H.flushObs(obs)
+  eq(calls, 1)
+  t.mock.timers.tick(500)
+  await H.flushObs(obs)
+  deq([(await stallP).stalled, calls], [true, 2])
 })
 
-async function checkpointFixture(): Promise<Row> {
-  return JSON.parse(
-    await readFile(
-      new URL('./fixtures/checkpoint.sanitized.jsonl', import.meta.url),
-      'utf8',
-    ),
-  )
+// ─── Section 6: Checkpoints & Child Compaction ───────────────────────────────
+
+async function chkCpUsage(f: Fix, cp: R, extra: R[], wakeIn?: number) {
+  const id = uid()
+  const r0 = [usr(1, 'w'), doneU(2, 'w', 100, 5), ...extra]
+  await f.put(id, [...r0, { ...cp, step_index: 4 }, doneU(5, 'd', 10, 2)])
+  const r = await f.settleIt(id)
+  const cmps = r.items.filter((i) => i.type === 'compaction')
+  deq(cmps, [compItem(4, 268_740)])
+  deq([r.lastStepUsage?.inputTokens, r.wakeupUsage?.inputTokens], [10, wakeIn])
 }
 
-test('completed checkpoint projects preTokens without guessing trigger or post-compaction usage and keeps tool offsets', async () => {
-  const checkpoint = await checkpointFixture()
-  const projector = new BrainTranscriptProjector('p')
-  projector.project({
-    step_index: 92,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [
-      { id: 'a', name: 'run_command', args: {} },
-      { id: 'b', name: 'view_file', args: {} },
-    ],
-  })
-  assert.deepEqual(projector.project(checkpoint), [
-    {
-      type: 'compaction',
-      id: 'p:step:93:compaction',
-      status: 'completed',
-      preTokens: 268_740,
-    },
-  ])
-  assert.deepEqual(
-    new BrainTranscriptProjector('p').project({
-      step_index: 99,
-      type: 'CHECKPOINT',
-      status: 'DONE',
-      input_tokens: 0,
-      cache_read_tokens: 0,
-      output_tokens: 4_200,
-      content: 'summary',
-    }),
-    [{ type: 'compaction', id: 'p:step:99:compaction', status: 'completed' }],
-  )
-  const a = projector.project({
-    step_index: 94,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'first',
-  })[0]
-  const b = projector.project({
-    step_index: 95,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'second',
-  })[0]
-  assert.ok(
-    a.type === 'tool_call' && a.callId === 'a' && a.status === 'completed',
-  )
-  assert.ok(
-    b.type === 'tool_call' && b.callId === 'b' && b.status === 'completed',
-  )
-  assert.deepEqual(
-    new BrainTranscriptProjector('p').project({
-      ...checkpoint,
-      status: undefined,
-    }),
-    [],
-  )
-  assert.deepEqual(
-    new BrainTranscriptProjector('p').project({
-      ...checkpoint,
-      status: 'RUNNING',
-    }),
-    [],
-  )
-  assert.deepEqual(
-    new BrainTranscriptProjector('p').project({
-      ...checkpoint,
-      status: 'CANCELED',
-    }),
-    [],
-  )
-  assert.deepEqual(
-    new BrainTranscriptProjector('p').project({
-      ...checkpoint,
-      status: 'ERROR',
-    }),
-    [],
-  )
-})
-
-async function assertCheckpointExcludesModelUsage(
-  extraRows: Row[],
-  expectedWakeupInput?: number,
-  expectedWakeupOutput?: number,
-) {
-  const f = await fixture()
-  try {
-    const checkpoint = { ...(await checkpointFixture()), step_index: 4 }
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'work' },
-      { ...done(2, 'waiting'), input_tokens: 100, output_tokens: 5 },
-      ...extraRows,
-      checkpoint,
-      { ...done(5), input_tokens: 10, output_tokens: 2 },
-    ])
-    const items: ProviderTimelineItem[] = []
-    const result = await alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        pollIntervalMs: 5,
-      }),
-    )
-    assert.equal(result.status, 'completed')
-    assert.deepEqual(
-      items.filter((item) => item.type === 'compaction'),
-      [
-        {
-          type: 'compaction',
-          id: 'p:step:4:compaction',
-          status: 'completed',
-          preTokens: 268_740,
-        },
-      ],
-    )
-    assert.equal(result.lastStepUsage?.inputTokens, 10)
-    assert.equal(result.lastStepUsage?.outputTokens, 2)
-    assert.equal(result.wakeupUsage?.inputTokens, expectedWakeupInput)
-    assert.equal(result.wakeupUsage?.outputTokens, expectedWakeupOutput)
-  } finally {
-    await f.close()
-  }
-}
-
-test('foreground and wakeup project checkpoints without using checkpoint tokens as model usage', async () => {
-  await assertCheckpointExcludesModelUsage([], undefined, undefined)
-  await assertCheckpointExcludesModelUsage(
-    [message(3, 'system', 'continue')],
-    10,
-    2,
-  )
-})
-
-test('a command-only checkpoint is visible without inventing a model response or usage', async () => {
-  const f = await fixture()
-  try {
-    await f.put(parent, [await checkpointFixture()])
-    const items: ProviderTimelineItem[] = []
-    const result = await alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        minStepIndex: 92,
-      }),
-    )
-    assert.equal(result.status, 'completed')
-    assert.equal(result.lastStepUsage, undefined)
-    assert.deepEqual(items, [
-      {
-        type: 'compaction',
-        id: 'p:step:93:compaction',
-        status: 'completed',
-        preTokens: 268_740,
-      },
-    ])
-    const old: ProviderTimelineItem[] = []
-    await alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => old.push(item), {
-        minStepIndex: 93,
-      }),
-    )
-    assert.deepEqual(old, [])
-  } finally {
-    await f.close()
-  }
-})
-
-test('child compaction stays on child timeline, survives cancellation drain, and is deduplicated across an empty rewrite', async () => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    const checkpoint = { ...(await checkpointFixture()), step_index: 2 }
-    const rows = [
-      message(0, parent, 'work'),
-      { step_index: 1, type: 'PLANNER_RESPONSE', thinking: 'working' },
-      checkpoint,
-    ]
-    await f.put(child, rows)
-    const events: ProviderEvent[] = []
-    handle = watchBrain(
-      f.root,
-      child,
-      'child',
-      (event) => events.push(event),
-      5,
-    )
-    await handle.ready
-    assert.equal(handle.isRunning(), true)
-    const compactions = () => compactionEvents(events)
-    assert.equal(compactions().length, 1)
-    assert.equal(compactions()[0].sessionId, 'child')
-    await f.rewrite(
-      child,
-      [...rows, { step_index: 3, type: 'CHECKPOINT', status: 'RUNNING' }],
-      async () => {
-        await handle!.flush()
-      },
-    )
-    await handle.cancel()
-    assert.equal(compactions().length, 1)
-    assert.ok(
-      events.some(
-        (event) => event.type === 'session.turn' && event.state === 'canceled',
-      ),
-    )
-    assert.equal(
-      events.some(
-        (event) => event.type === 'session.turn' && event.state === 'completed',
-      ),
-      false,
-    )
-    assert.deepEqual(compactions()[0].item, {
-      type: 'compaction',
-      id: 'child:step:2:compaction',
-      status: 'completed',
-      preTokens: 268_740,
-    })
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('a late child checkpoint keeps the completed child terminal and retains native ownership', async () => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    await f.put(child, [message(0, parent, 'work'), done(1)])
-    const events: ProviderEvent[] = []
-    handle = watchBrain(
-      f.root,
-      child,
-      'child',
-      (event) => events.push(event),
-      5,
-    )
-    await handle.ready
-    const turnsBefore = events.filter(
-      (event) => event.type === 'session.turn',
-    ).length
-    await appendFile(
-      f.path(child),
-      encode([{ ...(await checkpointFixture()), step_index: 2 }]),
-    )
-    await handle.flush()
-    assert.equal(handle.isRunning(), false)
-    assert.equal(
-      events.filter((event) => event.type === 'session.turn').length,
-      turnsBefore,
-    )
-    const projected = events.find(
-      (event) =>
-        event.type === 'timeline.item' && event.item.type === 'compaction',
-    )
-    assert.ok(projected?.type === 'timeline.item')
-    assert.equal(projected.sessionId, 'child')
-    assert.equal(projected.item.id, 'child:step:2:compaction')
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('a complete checkpoint before a partial trailing row is delivered before cancellation', async () => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    await f.put(child, [
-      message(0, parent, 'work'),
-      { ...(await checkpointFixture()), step_index: 1 },
-    ])
-    await appendFile(f.path(child), '{"step_index":2,"type":"PLANNER_RESPONSE"')
-    const events: ProviderEvent[] = []
-    handle = watchBrain(
-      f.root,
-      child,
-      'child',
-      (event) => events.push(event),
-      5,
-    )
-    await handle.ready
-    await handle.cancel()
-    const projected = compactionEvents(events)
-    assert.equal(
-      projected.length,
-      1,
-      'a partial tail must not discard the complete checkpoint prefix',
-    )
-    assert.equal(projected[0].sessionId, 'child')
-    assert.ok(
-      events.some(
-        (event) => event.type === 'session.turn' && event.state === 'canceled',
-      ),
-    )
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-function assertCheckpointRetainsTask(checkpoint: Row, IsDaemon: boolean) {
-  const projector = new BrainTranscriptProjector('p')
-  projector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [{ name: 'run_command', args: { IsDaemon } }],
-  })
-  projector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: 'Tool is running as a background task with task id: tracked',
-  })
-  projector.project({ ...checkpoint, step_index: 3 })
-  assert.equal(projector.hasBackground(), !IsDaemon)
-  assert.equal(projector.hasDaemons(), IsDaemon)
-}
-
-test('a completed checkpoint retains background and daemon task tracking', async () => {
-  const checkpoint = await checkpointFixture()
-  assertCheckpointRetainsTask(checkpoint, false)
-  assertCheckpointRetainsTask(checkpoint, true)
-})
-
-test('low-priority kill notice during foreground loop or after inline ask_question does not trigger wakeup', async () => {
-  // Case 1: ad0fa4c8 shape — backgrounded task, continued synchronous tools, manage_task(kill), LOW SYSTEM_MESSAGE, final reply.
-  const f1 = await fixture()
-  try {
-    const taskId = `${parent}/task-3`
-    const msgDir = join(f1.root, parent, '.system_generated/messages')
-    await mkdir(msgDir, { recursive: true })
-    await writeFile(
-      join(msgDir, 'msg-low-kill.json'),
-      JSON.stringify({
-        id: 'msg-low-kill',
-        sender: taskId,
-        recipient: parent,
-        priority: 'MESSAGE_PRIORITY_LOW',
-        hideFromUser: true,
-        content: `Task id "${taskId}" was canceled with result:\ncanceled`,
-        timestamp: new Date().toISOString(),
-      }),
-    )
-    await writeFile(
-      join(msgDir, 'read.json'),
-      JSON.stringify({ 'msg-low-kill': true }),
-    )
-    await f1.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'investigate' },
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'fg-bg',
-            name: 'run_command',
-            args: { CommandLine: 'sleep 30' },
-          },
-        ],
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${taskId}\n`,
-      },
-      {
-        step_index: 4,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { id: 'fg-read', name: 'read_file', args: { Path: '/a.ts' } },
-        ],
-      },
-      {
-        step_index: 5,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: 'file content',
-      },
-      {
-        step_index: 6,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'fg-kill',
-            name: 'manage_task',
-            args: { Action: 'kill', TaskId: taskId },
-          },
-        ],
-      },
-      {
-        step_index: 7,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: `Killed task ${taskId}`,
-      },
-      {
-        step_index: 8,
-        type: 'SYSTEM_MESSAGE',
-        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-13T04:00:00Z sender=${taskId} priority=MESSAGE_PRIORITY_LOW content=Task id "${taskId}" was canceled with result:\ncanceled\n</SYSTEM_MESSAGE>`,
-      },
-      {
-        ...done(9, 'Final foreground answer.'),
-        input_tokens: 100,
-        cache_read_tokens: 50,
-        output_tokens: 20,
-      },
-    ])
-    const itemsA: ProviderTimelineItem[] = []
-    const resA = await settleBrainTurn(
-      f1.root,
-      parent,
-      'p',
-      (item) => itemsA.push(item),
-      {
-        minStepIndex: 0,
-      },
-    )
-    assert.equal(resA.status, 'completed')
-    assert.equal(resA.wokeUp, undefined)
-    assert.equal(resA.wakeupUsage, undefined)
-    assert.equal(
-      itemsA.some((i) => i.type === 'assistant_message'),
-      false,
-      'foreground final reply after low-priority cancellation must not be re-emitted',
-    )
-  } finally {
-    await f1.close()
-  }
-
-  // Case 2: Inline-answered foreground ask_question followed by LOW SYSTEM_MESSAGE and final foreground reply.
-  const f2 = await fixture()
-  try {
-    await f2.put(parent, [
-      { step_index: 10, type: 'USER_INPUT', content: 'ask and continue' },
-      {
-        step_index: 11,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'ask-fg',
-            name: 'ask_question',
-            args: { questions: [{ question: 'Pick?', options: ['A', 'B'] }] },
-          },
-        ],
-      },
-      {
-        step_index: 12,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: '{"action":"accept","content":{"q1":"A"}}',
-      },
-      {
-        step_index: 13,
-        type: 'SYSTEM_MESSAGE',
-        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-13T04:01:00Z sender=bg priority=MESSAGE_PRIORITY_LOW content=background info\n</SYSTEM_MESSAGE>`,
-      },
-      done(14, 'Foreground answer after inline question.'),
-    ])
-    const itemsQ: ProviderTimelineItem[] = []
-    const resQ = await settleBrainTurn(
-      f2.root,
-      parent,
-      'p',
-      (item) => itemsQ.push(item),
-      {
-        minStepIndex: 9,
-      },
-    )
-    assert.equal(resQ.status, 'completed')
-    assert.equal(resQ.wokeUp, undefined)
-    assert.equal(
-      itemsQ.some((i) => i.type === 'assistant_message'),
-      false,
-    )
-  } finally {
-    await f2.close()
-  }
-})
-
-test('orphan trailing GENERIC(DONE) after complete PLANNER_RESPONSE does not un-latch foreground_idle', async () => {
-  const f = await fixture()
-  try {
-    const taskId = `${parent}/task-late-generic`
-    await f.deliver(
-      parent,
-      taskId,
-      `Task id "${taskId}" finished with result:\nready`,
-      true,
-      'msg-late-generic',
-    )
-    await f.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'run and wait' },
-      { ...done(2, 'Waiting for task'), input_tokens: 10, output_tokens: 5 },
-      // Orphan GENERIC(DONE) with no pending tool call must not reset foreground_idle -> foreground_active.
-      { step_index: 3, type: 'GENERIC', status: 'DONE' },
-      message(4, taskId, `Task id "${taskId}" finished with result:\nready`),
-      { ...done(5, 'Task ready.'), input_tokens: 20, output_tokens: 4 },
-    ])
-    const items: ProviderTimelineItem[] = []
-    const res = await settleBrainTurn(
-      f.root,
-      parent,
-      'p',
-      (item) => items.push(item),
-      { minStepIndex: 0 },
-    )
-    assert.equal(res.status, 'completed')
-    assert.equal(res.wokeUp, true)
-    assert.equal(res.wakeupUsage?.inputTokens, 20)
-  } finally {
-    await f.close()
-  }
-})
-
-test('a verified wakeup call keeps its ID when its input repeats a foreground call', async (t) => {
-  const f = await fixture()
-  t.after(f.close)
-  const repeated = { CommandLine: 'echo repeated' }
-  const snapshots = new Map([
-    ['fg', { toolCallId: 'fg', title: 'Command', rawInput: repeated }],
-    ['post', { toolCallId: 'post', title: 'Command', rawInput: repeated }],
-  ])
-  await f.put(parent, [
-    { step_index: 1, type: 'USER_INPUT', content: 'run and wait' },
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        { name: 'run_command', args: { CommandLine: 'echo other' } },
-      ],
-    },
-    { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'other output' },
-    done(4, 'Waiting for inbox.'),
-    message(5, 'inbox', 'Continue after the response'),
-    {
-      step_index: 6,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [{ name: 'run_command', args: repeated }],
-    },
-    {
-      step_index: 7,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'wakeup output',
-    },
-    { ...done(8, 'Finished.'), input_tokens: 42, output_tokens: 1 },
-  ])
-  const items: ProviderTimelineItem[] = []
-  const result = await settleBrainTurn(
-    f.root,
-    parent,
-    'p',
-    (item) => items.push(item),
-    {
-      acpToolCallIds: ['fg', 'post'],
-      foregroundAcp: [
-        { type: 'tool_call', callId: 'fg' },
-        { type: 'assistant_message', text: 'Waiting for inbox.' },
-      ],
-      toolSnapshot: (id) => snapshots.get(id),
-    },
-  )
-  assert.deepEqual(completedToolOutputs(items), [['post', 'wakeup output']])
-  assert.equal(result.status, 'completed')
-  assert.equal(result.wakeupUsage?.inputTokens, 42)
-})
-
-test(
-  'an ACP post-response tool frame ahead of Brain cannot re-bill the in-RPC wakeup',
-  { timeout: 5000 },
-  async (t) => {
-    const f = await fixture()
-    t.after(f.close)
-    const tracker = createStepTracker()
-    const obs = manualObs(f.root, parent)
-    const abort = new AbortController()
-    t.after(() => {
-      abort.abort()
-      return obs.dispose()
-    })
-    const { foreground, wakeup, answer } = recordedWakeup
-    const toolStarts = [
-      foreground.updates[2],
-      wakeup.updates[3],
-      wakeup.updates[5],
-      wakeup.updates[9],
-    ]
-    const snapshots = new Map(
-      toolStarts.map(({ sessionUpdate, toolCallId, title, rawInput }) => {
-        assert.equal(sessionUpdate, 'tool_call')
-        assert.ok(toolCallId && title)
-        return [toolCallId, { toolCallId, title, rawInput }] as const
-      }),
-    )
-    await f.put(parent, [
-      ...foreground.rows,
-      ...wakeup.rows.slice(0, 4),
-      { ...done(8, 'Reads finished.'), input_tokens: 40, output_tokens: 1 },
-      message(9, 'second-inbox-message', 'Continue after the response'),
-    ])
-    const items: ProviderTimelineItem[] = []
-    const running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        signal: abort.signal,
-        observation: obs,
-        acpToolCallIds: ['call_1', 'call_2', 'call_3', 'call_4'],
-        foregroundAcp: [
-          { type: 'reasoning', text: 'Checking background progress.' },
-          { type: 'tool_call', callId: 'call_1' },
-          { type: 'assistant_message', text: 'started' },
-          { type: 'reasoning', text: 'Checking background progress.' },
-          { type: 'tool_call', callId: 'call_2' },
-          { type: 'tool_call', callId: 'call_3' },
-          { type: 'assistant_message', text: 'Reads finished.' },
-        ],
-        toolSnapshot: (id) => snapshots.get(id),
-        onStep: tracker.onStep,
-      }),
-    )
-    await tracker.waitFor(9)
-    await appendFile(
-      f.path(parent),
-      encode([
-        { ...wakeup.rows[4], step_index: 10 },
-        { ...answer.rows[0], step_index: 11 },
-        { ...answer.rows[1], step_index: 12 },
-      ]),
-    )
-    await flushObs(obs)
-    const result = await running
-    assert.equal(result.status, 'completed')
-    assert.equal(result.wakeupUsage?.inputTokens, 4814)
-    assert.deepEqual(
-      items
-        .filter(isTerminalToolCall)
-        .map(({ callId }) => callId)
-        .filter((id) => id === 'call_2' || id === 'call_3'),
-      ['call_2', 'call_3'],
-    )
-  },
-)
-
-test(
-  'an ACP-ahead turn still verifies the foreground prefix after Brain flushes past foreground tools',
-  { timeout: 5000 },
-  async (t) => {
-    const f = await fixture()
-    t.after(f.close)
-    const tracker = createStepTracker()
-    const obs = manualObs(f.root, parent)
-    const abort = new AbortController()
-    t.after(() => {
-      abort.abort()
-      return obs.dispose()
-    })
-    const fgInput = { Path: '/fixture/fg.txt' }
-    const postInput1 = { Path: '/fixture/post-1.txt' }
-    const postInput2 = { Path: '/fixture/post-2.txt' }
-    const snapshots = new Map([
-      ['fg-1', { toolCallId: 'fg-1', title: 'Read', rawInput: fgInput }],
-      ['post-1', { toolCallId: 'post-1', title: 'Read', rawInput: postInput1 }],
-      ['post-2', { toolCallId: 'post-2', title: 'Read', rawInput: postInput2 }],
-    ])
-    await f.put(parent, [
-      { step_index: 0, type: 'USER_INPUT', content: 'work' },
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ name: 'read_file', args: fgInput }],
-      },
-      { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'fg data' },
-      done(3, 'started'),
-      message(4, 'task-in-rpc', 'In-RPC completion'),
-      {
-        ...done(5, 'in-rpc reply'),
-        input_tokens: 40,
-        output_tokens: 1,
-      },
-      message(6, 'task-post-rpc', 'Post-RPC completion'),
-      {
-        step_index: 7,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ name: 'read_file', args: postInput1 }],
-      },
-      { step_index: 8, type: 'GENERIC', status: 'DONE', content: 'post 1' },
-    ])
-    const items: ProviderTimelineItem[] = []
-    const running = alive(
-      settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-        signal: abort.signal,
-        observation: obs,
-        acpToolCallIds: ['fg-1', 'post-1', 'post-2'],
-        foregroundAcp: [
-          { type: 'tool_call', callId: 'fg-1' },
-          { type: 'assistant_message', text: 'started' },
-          { type: 'assistant_message', text: 'in-rpc reply' },
-        ],
-        toolSnapshot: (id) => snapshots.get(id),
-        onStep: tracker.onStep,
-      }),
-    )
-    await tracker.waitFor(8)
-    await appendFile(
-      f.path(parent),
-      encode([
-        {
-          step_index: 9,
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          tool_calls: [{ name: 'read_file', args: postInput2 }],
-        },
-        { step_index: 10, type: 'GENERIC', status: 'DONE', content: 'post 2' },
-        { ...done(11, 'post-rpc final'), input_tokens: 99, output_tokens: 3 },
-      ]),
-    )
-    await flushObs(obs)
-    const result = await running
-    assert.equal(result.status, 'completed')
-    assert.equal(result.wakeupUsage?.inputTokens, 99)
-    assert.equal(result.wakeupUsage?.outputTokens, 3)
-    assert.deepEqual(
-      items
-        .filter(isTerminalToolCall)
-        .map(({ callId, detail }) => [
-          callId,
-          detail.type === 'read' && detail.content,
-        ]),
-      [
-        ['fg-1', 'fg data'],
-        ['post-1', 'post 1'],
-        ['post-2', 'post 2'],
-      ],
-    )
-  },
-)
-
-test('running empty ACP content followed by status-only completion still recovers Brain result', async (t) => {
-  const f = await fixture()
-  t.after(f.close)
-  const timeline = new Timeline('p')
-  const readA = { Path: '/fixture/a.txt' }
-  const readB = { Path: '/fixture/b.txt' }
-  const startA = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'read-a',
-    title: 'read_file',
-    status: 'in_progress',
-    rawInput: readA,
-    content: [],
-  })
-  assert.ok(startA)
-  timeline.track(startA)
-  const doneA = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'read-a',
-    status: 'completed',
-  })
-  assert.ok(doneA)
-  timeline.track(doneA)
-  const startB = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'read-b',
-    title: 'read_file',
-    status: 'in_progress',
-    rawInput: readB,
-    content: [],
-  })
-  assert.ok(startB)
-  timeline.track(startB)
-  const doneB = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'read-b',
-    status: 'completed',
-    content: [],
-  })
-  assert.ok(doneB)
-  timeline.track(doneB)
-  assert.equal(timeline.isRunning('p:tool:read-a'), false)
-  assert.equal(timeline.hasToolResult('read-a'), false)
-  assert.equal(timeline.hasToolResult('read-b'), true)
-  await f.put(parent, [
-    { step_index: 1, type: 'USER_INPUT', content: 'read both' },
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        { name: 'read_file', args: readA },
-        { name: 'read_file', args: readB },
-      ],
-    },
-    { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'alpha' },
-    { step_index: 4, type: 'GENERIC', status: 'DONE', content: 'beta' },
-    done(5, 'Done.'),
-  ])
-  const items: ProviderTimelineItem[] = []
-  const result = await settleBrainTurn(
-    f.root,
-    parent,
-    'p',
-    (item) => items.push(item),
-    {
-      acpToolCallIds: ['read-a', 'read-b'],
-      toolSnapshot: (id) => timeline.toolCallSnapshot(id),
-      hasToolResult: (id) => timeline.hasToolResult(id),
-      shouldUpdateTool: (item) => timeline.isRunning(item.id),
-    },
-  )
-  assert.equal(result.status, 'completed')
-  assert.deepEqual(
-    items
-      .filter(isTerminalToolCall)
-      .map(({ callId, detail }) => [
-        callId,
-        detail.type === 'read' && detail.content,
-      ]),
-    [['read-a', 'alpha']],
-  )
-})
-
-test('anonymous live ask_question GENERIC(DONE) resumes foreground_active instead of staying foreground_idle', () => {
-  const node = new BrainNode(parent, 'p', { allowInitialSpawnPrompt: false })
-  node.projector.bindToolCallIds([])
-  node.ingest({ step_index: 1, type: 'USER_INPUT', content: 'ask me' })
-  node.ingest({
-    step_index: 2,
-    type: 'PLANNER_RESPONSE',
-    status: 'DONE',
-    tool_calls: [
-      {
-        name: 'ask_question',
-        args: { questions: [{ question: 'Pick?', options: ['A', 'B'] }] },
-      },
-    ],
-  })
-  assert.equal(node.promptPhase, 'foreground_idle')
-  node.ingest({ step_index: 3, type: 'GENERIC', status: 'DONE', content: 'A' })
-  assert.equal(node.promptPhase, 'foreground_active')
-  node.ingest(message(4, 'task-bg', 'Background finished'))
-  assert.equal(node.promptPhase, 'foreground_active')
-  assert.equal(node.wokeUp, false)
-})
-
-test('pure [plan review due] notice resumes foreground_active from foreground_idle without entering woken', () => {
-  const node = new BrainNode(parent, 'p', { allowInitialSpawnPrompt: false })
-  node.ingest({ step_index: 1, type: 'USER_INPUT', content: 'implement plan' })
-  node.ingest(done(2, 'Finished implementing.'))
-  assert.equal(node.promptPhase, 'foreground_idle')
-  node.ingest({
-    step_index: 3,
-    type: 'SYSTEM_MESSAGE',
-    content:
-      '<SYSTEM_MESSAGE>\n[plan review due] Review the completed work.\n</SYSTEM_MESSAGE>',
-  })
-  assert.equal(node.promptPhase, 'foreground_active')
-  assert.equal(node.wokeUp, false)
-  node.ingest(message(4, 'task-bg', 'Background update during review'))
-  assert.equal(node.promptPhase, 'foreground_active')
-  assert.equal(node.wokeUp, false)
-})
-
-test('declining native elicitation does not suppress a non-reader observation fault', async (t) => {
-  const f = await fixture()
-  t.after(f.close)
-  await f.put(parent, [{ step_index: 1, type: 'USER_INPUT', content: 'work' }])
-  const fault = Object.assign(new Error('step callback failed'), {
-    code: 'EBUSY',
-  })
-  await assert.rejects(
-    settleBrainTurn(f.root, parent, 'p', () => {}, {
-      isWakeupQuestionDeclined: () => true,
-      onStep: () => {
-        throw fault
-      },
-    }),
-    fault,
-  )
-})
-
-async function assertCachedWakeupBilled(
-  root: string,
-  foregroundAcp: readonly ForegroundAcpSegment[],
-) {
-  const itemsC: ProviderTimelineItem[] = []
-  const resC = await settleBrainTurn(
-    root,
-    parent,
-    'p',
-    (item) => itemsC.push(item),
-    {
-      minStepIndex: 0,
-      foregroundAcp,
-    },
-  )
-  assert.equal(resC.status, 'completed')
-  assert.equal(resC.wokeUp, true)
-  assert.deepEqual(resC.wakeupUsage, {
-    inputTokens: 0,
-    cachedReadTokens: 50000,
-    outputTokens: 10,
-  })
-}
-
-test('in-RPC high-priority continuation is suppressed and excluded from wakeupUsage while genuine post-RPC wakeup usage is included', async () => {
-  // Subcase 1: Covered in-RPC continuation with tool calls, retry warning, and foreground reasoning/text.
-  const f1 = await fixture()
-  try {
-    const taskId = `${parent}/task-196`
-    await f1.deliver(
-      parent,
-      taskId,
-      `Task id "${taskId}" finished with result:\n42`,
-      true,
-      'msg-196',
-      {
-        conversationId: parent,
-        stepIndex: 3,
-        callId: 'bg-196',
-        name: 'run_command',
-      },
-    )
-    await f1.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'run and wait' },
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'bg-196',
-            name: 'run_command',
-            args: { CommandLine: 'echo 42' },
-          },
-        ],
-        input_tokens: 10,
-        output_tokens: 2,
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${taskId}\n`,
-      },
-      {
-        ...done(4, 'OK'),
-        input_tokens: 20,
-        output_tokens: 3,
-      },
-      message(5, taskId, `Task id "${taskId}" finished with result:\n42`),
-      {
-        step_index: 6,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { id: 'fg-read', name: 'read_file', args: { Path: '/out.txt' } },
-        ],
-        input_tokens: 30,
-        output_tokens: 4,
-      },
-      {
-        step_index: 7,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: 'out',
-      },
-      {
-        step_index: 8,
-        source: 'SYSTEM',
-        type: 'ERROR_MESSAGE',
-        status: 'DONE',
-        error:
-          'The stream was interrupted. Please continue the task you were working on.',
-      },
-      {
-        step_index: 9,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        thinking: 'Summarizing',
-        content: 'Done: 42.',
-        input_tokens: 40,
-        output_tokens: 5,
-      },
-    ])
-    const items1: ProviderTimelineItem[] = []
-    const res1 = await settleBrainTurn(
-      f1.root,
-      parent,
-      'p',
-      (item) => items1.push(item),
-      {
-        minStepIndex: 0,
-        acpToolCallIds: ['bg-196', 'fg-read'],
-        toolSnapshot: () => ({
-          toolCallId: 'fg-read',
-          title: 'Read',
-          rawOutput: 'ACP result',
-        }),
-        foregroundAcp: [
-          { type: 'tool_call', callId: 'bg-196' },
-          { type: 'assistant_message', text: 'OK' },
-          { type: 'tool_call', callId: 'fg-read' },
-          { type: 'reasoning', text: 'partialSummarizing' },
-          { type: 'assistant_message', text: 'Done: 42.' },
-        ],
-      },
-    )
-    assert.equal(res1.status, 'completed')
-    assert.equal(res1.wokeUp, undefined)
-    assert.equal(res1.wakeupUsage, undefined)
-    assert.deepEqual(
-      items1.map(itemTag),
-      ['tool_call:bg-196:completed'],
-      'in-RPC continuation must emit only unstreamed background tool completion',
-    )
-  } finally {
-    await f1.close()
-  }
-
-  // Subcase 2: 100% KV-cache-hit post-RPC wakeup (input_tokens: 0) still bills the wakeup.
-  const f2 = await fixture()
-  try {
-    await f2.deliver(parent, 'bg-cached', 'ping', true)
-    await f2.put(parent, [
-      { step_index: 1, type: 'USER_INPUT', content: 'cached' },
-      { ...done(2, 'Start'), input_tokens: 20, output_tokens: 2 },
-      message(3, 'bg-cached', 'ping'),
-      {
-        ...done(4, 'Cached wakeup reply.'),
-        input_tokens: 0,
-        cache_read_tokens: 50000,
-        output_tokens: 10,
-      },
-    ])
-    await assertCachedWakeupBilled(f2.root, [
-      { type: 'assistant_message', text: 'Start' },
-    ])
-  } finally {
-    await f2.close()
-  }
-
-  // Subcase 3: Hybrid turn with identical text ("OK") — first OK is in-RPC (covered), second OK is genuine post-RPC wakeup.
-  const f3 = await fixture()
-  try {
-    await f3.deliver(parent, 'other-1', 'first msg', true)
-    await f3.deliver(parent, 'other-2', 'second msg', true)
-    await f3.put(parent, [
-      { step_index: 20, type: 'USER_INPUT', content: 'hybrid' },
-      done(21, 'Start'),
-      message(22, 'other-1', 'first msg'),
-      {
-        ...done(23, 'OK'),
-        input_tokens: 30,
-        cache_read_tokens: 5,
-        output_tokens: 4,
-      },
-      message(24, 'other-2', 'second msg'),
-      {
-        ...done(25, 'OK'),
-        input_tokens: 50,
-        cache_read_tokens: 10,
-        output_tokens: 6,
-      },
-    ])
-    const items2: ProviderTimelineItem[] = []
-    const res2 = await settleBrainTurn(
-      f3.root,
-      parent,
-      'p',
-      (item) => items2.push(item),
-      {
-        minStepIndex: 19,
-        foregroundAcp: [{ type: 'assistant_message', text: 'StartOK' }],
-      },
-    )
-    assert.equal(res2.status, 'completed')
-    assert.equal(res2.wokeUp, true)
-    assert.deepEqual(res2.wakeupUsage, {
-      inputTokens: 50,
-      cachedReadTokens: 10,
-      outputTokens: 6,
-    })
-    assert.deepEqual(items2, [])
-  } finally {
-    await f3.close()
-  }
-})
-
-test('re-waking a child across turns isolates prior failed grandchildren while retaining current-turn grandchildren across multi-wakeups', async () => {
-  const f = await fixture()
-  const grandchild2 = '55555555-5555-4555-8555-555555555555'
-  const abort = new AbortController()
-  let handle: BrainWatchHandle | undefined
-  let running: Promise<unknown> | undefined
-  try {
-    // Turn 1: parent -> child -> grandchild (fails with ERROR_MESSAGE).
-    const parentTurn1 = invoke(child)
-    const childTurn1: Row[] = [
-      message(0, parent, 'work'),
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'gc1', name: 'invoke_subagent', args: {} }],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: grandchild }),
-      },
-      done(3, 'waiting on gc1'),
-    ]
-    await f.put(parent, parentTurn1)
-    await f.subagent(parent, child, 'SUBAGENT_STATE_ALIVE', 3, 'invoke')
-    await f.put(child, childTurn1)
-    await f.subagent(child, grandchild, 'SUBAGENT_STATE_ALIVE', 2, 'gc1')
-    await f.put(grandchild, [
-      message(0, child, 'sub-task'),
-      { step_index: 1, type: 'ERROR_MESSAGE', content: 'Grandchild 1 crashed' },
-    ])
-
-    const childEvents: ProviderEvent[] = []
-    handle = watchBrain(f.root, child, 'child', (e) => childEvents.push(e), 5)
-    await handle.ready
-    assert.ok(
-      childEvents.some(
-        (e) =>
-          e.type === 'session.turn' &&
-          e.state === 'failed' &&
-          /Grandchild 1 crashed/.test(e.error?.message ?? ''),
-      ),
-    )
-
-    const turn1 = await settleBrainTurn(f.root, parent, 'p', () => {}, {
-      minStepIndex: -1,
-      pollIntervalMs: 5,
-    })
-    assert.equal(turn1.status, 'failed')
-    assert.match(turn1.error ?? '', /Grandchild 1 crashed/)
-
-    // Turn 2: parent re-wakes child via send_message; child spawns grandchild2 during wakeup #1,
-    // then receives intra-turn wakeup #2 without touching grandchild1 or re-touching grandchild2.
-    const parentTurn2: Row[] = [
-      ...parentTurn1,
-      { step_index: 5, type: 'USER_INPUT', content: 'continue without gc1' },
-      ...report(child, 'wakeup 1', 6),
-    ]
-    await f.put(parent, parentTurn2)
-    await f.deliver(child, parent, 'wakeup 1', true, 'w1', {
-      conversationId: parent,
-      stepIndex: 7,
-      callId: 'report-6',
-      name: 'send_message',
-    })
-    const childTurn2Wake1: Row[] = [
-      ...childTurn1,
-      message(4, parent, 'wakeup 1'),
-      {
-        step_index: 5,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'gc2', name: 'invoke_subagent', args: {} }],
-      },
-      {
-        step_index: 6,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: grandchild2 }),
-      },
-      ...report(parent, 'started gc2', 7),
-    ]
-    await f.subagent(child, grandchild2, 'SUBAGENT_STATE_ALIVE', 6, 'gc2')
-    await f.put(grandchild2, [
-      message(0, child, 'second sub-task'),
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { id: 'cmd', name: 'run_command', args: { CommandLine: 'sleep 1' } },
-        ],
-      },
-    ])
-    await f.rewrite(child, childTurn2Wake1)
-    await f.deliver(parent, child, 'started gc2', true, 'c-w1')
-
-    // Intra-turn wakeup #2 from parent while grandchild2 is still running.
-    await appendFile(
-      f.path(parent),
-      encode([
-        message(9, child, 'started gc2'),
-        ...report(child, 'wakeup 2', 10),
-      ]),
-    )
-    await f.deliver(child, parent, 'wakeup 2', true, 'w2', {
-      conversationId: parent,
-      stepIndex: 11,
-      callId: 'report-10',
-      name: 'send_message',
-    })
-    await appendFile(
-      f.path(child),
-      encode([message(10, parent, 'wakeup 2'), done(11, 'ack wakeup 2')]),
-    )
-
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        minStepIndex: 4,
-        pollIntervalMs: 5,
-      }),
-    )
-    // Finish grandchild2 -> child -> parent (deliver inbox messages before sender completion rows).
-    await f.deliver(child, grandchild2, 'gc2 finished', true, 'gc2-done')
-    await appendFile(
-      f.path(grandchild2),
-      encode([
-        { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'ok' },
-        ...report(child, 'gc2 finished', 3),
-      ]),
-    )
-    await f.deliver(parent, child, 'turn 2 complete', true, 'c-w2')
-    await appendFile(
-      f.path(child),
-      encode([
-        message(12, grandchild2, 'gc2 finished'),
-        ...report(parent, 'turn 2 complete', 13),
-      ]),
-    )
-    await appendFile(
-      f.path(parent),
-      encode([message(13, child, 'turn 2 complete'), done(14, 'done turn 2')]),
-    )
-
-    assert.equal(((await running) as { status: string }).status, 'completed')
-    await handle!.flush()
-    assert.equal(handle!.isRunning(), false)
-    const childTurns = turnIdsAndStates(childEvents)
-    assert.deepEqual(childTurns, [
-      'child:turn:1:started',
-      'child:turn:1:failed',
-      'child:turn:2:started',
-      'child:turn:2:completed',
-    ])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-  } finally {
-    abort.abort()
-    await running
-    handle?.()
-    await f.close()
-  }
-})
-
-test('re-waking a child after Turn-1 retry timeout succeeds without Turn-1 retry carry-over and waits on inbox read-skew', async () => {
-  const f = await fixture()
-  const abort = new AbortController()
-  let handle: BrainWatchHandle | undefined
-  let running: Promise<unknown> | undefined
-  try {
-    await f.deliver(child, parent, 'initial task', true, 'init', {
-      conversationId: parent,
-      stepIndex: 3,
-      callId: 'invoke',
-      name: 'invoke_subagent',
-    })
-    // Turn 1: parent spawns child and sends wakeup #1; child ingests it and expires on a retry warning.
-    const parentTurn1: Row[] = [...invoke(child), ...report(child, 'wake 1', 5)]
-    await f.put(parent, parentTurn1)
-    await f.subagent(parent, child, 'SUBAGENT_STATE_ALIVE', 3, 'invoke')
-    await f.deliver(child, parent, 'wake 1', true, 'u1', {
-      conversationId: parent,
-      stepIndex: 6,
-      callId: 'send-1',
-      name: 'send_message',
-    })
-    const childTurn1: Row[] = [
-      message(0, parent, 'initial task'),
-      done(1, 'ready'),
-      message(2, parent, 'wake 1'),
-      interrupted(3, '2020-01-01T00:00:00Z'),
-    ]
-    await f.put(child, childTurn1)
-
-    const childEvents: ProviderEvent[] = []
-    handle = watchBrain(
-      f.root,
-      child,
-      'child',
-      (e) => childEvents.push(e),
-      5,
-      undefined,
-      undefined,
-      40,
-    )
-    await handle.ready
-    assert.ok(
-      childEvents.some(
-        (e) =>
-          e.type === 'session.turn' &&
-          e.turnId === 'child:turn:1' &&
-          e.state === 'failed',
-      ),
-    )
-
-    const turn1 = await settleBrainTurn(f.root, parent, 'p', () => {}, {
-      minStepIndex: -1,
-      pollIntervalMs: 5,
-      retryTimeoutMs: 40,
-    })
-    assert.equal(turn1.status, 'failed')
-    assert.equal(turn1.stalled, true)
-
-    // Turn 2: parent logs completed send_message BEFORE u2.json appears in child inbox (read-skew).
-    const parentTurn2: Row[] = [
-      ...parentTurn1,
-      { step_index: 8, type: 'USER_INPUT', content: 'retry in turn 2' },
-      ...report(child, 'wake 2', 9),
-    ]
-    await f.put(parent, parentTurn2)
-
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        minStepIndex: 7,
-        pollIntervalMs: 5,
-        retryTimeoutMs: 40,
-      }),
-    )
-    // Deliver u2 and complete child + parent in Turn 2 without clearing retryStep=3 except via childMinStep scoping.
-    await f.deliver(child, parent, 'wake 2', true, 'u2', {
-      conversationId: parent,
-      stepIndex: 10,
-      callId: 'send-2',
-      name: 'send_message',
-    })
-    await f.deliver(parent, child, 'recovered in turn 2', true, 'c-done', {
-      conversationId: child,
-      stepIndex: 6,
-      callId: 'send-done',
-      name: 'send_message',
-    })
-    await appendFile(
-      f.path(child),
-      encode([
-        message(4, parent, 'wake 2'),
-        ...report(parent, 'recovered in turn 2', 5),
-      ]),
-    )
-    await appendFile(
-      f.path(parent),
-      encode([message(12, child, 'recovered in turn 2'), done(13, 'all done')]),
-    )
-
-    assert.equal(((await running) as { status: string }).status, 'completed')
-    await handle!.flush()
-    assert.equal(handle!.isRunning(), false)
-    const childTurns = turnIdsAndStates(childEvents)
-    assert.deepEqual(childTurns, [
-      'child:turn:1:started',
-      'child:turn:1:failed',
-      'child:turn:2:started',
-      'child:turn:2:completed',
-    ])
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent, { retryTimeoutMs: 40 }),
-      false,
-    )
-  } finally {
-    abort.abort()
-    await running
-    handle?.()
-    await f.close()
-  }
-})
-
-test('watchBrain fresh replay on nested Turn-2 re-wakeup isolates Turn-1 failed great-grandchild and allows peer-woken children to settle', async () => {
-  const f = await fixture()
-  const greatGrand1 = randomUUID()
-  const greatGrand2 = randomUUID()
-  const peerChild = randomUUID()
-  const handles: BrainWatchHandle[] = []
-  try {
-    // Turn 1: parent -> child -> grandchild -> greatGrand1 (failed), plus parent -> peerChild (completed).
-    await f.deliver(child, parent, 'init child', true, 'init-c', {
-      conversationId: parent,
-      stepIndex: 2,
-      callId: 'spawn-c',
-      name: 'invoke_subagent',
-    })
-    await f.deliver(peerChild, parent, 'init peer', true, 'init-p', {
-      conversationId: parent,
-      stepIndex: 3,
-      callId: 'spawn-p',
-      name: 'invoke_subagent',
-    })
-    await f.deliver(grandchild, child, 'init gc', true, 'init-gc', {
-      conversationId: child,
-      stepIndex: 2,
-      callId: 'spawn-gc',
-      name: 'invoke_subagent',
-    })
-    await f.deliver(greatGrand1, grandchild, 'init gg1', true, 'init-gg1', {
-      conversationId: grandchild,
-      stepIndex: 2,
-      callId: 'spawn-gg1',
-      name: 'invoke_subagent',
-    })
-
-    // Turn 2: parent (USER_INPUT step 5) wakes child (step 7), child wakes grandchild (step 5) and peerChild (peer wakeup!).
-    await f.put(parent, [
-      { step_index: 0, type: 'USER_INPUT', content: 'turn 1' },
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { id: 'spawn-c', name: 'invoke_subagent', args: {} },
-          { id: 'spawn-p', name: 'invoke_subagent', args: {} },
-        ],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: child }),
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: peerChild }),
-      },
-      done(4, 'turn 1 end'),
-      { step_index: 5, type: 'USER_INPUT', content: 'turn 2' },
-      ...report(child, 'wake child turn 2', 6),
-    ])
-    await f.subagent(parent, child, 'SUBAGENT_STATE_ALIVE', 2, 'spawn-c')
-    await f.subagent(parent, peerChild, 'SUBAGENT_STATE_ALIVE', 3, 'spawn-p')
-
-    await f.deliver(child, parent, 'wake child turn 2', true, 'w-c2', {
-      conversationId: parent,
-      stepIndex: 7,
-      callId: 'report-6',
-      name: 'send_message',
-    })
-    await f.put(child, [
-      message(0, parent, 'init child'),
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'spawn-gc', name: 'invoke_subagent', args: {} }],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: grandchild }),
-      },
-      done(3, 'waiting turn 1'),
-      message(4, parent, 'wake child turn 2'),
-      ...report(grandchild, 'wake gc turn 2', 5),
-    ])
-    await f.subagent(child, grandchild, 'SUBAGENT_STATE_ALIVE', 2, 'spawn-gc')
-
-    await f.deliver(grandchild, child, 'wake gc turn 2', true, 'w-gc2', {
-      conversationId: child,
-      stepIndex: 6,
-      callId: 'report-5',
-      name: 'send_message',
-    })
-    await f.deliver(greatGrand2, grandchild, 'init gg2', true, 'init-gg2', {
-      conversationId: grandchild,
-      stepIndex: 6,
-      callId: 'spawn-gg2',
-      name: 'invoke_subagent',
-    })
-    await f.put(grandchild, [
-      message(0, child, 'init gc'),
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'spawn-gg1', name: 'invoke_subagent', args: {} }],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: greatGrand1 }),
-      },
-      done(3, 'gc turn 1'),
-      message(4, child, 'wake gc turn 2'),
-      {
-        step_index: 5,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'spawn-gg2', name: 'invoke_subagent', args: {} }],
-      },
-      {
-        step_index: 6,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: greatGrand2 }),
-      },
-      done(7, 'gc turn 2 done'),
-    ])
-    await f.subagent(
-      grandchild,
-      greatGrand1,
-      'SUBAGENT_STATE_ALIVE',
-      2,
-      'spawn-gg1',
-    )
-    await f.subagent(
-      grandchild,
-      greatGrand2,
-      'SUBAGENT_STATE_ALIVE',
-      6,
-      'spawn-gg2',
-    )
-    await f.put(greatGrand1, [
-      message(0, grandchild, 'init gg1'),
-      { step_index: 1, type: 'ERROR_MESSAGE', content: 'gg1 failed in turn 1' },
-    ])
-    await f.put(greatGrand2, [
-      message(0, grandchild, 'init gg2'),
-      done(1, 'gg2 succeeded in turn 2'),
-    ])
-
-    // Fresh watcher on grandchild (simulating session/load replay without any active parent turn).
-    const gcEvents: ProviderEvent[] = []
-    const gcHandle = watchBrain(
-      f.root,
-      grandchild,
-      'gc',
-      (e) => gcEvents.push(e),
-      5,
-    )
-    handles.push(gcHandle)
-    await gcHandle.ready
-    assert.deepEqual(turnStates(gcEvents), ['started', 'completed'])
-
-    // Peer-woken child: woken by sibling `child` rather than `parent`, must settle cleanly without hanging.
-    await f.put(peerChild, [
-      message(0, parent, 'init peer'),
-      done(1, 'peer turn 1 done'),
-    ])
-    const peerCollector = createEventCollector()
-    const peerHandle = watchBrain(
-      f.root,
-      peerChild,
-      'peer',
-      peerCollector.emit,
-      5,
-    )
-    handles.push(peerHandle)
-    await peerHandle.ready
-    await f.deliver(peerChild, child, 'peer ping', true, 'peer-msg', {
-      conversationId: child,
-      stepIndex: 8,
-      callId: 'peer-call',
-      name: 'send_message',
-    })
-    await appendFile(
-      f.path(peerChild),
-      encode([message(2, child, 'peer ping'), done(3, 'peer turn 2 done')]),
-    )
-    await peerCollector.wait(
-      (e) =>
-        e.type === 'session.turn' &&
-        e.turnId === 'peer:turn:2' &&
-        e.state === 'completed',
-    )
-  } finally {
-    closeHandles(handles)
-    await f.close()
-  }
-})
-
-test('follow-up send_message to a child stalled in retryPending never deadlocks settleBrainTurn or masks watchBrain failures', async () => {
-  const f = await fixture()
-  const handles: BrainWatchHandle[] = []
-  const sibling = '99999999-9999-4999-8999-999999999999'
-  const spawnPair = (target: string, start: number, callId: string): Row[] => [
-    {
-      step_index: start,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [{ id: callId, name: 'invoke_subagent', args: {} }],
-    },
-    {
-      step_index: start + 1,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: JSON.stringify({ conversationId: target }),
-    },
+test('checkpoints project preTokens, shift tool offsets, exclude model usage, and survive child compaction drains', async (t) => {
+  const cp = await cpFix()
+  const p = new BrainNode('p')
+  const a92: TcSpec[] = [
+    ['run_command', 'a'],
+    ['view_file', 'b'],
   ]
-  const sendPair = (
-    target: string,
-    text: string,
-    start: number,
-    callId: string,
-  ): Row[] => [
-    {
-      step_index: start,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: callId,
-          name: 'send_message',
-          args: { Recipient: target, Message: text },
-        },
-      ],
-    },
-    {
-      step_index: start + 1,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'Message sent',
-    },
+  p.project(tcs(92, a92))
+  deq(p.project(cp), [compItem(93, 268_740)])
+  const zCp = F.checkpointRow(99, { input_tokens: 0, output_tokens: 4200 })
+  deq(new BrainNode('p').project(zCp), [compItem(99)])
+  const t94 = termIds([...p.project(gen(94, '1')), ...p.project(gen(95, '2'))])
+  deq(t94, ['a', 'b'])
+  const nonDone = [undefined, 'RUNNING', 'CANCELED', 'ERROR'].flatMap(
+    (status) => new BrainNode('p').project({ ...cp, status }),
+  )
+  deq(nonDone, [])
+  const pT = new BrainNode('p')
+  const dSp: TcSpec = ['run_command', 'd', { IsDaemon: true }]
+  const t2 = [tcs(1, [['run_command', 'b'], dSp]), bg(2, 't1'), bg(3, 't2')]
+  projAll(pT, [...t2, { ...cp, step_index: 4 }])
+  deq([pT.hasBackground(), pT.hasDaemons()], [true, true])
+
+  const f = await mkFix(t)
+  await chkCpUsage(f, cp, [], undefined)
+  await chkCpUsage(f, cp, [msg(3, 'system', 'go')], 10)
+
+  await f.put(P, [cp])
+  const r1 = await f.settleIt(P, { minStepIndex: 92 })
+  const r2 = await f.settleIt(P, { minStepIndex: 93 })
+  deq([r1.lastStepUsage, r1.items.length, r2.items.length], [undefined, 1, 0])
+
+  const p1 = { step_index: 1, type: 'PLANNER_RESPONSE', thinking: 'w' }
+  const rC = [msg(0, P, 'w'), p1, { ...cp, step_index: 2 }]
+  await f.put(C, rC)
+  const w1 = await f.watch(C, 'child')
+  const rCp = { step_index: 3, type: 'CHECKPOINT', status: 'RUNNING' }
+  await f.rewrite(C, [...rC, rCp], () => w1.h.flush())
+  await w1.h.cancel()
+  eq(H.compactionEvents(w1.ev).length, 1)
+  deq([hasTurn(w1.ev, 'canceled'), hasTurn(w1.ev, 'completed')], [true, false])
+
+  const [ch2, ch3] = ids(2)
+  await f.put(ch2, cDone(P))
+  const w2 = await f.watch(ch2, 'child')
+  const tb = tStates(w2.ev).length
+  await f.app(ch2, [{ ...cp, step_index: 2 }])
+  await w2.h.flush()
+  deq([w2.h.isRunning(), tStates(w2.ev).length], [false, tb])
+  eq(H.compactionEvents(w2.ev)[0].item.id, 'child:step:2:compaction')
+
+  await f.put(ch3, [msg(0, P, 'w'), { ...cp, step_index: 1 }])
+  await fs.appendFile(f.path(ch3), '{"step_index":2,"type":"PLANNER_RESPONSE"')
+  const w3 = await f.watch(ch3, 'child')
+  await w3.h.cancel()
+  deq([H.compactionEvents(w3.ev).length, hasTurn(w3.ev, 'canceled')], [1, true])
+})
+
+// ─── Section 7: Questions, Phase Transitions, Wakeup Billing & ACP Recovery ──
+
+test('wakeup tool result recovery, Turn 1/2 active background work, and ACP-ahead foreground verification', async (t) => {
+  const f = await mkFix(t)
+  const tid = `${P}/t4`
+  await f.delBg(P, tid, 4, 'bg-cmd', 'mbg', bgRes(tid, 'bg'))
+  const eA = { Path: '/a', Target: 'a', Replacement: 'b' }
+  const sp2e: TcSpec[] = [
+    ['edit_file', 'fg-e', eA],
+    ['run_command', 'bg-cmd'],
   ]
-  try {
-    // Turn 1: parent spawns child (step 2) and sibling (step 4); both complete Turn 1.
-    await f.subagent(parent, child, 'SUBAGENT_STATE_ALIVE', 2)
-    await f.subagent(parent, sibling, 'SUBAGENT_STATE_ALIVE', 4)
-    await f.deliver(child, parent, 'init child', true, 'init-c', {
-      conversationId: parent,
-      stepIndex: 2,
-      callId: 'spawn-c',
-      name: 'invoke_subagent',
-    })
-    await f.deliver(sibling, parent, 'init sibling', true, 'init-s', {
-      conversationId: parent,
-      stepIndex: 4,
-      callId: 'spawn-s',
-      name: 'invoke_subagent',
-    })
-    const parentTurn1: Row[] = [
-      { step_index: 0, type: 'USER_INPUT', content: 'turn 1' },
-      ...spawnPair(child, 1, 'spawn-c'),
-      ...spawnPair(sibling, 3, 'spawn-s'),
-      done(5, 'turn 1 done'),
-    ]
-    await f.put(parent, parentTurn1)
-    await f.put(child, [message(0, parent, 'init child'), done(1, 'c1 done')])
-    await f.put(sibling, [
-      message(0, parent, 'init sibling'),
-      done(1, 's1 done'),
-    ])
+  const r0 = [usr(1, 'e'), tcs(2, sp2e, 'OK'), gen(3, 'Ed'), bg(4, tid)]
+  const r2 = [done(5, 'OK'), msg(6, tid, bgRes(tid, 'bg')), rd(7, 'post-rd')]
+  await f.put(P, [...r0, ...r2, gen(8, 'txt'), done(9, 'OK')])
+  const sn1 = snMap([['fg-e', 'Edit', undefined, 'ACP']])
+  const r1 = await f.settleIt(P, { minStepIndex: 0, toolSnapshot: sn1 })
+  deq(termIds(r1.items), ['bg-cmd', 'post-rd'])
 
-    const childEvents: ProviderEvent[] = []
-    const childWatch = watchBrain(
-      f.root,
-      child,
-      'child',
-      (e) => childEvents.push(e),
-      5,
-      () => true,
-      undefined,
-      40,
-    )
-    handles.push(childWatch)
-    await childWatch.ready
+  const [pBg, pRep, pA2, pRec] = ids(4)
+  await f.subagent(pBg, C)
+  await f.put(C, cDone(pBg))
+  await f.put(pBg, [...inv(C), usr(5, 'T2'), done(6)])
+  eq(await f.act(pBg), false)
+  await f.put(C, [msg(0, pBg, 'w'), cmd(1, 'hang')])
+  await f.put(pBg, [...inv(C), msg(5, 'system', R_ALL), usr(6, 'T2'), done(7)])
+  eq(await f.act(pBg), false)
+  const bgT1 = [usr(1, 'T1'), ...bgCmd(2, 'bg', `${pBg}/t3`), done(4)]
+  await f.put(pBg, [...bgT1, usr(5, 'T2'), done(6)])
+  eq(await f.act(pBg), true)
+  const wr4 = tc(4, 'write_file', 'w', { Path: '/o' })
+  await f.put(pBg, [usr(1, 'T1'), done(2), msg(3, C, 'R'), wr4])
+  eq(await f.act(pBg), true)
 
-    // Turn 2: parent wakes child (w1 at step 8) and sibling (step 10).
-    // Child ingests w1 (step 2), hits retryPending at step 3, and then parent sends a 2nd wakeup w2 (step 14).
-    await f.deliver(child, parent, 'wake 1', true, 'w1', {
-      conversationId: parent,
-      stepIndex: 8,
-      callId: 'w1-call',
-      name: 'send_message',
-    })
-    await f.deliver(sibling, parent, 'wake s', true, 'ws', {
-      conversationId: parent,
-      stepIndex: 10,
-      callId: 'ws-call',
-      name: 'send_message',
-    })
-    await f.deliver(parent, sibling, 's2 report', true, 's2-rep')
-    await appendFile(
-      f.path(sibling),
-      encode([message(2, parent, 'wake s'), done(3, 's2 done')]),
-    )
-    await f.deliver(child, parent, 'wake 2', false, 'w2', {
-      conversationId: parent,
-      stepIndex: 14,
-      callId: 'w2-call',
-      name: 'send_message',
-    })
-    await f.put(parent, [
-      ...parentTurn1,
-      { step_index: 6, type: 'USER_INPUT', content: 'turn 2' },
-      ...sendPair(child, 'wake 1', 7, 'w1-call'),
-      ...sendPair(sibling, 'wake s', 9, 'ws-call'),
-      done(11, 'waiting'),
-      message(12, sibling, 's2 report'),
-      ...sendPair(child, 'wake 2', 13, 'w2-call'),
-      done(15, 'waiting on child'),
-    ])
-    await appendFile(
-      f.path(child),
-      encode([
-        message(2, parent, 'wake 1'),
-        interrupted(3, '2020-01-01T00:00:00Z'),
-      ]),
-    )
-
-    const settled = await settleBrainTurn(f.root, parent, 'p', () => {}, {
-      minStepIndex: 5,
-      pollIntervalMs: 5,
-      retryTimeoutMs: 40,
-      stallTimeoutMs: 200,
-    })
-    assert.equal(settled.status, 'failed')
-    assert.equal(settled.stalled, true)
-    assert.match(settled.error ?? '', /No retry recovery was observed/)
-
-    await childWatch.flush()
-    assert.deepEqual(turnIdsAndStates(childEvents), [
-      'child:turn:1:started',
-      'child:turn:1:completed',
-      'child:turn:2:started',
-      'child:turn:2:failed',
-    ])
-
-    // Same-turn spawn + follow-up send_message while child has expired retryPending or replay mode (isParentTurnActive=false).
-    const sameTurnChild = 'aaaaaaaa-1111-4111-8111-111111111111'
-    await f.subagent(parent, sameTurnChild, 'SUBAGENT_STATE_ALIVE', 17)
-    await f.deliver(sameTurnChild, parent, 'init st', true, 'init-st', {
-      conversationId: parent,
-      stepIndex: 17,
-      callId: 'spawn-st',
-      name: 'invoke_subagent',
-    })
-    await f.deliver(sameTurnChild, parent, 'followup st', false, 'fu-st', {
-      conversationId: parent,
-      stepIndex: 19,
-      callId: 'fu-st-call',
-      name: 'send_message',
-    })
-    await f.put(sameTurnChild, [
-      message(0, parent, 'init st'),
-      interrupted(1, '2020-01-01T00:00:00Z'),
-    ])
-    await appendFile(
-      f.path(parent),
-      encode([
-        ...spawnPair(sameTurnChild, 16, 'spawn-st'),
-        ...sendPair(sameTurnChild, 'followup st', 18, 'fu-st-call'),
-      ]),
-    )
-    const stEvents: ProviderEvent[] = []
-    const stWatch = watchBrain(
-      f.root,
-      sameTurnChild,
-      'st',
-      (e) => stEvents.push(e),
-      5,
-      () => false,
-      undefined,
-      40,
-    )
-    handles.push(stWatch)
-    await stWatch.ready
-    assert.deepEqual(turnStates(stEvents), ['started', 'failed'])
-  } finally {
-    closeHandles(handles)
-    await f.close()
-  }
-})
-
-test('terminal ERROR_MESSAGE in parent does not hide live subagents re-woken earlier in the same turn', async () => {
-  const f = await fixture()
-  try {
-    // Turn 1: parent spawns child (step 3), both finish Turn 1.
-    await f.subagent(parent, child, 'SUBAGENT_STATE_ALIVE', 3)
-    await f.deliver(child, parent, 'init', true, 'init-msg', {
-      conversationId: parent,
-      stepIndex: 3,
-      callId: 'invoke',
-      name: 'invoke_subagent',
-    })
-    const turn1 = invoke(child)
-    await f.put(parent, turn1)
-    await f.put(child, [message(0, parent, 'init'), done(1, 'c1 done')])
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-
-    // Turn 2: parent re-wakes child (step 7), child starts running, then parent crashes with ERROR_MESSAGE (step 9).
-    await f.deliver(child, parent, 'turn 2 work', true, 'w2-msg', {
-      conversationId: parent,
-      stepIndex: 7,
-      callId: 'report-6',
-      name: 'send_message',
-    })
-    await appendFile(
-      f.path(child),
-      encode([
-        message(2, parent, 'turn 2 work'),
-        { step_index: 3, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-      ]),
-    )
-    await f.put(parent, [
-      ...turn1,
-      { step_index: 5, type: 'USER_INPUT', content: 'turn 2' },
-      ...report(child, 'turn 2 work', 6),
-      { step_index: 9, type: 'ERROR_MESSAGE', content: 'Parent step crashed' },
-    ])
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent),
-      true,
-      'live re-woken child must remain visible to hasActiveBackgroundWork after parent ERROR_MESSAGE',
-    )
-
-    // Child finishes foreground turn after starting a standing IsDaemon schedule.
-    await appendFile(
-      f.path(child),
-      encode([
-        {
-          step_index: 4,
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          tool_calls: [
-            {
-              id: 'daemon-1',
-              name: 'schedule',
-              args: {
-                CronExpression: '*/5 * * * *',
-                Prompt: 'tick',
-                IsDaemon: true,
-              },
-            },
-          ],
-        },
-        {
-          step_index: 5,
-          type: 'GENERIC',
-          status: 'RUNNING',
-          content: `Tool is running as a background task with task id: ${child}/task-5\n`,
-        },
-        done(6, 'daemon armed'),
-      ]),
-    )
-    assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-      true,
-      'idle reaping check must still see standing daemon in re-woken child after parent ERROR_MESSAGE',
-    )
-
-    // A server restart notice stops all subagents and daemons, clearing active work.
-    await appendFile(
-      f.path(parent),
-      encode([
-        message(
-          10,
-          'system',
-          '[Notice] All your subagents and background tasks have been stopped due to server restart.',
-        ),
-      ]),
-    )
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-      false,
-    )
-  } finally {
-    await f.close()
-  }
-})
-
-test('watchBrain does not advance turnFloor past child ERROR_MESSAGE on grandchild report in the same turn', async (t) => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-    const events: ProviderEvent[] = []
-    await f.deliver(child, parent, 'init child', true, 'init-c', {
-      conversationId: parent,
-      stepIndex: 2,
-      callId: 'spawn-c',
-      name: 'invoke_subagent',
-    })
-    await f.subagent(child, grandchild, 'SUBAGENT_STATE_ALIVE', 2, 'spawn-gc')
-    await f.put(child, [
-      message(0, parent, 'work'),
-      {
-        step_index: 1,
-        type: 'ERROR_MESSAGE',
-        status: 'DONE',
-        content:
-          'The stream was interrupted. Please continue the task you were working on.',
-      },
-    ])
-    handle = watchBrain(
-      f.root,
-      child,
-      'child',
-      (e) => events.push(e),
-      60_000,
-      undefined,
-      undefined,
-      200,
-    )
-    await handle.ready
-    assert.equal(handle.isRunning(), true)
-    // The retry warning arms its deadline on its own read pass, before the report lands.
-    await appendFile(
-      f.path(child),
-      encode([message(2, grandchild, 'late grandchild report')]),
-    )
-    await handle.flush()
-    assert.equal(handle.isRunning(), true)
-    t.mock.timers.tick(200)
-    await handle.flush()
-    assert.equal(handle.isRunning(), false)
-    assert.ok(
-      events.some((e) => e.type === 'session.turn' && e.state === 'failed'),
-      'grandchild report must not erase child retry-timeout failure',
-    )
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('SubagentRegistry.flushActive flushes newly discovered nested grandchild watchers', async () => {
-  const f = await fixture()
-  const events: ProviderEvent[] = []
-  const registry = new SubagentRegistry({
-    sessionId: 's',
-    cwd: f.root,
-    brainRoot: f.root,
-    capabilities: ['session.subsession'],
-    emit: (event) => events.push(event),
-    getNativeId: () => parent,
-    isParentTurnActive: () => true,
-    isLoading: () => false,
-    isUnavailable: () => false,
-  })
-  try {
-    await f.put(child, [message(0, parent, 'work')])
-    await f.put(grandchild, [
-      message(0, child, 'gc work'),
-      { step_index: 1, type: 'ERROR_MESSAGE', content: 'gc failed' },
-    ])
-    registry.linkSubsession('s', parent, {
-      type: 'tool_call',
-      id: 'spawn',
-      callId: 'spawn',
-      name: 'invoke_subagent',
-      detail: { type: 'sub_agent', childSessionId: child, log: '' },
-      status: 'completed',
-      error: null,
-    })
-    await registry.waitNestedReady()
-    // Write grandchild subagent metadata and spawn tool call after initial ready so flushActive discovers and flushes it.
-    await f.subagent(child, grandchild, 'SUBAGENT_STATE_ALIVE', 1, 'gc-call')
-    await f.put(child, [
-      message(0, parent, 'work'),
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'gc-call', name: 'invoke_subagent', args: {} }],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: grandchild }),
-      },
-      done(3, 'child done'),
-    ])
-    await registry.flushActive()
-
-    assert.ok(
-      events.some(
-        (e) =>
-          e.type === 'session.turn' &&
-          e.sessionId === `s:child:${grandchild}` &&
-          e.state === 'failed',
-      ),
-      'flushActive must discover and flush nested grandchild watchers',
-    )
-  } finally {
-    await registry.cancelAll()
-    await f.close()
-  }
-})
-
-test('watchBrain preserves fatal ERROR_MESSAGE when grandchild report follows in the same read', async () => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    const events: ProviderEvent[] = []
-    await f.deliver(child, parent, 'init child', true, 'init-c', {
-      conversationId: parent,
-      stepIndex: 2,
-      callId: 'spawn-c',
-      name: 'invoke_subagent',
-    })
-    await f.subagent(child, grandchild, 'SUBAGENT_STATE_ALIVE', 2, 'spawn-gc')
-    await f.put(child, [
-      message(0, parent, 'work'),
-      {
-        step_index: 1,
-        type: 'ERROR_MESSAGE',
-        content: 'Fatal child error before grandchild report',
-      },
-      message(2, grandchild, 'late grandchild report'),
-    ])
-    handle = watchBrain(f.root, child, 'child', (e) => events.push(e), 50)
-    await handle.ready
-    assert.equal(handle.isRunning(), false)
-    assert.ok(
-      events.some(
-        (e) =>
-          e.type === 'session.turn' &&
-          e.state === 'failed' &&
-          e.error?.message === 'Fatal child error before grandchild report',
-      ),
-      'fatal ERROR_MESSAGE must not be erased by trailing grandchild SYSTEM_MESSAGE',
-    )
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('watchBrain excludes a Turn-1 failed sibling when later root turns leave the grandchild unwoken', async () => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    const oldGc = '44444444-4444-4444-8444-444444444444'
-    await f.put(parent, [
-      ...invoke(child),
-      { step_index: 5, type: 'USER_INPUT', content: 'turn 2' },
-      ...report(child, 'tagged t2', 6),
-      ...report(child, 'untagged t2', 9),
-      done(12, 't2'),
-      { step_index: 13, type: 'USER_INPUT', content: 'unrelated turn 3' },
-      done(14, 't3'),
-    ])
-    await f.deliver(child, parent, 'init child', true, 'init-c', {
-      conversationId: parent,
-      stepIndex: 2,
-      callId: 'invoke',
-      name: 'invoke_subagent',
-    })
-    await f.deliver(child, parent, 'tagged t2', true, 't2-c', {
-      conversationId: parent,
-      stepIndex: 7,
-      callId: 'send-c-1',
-      name: 'send_message',
-    })
-    await f.deliver(child, parent, 'untagged t2', true, 'u2-c')
-    await f.put(child, [
-      message(0, parent, 'init'),
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'invoke', name: 'invoke_subagent', args: {} }],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: grandchild }),
-      },
-      done(4, 'child t1'),
-      message(5, parent, 'tagged t2'),
-      message(6, parent, 'untagged t2'),
-      ...report(grandchild, 'gc t2', 7),
-      done(10, 'child t2'),
-    ])
-    await f.subagent(child, grandchild, 'SUBAGENT_STATE_ALIVE', 2, 'invoke')
-    await f.deliver(grandchild, child, 'init gc', true, 'init-gc', {
-      conversationId: child,
-      stepIndex: 2,
-      callId: 'invoke',
-      name: 'invoke_subagent',
-    })
-    await f.deliver(grandchild, child, 'gc t2', true, 'wake-gc', {
-      conversationId: child,
-      stepIndex: 8,
-      callId: 'send-gc',
-      name: 'send_message',
-    })
-    await f.subagent(
-      grandchild,
-      oldGc,
-      'SUBAGENT_STATE_ALIVE',
-      2,
-      'invoke-old-gc',
-    )
-    await f.deliver(oldGc, grandchild, 'init old gc', true, 'init-old-gc', {
-      conversationId: grandchild,
-      stepIndex: 2,
-      callId: 'invoke-old-gc',
-      name: 'invoke_subagent',
-    })
-    await f.put(oldGc, [
-      message(0, grandchild, 'old gc work'),
-      {
-        step_index: 1,
-        type: 'ERROR_MESSAGE',
-        content: 'old descendant failure',
-      },
-    ])
-    await f.put(grandchild, [
-      message(0, child, 'init gc'),
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { id: 'invoke-old-gc', name: 'invoke_subagent', args: {} },
-        ],
-      },
-      {
-        step_index: 2,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: oldGc }),
-      },
-      done(4, 'gc t1'),
-      message(5, child, 'gc t2'),
-      done(6, 'gc ok'),
-    ])
-
-    const unrelated: ProviderEvent[] = []
-    handle = watchBrain(f.root, grandchild, 'gc', (e) => unrelated.push(e), 50)
-    await handle.ready
-    assert.ok(
-      unrelated.some(
-        (e) => e.type === 'session.turn' && e.state === 'completed',
-      ),
-      'fresh descendant watcher must complete without inheriting Turn-1 failed sibling',
-    )
-    assert.equal(
-      unrelated.some((e) => e.type === 'session.turn' && e.state === 'failed'),
-      false,
-      'unrelated later root Turn-3 USER_INPUT must not leak old Turn-1 failure',
-    )
-    handle()
-    handle = undefined
-
-    // Root Turn 3 now wakes child B while grandchild C stays unwoken.
-    await appendFile(
-      f.path(parent),
-      encode([...report(child, 'wake b in t3', 15), done(18, 't3')]),
-    )
-    await f.deliver(child, parent, 'wake b in t3', true, 't3-c', {
-      conversationId: parent,
-      stepIndex: 16,
-      callId: 'send-c-3',
-      name: 'send_message',
-    })
-    await appendFile(
-      f.path(child),
-      encode([
-        message(11, parent, 'wake b in t3'),
-        done(12, 'child t3 without waking gc'),
-      ]),
-    )
-
-    const woken: ProviderEvent[] = []
-    handle = watchBrain(
-      f.root,
-      grandchild,
-      'gc-woken',
-      (e) => woken.push(e),
-      50,
-      () => true,
-    )
-    await handle.ready
-    assert.ok(
-      woken.some((e) => e.type === 'session.turn' && e.state === 'completed'),
-      'fresh descendant watcher must complete even after Root Turn 3 wakes child B',
-    )
-    assert.equal(
-      woken.some((e) => e.type === 'session.turn' && e.state === 'failed'),
-      false,
-      'Root Turn 3 waking child B must not resurrect Turn-1 failure on grandchild C',
-    )
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('child initial spawn prompt after step-0 system reminder projects user_message without inflating consumedMessages', async () => {
-  const f = await fixture()
-  const abort = new AbortController()
-  let handle: BrainWatchHandle | undefined
-  let running: Promise<unknown> | undefined
-  try {
-    const reminder = {
-      step_index: 0,
-      type: 'SYSTEM_MESSAGE',
-      content:
-        '<SYSTEM_MESSAGE>\nPlugin environment reminder\n</SYSTEM_MESSAGE>',
-    }
-    const childNode = new BrainNode(child, 'child')
-    assert.deepEqual(childNode.ingest(reminder), [])
-    assert.equal(childNode.consumedMessages, 0)
-    const spawnItems = childNode.ingest(message(1, parent, 'Audit repository'))
-    assert.deepEqual(spawnItems, [
-      {
-        type: 'user_message',
-        id: 'child:step:1',
-        text: 'Audit repository',
-      },
-    ])
-    assert.equal(childNode.consumedMessages, 0)
-
-    await f.put(parent, invoke(child))
-    await f.subagent(parent, child)
-    await f.subagent(child, grandchild, 'SUBAGENT_STATE_ALIVE', 3, 'sub-invoke')
-    await f.put(child, [
-      reminder,
-      message(1, parent, 'Audit repository'),
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'sub-invoke', name: 'invoke_subagent', args: {} }],
-      },
-      {
-        step_index: 3,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: JSON.stringify({ conversationId: grandchild }),
-      },
-      done(4, 'waiting for grandchild'),
-    ])
-    await f.put(grandchild, [
-      message(0, child, 'check details'),
-      ...report(child, 'grandchild report', 1),
-    ])
-    // Grandchild report is marked read in child inbox before child flushes its wakeup step.
-    await f.deliver(child, grandchild, 'grandchild report', true, 'gc-report')
-
-    const childEvents: ProviderEvent[] = []
-    handle = watchBrain(f.root, child, 'child', (e) => childEvents.push(e), 5)
-    await handle.ready
-    assert.ok(
-      childEvents.some(
-        (e) =>
-          e.type === 'timeline.item' &&
-          e.item.type === 'user_message' &&
-          e.item.id === 'child:step:1' &&
-          e.item.text === 'Audit repository',
-      ),
-    )
-    assert.equal(
-      handle.isRunning(),
-      true,
-      'step-1 spawn prompt must not count as a consumed wakeup message',
-    )
-
-    assert.equal(
-      await hasActiveBackgroundWork(f.root, parent),
-      true,
-      'a child still running its wakeup turn blocks parent settlement',
-    )
-    running = alive(
-      settleBrainTurn(f.root, parent, 'p', () => {}, {
-        signal: abort.signal,
-        minStepIndex: -1,
-        pollIntervalMs: 5,
-      }),
-    )
-
-    await f.deliver(parent, child, 'child final report', true, 'c-report')
-    await appendFile(
-      f.path(child),
-      encode([
-        message(5, grandchild, 'grandchild report'),
-        ...report(parent, 'child final report', 6),
-      ]),
-    )
-    await appendFile(
-      f.path(parent),
-      encode([message(5, child, 'child final report'), done(6, 'all done')]),
-    )
-    assert.equal(((await running) as { status: string }).status, 'completed')
-
-    // Root session (allowInitialSpawnPrompt = false) treats a step-0 UUID [Message] as a wakeup, not an initial spawn prompt.
-    const rootNode = new BrainNode(parent, 'p', {
-      allowInitialSpawnPrompt: false,
-    })
-    assert.deepEqual(rootNode.ingest(message(0, child, 'child wakeup')), [])
-    assert.equal(rootNode.consumedMessages, 1)
-    const rootProjector = new BrainTranscriptProjector(parent, undefined, false)
-    assert.deepEqual(
-      rootProjector.project(message(0, child, 'child wakeup')),
-      [],
-    )
-  } finally {
-    abort.abort()
-    await running
-    handle?.()
-    await f.close()
-  }
-})
-
-test('historical question-continuation USER_INPUT preserves turnStartStep and touchedSubagents', () => {
-  const spawnAndAsk = (startStep: number): Row[] => [
-    { step_index: startStep, type: 'USER_INPUT', content: 'start turn' },
-    {
-      step_index: startStep + 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        { id: 'spawn-1', name: 'invoke_subagent', args: {} },
-        {
-          id: 'ask-1',
-          name: 'ask_question',
-          args: { questions: [{ question: 'Proceed?', options: ['Yes'] }] },
-        },
-      ],
-    },
-    {
-      step_index: startStep + 2,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: JSON.stringify({ conversationId: child }),
-    },
+  const repCmd = { CommandLine: 'echo rep' }
+  const c2o = cmd(2, undefined, { CommandLine: 'o' })
+  const rep0 = [usr(1, 'r'), c2o, gen(3, 'o'), done(4, 'W'), msg(5, 'ib', 'G')]
+  const rep1 = [cmd(6, undefined, repCmd), gen(7, 'wout'), doneU(8, 'F', 42, 1)]
+  await f.put(pRep, [...rep0, ...rep1])
+  const snR: SnRow[] = [
+    ['fg', 'C', repCmd],
+    ['post', 'C', repCmd],
   ]
+  const rRep = await f.settleIt(pRep, acpO(['fg', 'post'], 'W', ['fg'], snR))
+  deq(
+    [rRep.wakeupUsage?.inputTokens, toolOuts(rRep.items)],
+    [42, ['post:wout']],
+  )
 
-  // A persisted continuation follows an unlogged question.
-  const subs = [
-    { conversationId: child, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 0 },
+  const a2a = [usr(0, 'w'), rd(1, undefined, '/fg'), gen(2, 'fg'), done(3, 's')]
+  const a2b = [msg(4, 't1', 'in'), doneU(5, 'in', 40, 1), msg(6, 't2', 'p')]
+  await f.put(pA2, [...a2a, ...a2b, rd(7, undefined, '/p1'), gen(8, 'p1')])
+  const snA2: SnRow[] = [
+    ['fg-1', 'R', { Path: '/fg' }],
+    ['p-1', 'R', { Path: '/p1' }],
+    ['p-2', 'R', { Path: '/p2' }],
   ]
-  const replayNode = new BrainNode(parent, 'p', {
-    allowInitialSpawnPrompt: false,
-  })
-  ingestAll(replayNode, spawnAndAsk(10))
-  assert.equal(replayNode.turnStartStep, 10)
-  assert.equal(replayNode.projector.hasPendingQuestion(), true)
-  assert.deepEqual(replayNode.activeChildIds(subs, 9), [child])
+  const sA2 = f.start(pA2, acpO(['fg-1', 'p-1', 'p-2'], 'sin', ['fg-1'], snA2))
+  await sA2.wait(8)
+  const a2c = [rd(9, undefined, '/p2'), gen(10, 'p2'), doneU(11, 'fin', 99, 3)]
+  await f.app(pA2, a2c)
+  await H.flushObs(sA2.obs)
+  const rA2 = await sA2.run
+  deq([rA2.wakeupUsage?.inputTokens, rA2.wakeupUsage?.outputTokens], [99, 3])
+  deq(toolOuts(sA2.items), ['fg-1:fg', 'p-1:p1', 'p-2:p2'])
 
-  replayNode.ingest({
-    step_index: 13,
-    type: 'USER_INPUT',
-    content: 'Yes',
-  })
-  assert.equal(
-    replayNode.turnStartStep,
-    10,
-    'question-continuation USER_INPUT must preserve turnStartStep when pending question is unconsumed',
-  )
-  assert.deepEqual(
-    replayNode.activeChildIds(subs, 9),
-    [child],
-    'question-continuation USER_INPUT must preserve touchedSubagents',
-  )
-
-  // A subsequent new turn USER_INPUT advances turnStartStep and clears touchedSubagents.
-  replayNode.ingest(done(14, 'done'))
-  replayNode.ingest({
-    step_index: 15,
-    type: 'USER_INPUT',
-    content: 'new turn',
-  })
-  assert.equal(replayNode.turnStartStep, 15)
-  assert.deepEqual(replayNode.activeChildIds(subs, 14), [])
-
-  // Stateless replay of woken ask_question preserves node.wokeUp and works when a sibling tool precedes ask_question.
-  const wokenReplayNode = new BrainNode(parent, 'p', {
-    allowInitialSpawnPrompt: false,
-  })
-  ingestAll(wokenReplayNode, [
-    { step_index: 30, type: 'USER_INPUT', content: 'start' },
-    done(31, 'waiting'),
-    message(32, child, 'child finished'),
-    {
-      step_index: 33,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        { id: 'bg-1', name: 'run_command', args: { CommandLine: 'echo ok' } },
-        {
-          id: 'ask-2',
-          name: 'ask_question',
-          args: { questions: [{ question: 'Continue?', options: ['Yes'] }] },
-        },
-      ],
-    },
-  ])
-  assert.equal(wokenReplayNode.wokeUp, true)
-  assert.equal(wokenReplayNode.projector.hasPendingQuestion(), true)
-  wokenReplayNode.ingest({
-    step_index: 34,
-    type: 'USER_INPUT',
-    content: 'Yes',
-  })
-  assert.equal(wokenReplayNode.turnStartStep, 30)
-  assert.equal(
-    wokenReplayNode.wokeUp,
-    true,
-    'stateless replay of woken question continuation must preserve node.wokeUp',
-  )
-})
-
-test('initial spawn prompt quoting task results or batched with a followup message projects only the initial prompt', () => {
-  const childNode = new BrainNode(child, 'c')
-  const quotedContent =
-    'Analyze this log:\nsender=task-1 content=Task id "task-1" finished with result:\nok'
-  const batchedRow: Row = {
-    step_index: 0,
-    type: 'SYSTEM_MESSAGE',
-    content: `<SYSTEM_MESSAGE>\n1. [Message] timestamp=2026-11-08T17:00:00Z sender=${parent} priority=MESSAGE_PRIORITY_HIGH content=${quotedContent}\n2. [Message] timestamp=2026-11-08T17:00:01Z sender=${parent} priority=MESSAGE_PRIORITY_HIGH content=followup\n</SYSTEM_MESSAGE>`,
+  const tl = new Timeline('p')
+  tlRead(tl, 'ra', '/a')
+  tlRead(tl, 'rb', '/b', true)
+  const rdA: TcSpec = ['read_file', undefined, { Path: '/a' }]
+  const rdB: TcSpec = ['read_file', undefined, { Path: '/b' }]
+  const rc0 = [usr(1, 'r'), tcs(2, [rdA, rdB]), gen(3, 'alpha')]
+  await f.put(pRec, [...rc0, gen(4, 'beta'), done(5)])
+  const recO: SettleO = {
+    acpToolCallIds: ['ra', 'rb'],
+    toolSnapshot: (id) => tl.toolCallSnapshot(id),
+    hasToolResult: (id) => tl.hasToolResult(id),
+    shouldUpdateTool: (i) => tl.isRunning(i.id),
   }
-  const items = childNode.ingest(batchedRow)
-  assert.deepEqual(items, [
-    {
-      type: 'user_message',
-      id: 'c:step:0',
-      text: quotedContent,
-    },
-  ])
-  assert.equal(childNode.consumedMessages, 1)
-
-  // Root countRowMessages(row, false) counts step-0 UUID wakeup without subtracting 1.
-  assert.equal(countRowMessages(message(0, child, 'root wakeup'), false), 1)
+  const rRec = await f.settleIt(pRec, recO)
+  deq([tl.hasToolResult('ra'), tl.hasToolResult('rb')], [false, true])
+  deq(toolOuts(rRec.items), ['ra:alpha'])
 })
 
-test('same-turn second parent wakeup preserves the child terminal failure', async () => {
-  const f = await fixture()
-  let handle: BrainWatchHandle | undefined
-  try {
-    await f.put(parent, [
-      { step_index: 0, type: 'USER_INPUT', content: 'turn 1' },
-      done(1),
-      { step_index: 2, type: 'USER_INPUT', content: 'turn 2' },
-      ...report(child, 'first wake', 3),
-      ...report(child, 'second wake', 6),
-    ])
-    await f.deliver(child, parent, 'init', true, 'init', {
-      conversationId: parent,
-      stepIndex: 0,
-      name: 'invoke_subagent',
-      callId: 'spawn',
-    })
-    await f.deliver(child, parent, 'first', true, 'first', {
-      conversationId: parent,
-      stepIndex: 4,
-      name: 'send_message',
-      callId: 'first',
-    })
-    await f.deliver(child, parent, 'second', true, 'second', {
-      conversationId: parent,
-      stepIndex: 7,
-      name: 'send_message',
-      callId: 'second',
-    })
-    await f.put(child, [
-      message(0, parent, 'init'),
-      done(1),
-      message(2, parent, 'first'),
-      { step_index: 3, type: 'ERROR_MESSAGE', content: 'same-turn fatal' },
-      message(4, parent, 'second'),
-    ])
-    const events: ProviderEvent[] = []
-    handle = watchBrain(f.root, child, 'child', (e) => events.push(e), 50)
-    await handle.ready
-    assert.ok(
-      events.some(
-        (e) =>
-          e.type === 'session.turn' &&
-          e.state === 'failed' &&
-          e.error?.message === 'same-turn fatal',
-      ),
-    )
-  } finally {
-    handle?.()
-    await f.close()
-  }
-})
-
-test('isWokenActive and captureRuntimeEpoch fence pre-restart artifacts while detecting post-epoch work', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  const staleParent = '44444444-4444-4444-8444-444444444444'
-  const wokenRows: Row[] = [
-    { step_index: 0, type: 'USER_INPUT', content: 'start' },
-    done(1, 'fg'),
-    message(2, child, 'wakeup'),
-    { step_index: 3, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-  ]
-  const wokenNode = new BrainNode(parent, 'p')
-  ingestAll(wokenNode, wokenRows)
-  assert.equal(wokenNode.isWokenWorking(), false)
-  assert.equal(wokenNode.isWokenActive(), true)
-  await f.put(parent, wokenRows)
-  await f.deliver(parent, child, 'wakeup', true, 'm-woken')
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-
-  await f.put(child, [
-    message(0, staleParent, 'work'),
-    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-  ])
-  await f.subagent(staleParent, child, 'SUBAGENT_STATE_ALIVE', 1, 'inv-1')
-  const racedChild = '77777777-7777-4777-8777-777777777777'
-  await f.subagent(
-    staleParent,
-    racedChild,
-    'SUBAGENT_STATE_ALIVE',
-    99,
-    'inv-raced',
-  )
-  await f.deliver(staleParent, child, 'unread', false, 'msg-unread')
-  await f.deliver(staleParent, child, 'deficit', true, 'msg-deficit')
-  await f.put(staleParent, [
-    { step_index: 0, type: 'USER_INPUT', content: 'old' },
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'bg-1',
-          name: 'run_command',
-          args: { CommandLine: 'sleep 30' },
-        },
-        {
-          id: 'cron-1',
-          name: 'schedule',
-          args: {
-            CronExpression: '0 * * * *',
-            IsDaemon: true,
-            Prompt: 'tick',
-          },
-        },
-        {
-          id: 'inv-1',
-          name: 'invoke_subagent',
-          args: { Role: 'Researcher' },
-        },
-      ],
-    },
-    {
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${staleParent}/task-1\n`,
-    },
-    {
-      step_index: 3,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${staleParent}/task-2\n`,
-    },
-    {
-      step_index: 4,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: `Launched subagent ${child}`,
-    },
-    done(5, 'old done'),
-  ])
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, staleParent, {
-      includeDaemons: true,
-    }),
-    true,
-  )
-
-  const epoch = await captureRuntimeEpoch(f.root, staleParent)
-  assert.ok(epoch)
-  assert.equal(epoch.afterStepIndex, 5)
-  assert.equal(epoch.ignoredMessageIds.has('msg-deficit'), true)
-  assert.equal(epoch.ignoredMessageIds.has('msg-unread'), true)
-  assert.equal(epoch.ignoredSubagentIds.has(child), true)
-  assert.equal(epoch.ignoredSubagentIds.has(racedChild), true)
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, staleParent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-
-  await f.deliver(staleParent, child, 'unread', true, 'msg-unread')
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, staleParent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-  const clearedReadSettled = await alive(
-    settleBrainTurn(f.root, staleParent, 'sp-read', () => {}, {
-      pollIntervalMs: 5,
-      stallTimeoutMs: 50,
-      runtimeEpoch: epoch,
-    }),
-  )
-  assert.equal(clearedReadSettled.status, 'completed')
-
-  await f.deliver(staleParent, child, 'fresh', true, 'msg-fresh')
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, staleParent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    true,
-  )
-
-  await appendFile(
-    f.path(staleParent),
-    encode([
-      message(6, child, 'fresh'),
-      done(7, 'woken done'),
-      { step_index: 8, type: 'USER_INPUT', content: 'turn 2' },
-      done(9, 'turn 2 done'),
-    ]),
-  )
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, staleParent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-  const settled = await alive(
-    settleBrainTurn(f.root, staleParent, 'sp', () => {}, {
-      pollIntervalMs: 5,
-      stallTimeoutMs: 50,
-      runtimeEpoch: epoch,
-    }),
-  )
-  assert.equal(settled.status, 'completed')
-
-  await appendFile(
-    f.path(staleParent),
-    encode([
-      {
-        step_index: 10,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'cron-new',
-            name: 'schedule',
-            args: {
-              CronExpression: '*/5 * * * *',
-              Prompt: 'fresh',
-              IsDaemon: true,
-            },
-          },
-        ],
-      },
-      {
-        step_index: 11,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${staleParent}/task-3\n`,
-      },
-      done(12, 'cron scheduled'),
-    ]),
-  )
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, staleParent, {
-      includeDaemons: false,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, staleParent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    true,
-  )
-})
-
-test('drained pre-epoch ignored wakeup that logs post-epoch cannot offset a later unflushed fresh wakeup', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  await f.deliver(parent, child, 'already-read', true, 'msg-old')
-  await f.deliver(parent, child, 'unread', false, 'msg-unread')
-  await f.put(parent, [
-    { step_index: 1, type: 'USER_INPUT', content: 'old' },
-    done(2, 'old done'),
-  ])
-
-  const epoch = await captureRuntimeEpoch(f.root, parent)
-  assert.ok(epoch)
-  assert.equal(epoch.afterStepIndex, 2)
-  assert.equal(epoch.ignoredMessageIds.has('msg-old'), true)
-  assert.equal(epoch.ignoredMessageIds.has('msg-unread'), true)
-
-  // Post-epoch turn drains the pre-epoch unread wakeup AND writes its SYSTEM_MESSAGE row.
-  await f.deliver(parent, child, 'unread', true, 'msg-unread')
-  await appendFile(
-    f.path(parent),
-    encode([
-      { step_index: 3, type: 'USER_INPUT', content: 'turn 1' },
-      message(4, child, 'unread'),
-      done(5, 'unread handled'),
-    ]),
-  )
-
-  // A later fresh wakeup is marked read before its SYSTEM_MESSAGE flushes; it must stay unprocessed.
-  await f.deliver(parent, child, 'fresh', true, 'msg-fresh')
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    true,
-  )
-
-  await appendFile(
-    f.path(parent),
-    encode([message(6, child, 'fresh'), done(7, 'fresh done')]),
-  )
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-  const settled = await alive(
-    settleBrainTurn(f.root, parent, 'p-drained', () => {}, {
-      pollIntervalMs: 5,
-      stallTimeoutMs: 50,
-      runtimeEpoch: epoch,
-    }),
-  )
-  assert.equal(settled.status, 'completed')
-})
-
-test('monotonic captureRuntimeEpoch preserves epoch fence across an O_TRUNC 0-byte rewrite window', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  await f.subagent(parent, child, 'SUBAGENT_STATE_ALIVE', 1, 'inv-1')
-  await f.deliver(parent, child, 'old', true, 'msg-read')
-  await f.deliver(parent, child, 'unread', false, 'msg-unread')
-  const rows: Row[] = [
-    { step_index: 1, type: 'USER_INPUT', content: 'old' },
-    message(2, child, 'old'),
-    done(3, 'done'),
-  ]
-  await f.put(parent, rows)
-
-  const epoch1 = await captureRuntimeEpoch(f.root, parent)
-  assert.ok(epoch1)
-  assert.equal(epoch1.afterStepIndex, 3)
-
-  await f.rewrite(parent, rows, async () => {
-    const duringTruncate = await captureRuntimeEpoch(f.root, parent, {
-      minAfterStep: epoch1.afterStepIndex,
-      previous: epoch1,
-    })
-    assert.ok(duringTruncate)
-    assert.equal(duringTruncate.afterStepIndex, 3)
-    assert.equal(duringTruncate.ignoredMessageIds.has('msg-read'), true)
-    assert.equal(duringTruncate.ignoredMessageIds.has('msg-unread'), true)
-    assert.equal(duringTruncate.ignoredSubagentIds.has(child), true)
+test('woken questions, rewritten question slots, phase transitions, and elicitation fault propagation', async (t) => {
+  const f = await mkFix(t)
+  const qRows = await qFix()
+  await f.put(P, qRows.slice(0, 6))
+  eq(await f.act(P), false)
+  const chk = new EventEmitter()
+  const q1 = once(chk, 'q')
+  let ans: { answerText: string; declined: boolean } | undefined
+  const s1 = f.start(P, {
+    minStepIndex: -1,
+    takeQuestionAnswer: () => (chk.emit('q'), ans),
   })
+  await q1
+  const q2 = once(chk, 'q')
+  ans = { answerText: 'Opt 1', declined: false }
+  await H.flushObs(s1.obs)
+  await q2
+  eq(s1.isDone(), false)
+  await f.app(P, [qRows[6], done(7)])
+  await H.flushObs(s1.obs)
+  deq(
+    [(await s1.run).status, hasType(s1.items, 'assistant_message')],
+    ['completed', false],
+  )
+
+  const [pSlot, pFault] = ids(2)
+  await f.put(pSlot, [usr(0, 'w'), ask(1, 'Orig?'), gen(2, 'A'), runR(3)])
+  const qAns = H.sequenceDouble([
+    () => ({ answerText: 'o', declined: false }),
+    () => ({ answerText: 'repl', declined: false }),
+  ])
+  const s2 = f.start(pSlot, { takeQuestionAnswer: qAns })
+  await s2.wait(3)
+  await H.writeFileAtomic(
+    f.path(pSlot),
+    encode([usr(0, 'w'), ask(1, 'Repl?', 'rcall')]),
+  )
+  await H.flushObs(s2.obs)
+  eq((await s2.run).status, 'completed')
+  const rAns = toolOuts(s2.items).find((s) => s.startsWith('rcall:'))
+  assert.match(String(rAns), /Answer:\nrepl$/)
+
+  const mkN = () => new BrainNode(P, 'p', { allowInitialSpawnPrompt: false })
+  const [n1, n2, rN, wN] = [mkN(), mkN(), mkN(), mkN()]
+  ingAll(n1, [usr(1, 'a'), ask(2, 'P?'), gen(3, 'A'), msg(4, 'bg', 'd')])
+  const pr = sysM(3, '[plan review due] R.')
+  ingAll(n2, [usr(1, 'i'), done(2), pr, msg(4, 'bg', 'u')])
+  deq([n1.wokeUp, n2.wokeUp], [false, false])
+
+  await f.put(pFault, [usr(1, 'w')])
+  const fault = Object.assign(new Error('step failed'), { code: 'EBUSY' })
+  const boom = () => {
+    throw fault
+  }
+  const fO = { isWakeupQuestionDeclined: () => true, onStep: boom }
+  await assert.rejects(f.settle(pFault, fO), fault)
+
+  const subs = [subAlive(C)]
+  const spQ = tcs(11, [['invoke_subagent', 'sp'], qSpec('q', 'G?', ['Y'])])
+  const gC = gen(12, JSON.stringify({ conversationId: C }))
+  ingAll(rN, [usr(10, 's'), spQ, gC, usr(13, 'Y')])
+  deq([rN.turnStartStep, rN.activeChildIds(subs, 9)], [10, [C]])
+  ingAll(rN, [done(14), usr(15, 'new')])
+  deq([rN.turnStartStep, rN.activeChildIds(subs, 14)], [15, []])
+
+  const bgQ = tcs(33, [['run_command', 'b'], qSpec('q', 'C?', ['Y'])])
+  ingAll(wN, [usr(30, 's'), done(31), msg(32, C, 'f'), bgQ, usr(34, 'Y')])
+  deq([wN.turnStartStep, wN.wokeUp], [30, true])
 })
 
-test('no-LF pre-epoch SYSTEM_MESSAGE completed later stays fenced and does not skew post-epoch wakeups', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  await f.deliver(parent, child, 'late', true, 'msg-late')
-  await f.put(parent, [
-    { step_index: 1, type: 'USER_INPUT', content: 'old' },
-    done(2, 'old'),
-  ])
-  await appendFile(f.path(parent), JSON.stringify(message(3, child, 'late')))
+test('wakeup billing suppression, low-priority kill notices, orphan GENERIC, spawn prompts, and hasPostRpcAcp gating', async (t) => {
+  const f = await mkFix(t)
+  const [pLow, pOrph, pIn, pHyb, pSp, cSp, gcSp, p16] = ids(8)
+  const tid1 = `${pLow}/t3`
+  const canTxt = bgRes(tid1, 'c', 'was canceled')
+  const prio = { priority: 'MESSAGE_PRIORITY_LOW' }
+  const ibL = { id: 'mk', sender: tid1, content: canTxt, ...prio }
+  await F.writeInbox(f.root, pLow, ibL)
+  const lowM = F.systemStep(8, tid1, canTxt, prio)
+  const k6 = tc(6, 'manage_task', 'k', { Action: 'kill', TaskId: tid1 })
+  const l0 = [usr(1, 'i'), ...bgCmd(2, 'b', tid1), rd(4, 'r'), gen(5, 'c')]
+  await f.put(pLow, [...l0, k6, gen(7, 'k'), lowM, doneU(9, 'Fin', 100, 20)])
+  const rL = await f.settle(pLow, { minStepIndex: 0 })
+  deq([rL.wokeUp, rL.wakeupUsage], [undefined, undefined])
 
-  const epoch = await captureRuntimeEpoch(f.root, parent)
-  assert.ok(epoch)
-  assert.equal(epoch.afterStepIndex, 3)
-  assert.equal(epoch.ignoredMessageIds.has('msg-late'), true)
+  const tO = `${pOrph}/l`
+  await f.deliver(pOrph, tO, bgRes(tO, 'r'), true, 'ml')
+  const o0 = [usr(1, 'r'), doneU(2, 'W', 10, 5), gen(3)]
+  await f.put(pOrph, [...o0, msg(4, tO, bgRes(tO, 'r')), doneU(5, 'R', 20, 4)])
+  const rO = await f.settle(pOrph, { minStepIndex: 0 })
+  deq([rO.wokeUp, rO.wakeupUsage?.inputTokens], [true, 20])
 
-  await appendFile(
-    f.path(parent),
-    '\n' +
-      encode([
-        { step_index: 4, type: 'USER_INPUT', content: 'next' },
-        done(5, 'next done'),
-      ]),
+  const t196 = `${pIn}/t196`
+  await f.delBg(pIn, t196, 3, 'bg-196', 'm196', bgRes(t196, '42'))
+  const w196 = INTR_TXT.slice(7)
+  const p9 = { ...doneU(9, 'Done: 42.', 40, 5), thinking: 'S' }
+  const in0 = [usr(1, 'r'), ...bgCmd(2, 'bg-196', t196), doneU(4, 'OK', 20, 3)]
+  const in1 = [msg(5, t196, bgRes(t196, '42')), rd(6, 'fg-rd', '/o')]
+  await f.put(pIn, [...in0, ...in1, gen(7, 'o'), sysWarn(8, w196), p9])
+  const i196 = ['bg-196', 'fg-rd']
+  const s196: SnRow[] = [['fg-rd', 'R', undefined, 'ACP']]
+  const o196 = acpO(i196, 'OKDone: 42.', i196, s196, { minStepIndex: 0 })
+  const r196 = await f.settleIt(pIn, o196)
+  deq([r196.wokeUp, r196.wakeupUsage], [undefined, undefined])
+  deq(termIds(r196.items), ['bg-196'])
+
+  await f.deliver(pHyb, 'o1', '1', true)
+  await f.deliver(pHyb, 'o2', '2', true)
+  const h0 = [usr(20, 'h'), done(21, 'S'), msg(22, 'o1', '1')]
+  const h1 = [doneU(23, 'OK', 30, 4, 5), msg(24, 'o2', '2')]
+  await f.put(pHyb, [...h0, ...h1, doneU(25, 'OK', 0, 10, 50000)])
+  const rH = await f.settle(pHyb, { minStepIndex: 19, foregroundText: 'SOK' })
+  deq(rH.wakeupUsage, uTok(0, 10, 50000))
+
+  await f.put(pSp, inv(cSp))
+  await f.subagent(pSp, cSp)
+  await f.sub(cSp, gcSp, 3, 'si')
+  const sp0 = [sysM(0, 'Reminder'), msg(1, pSp, 'Audit'), ...sp2(gcSp, 2, 'si')]
+  await f.put(cSp, [...sp0, done(4)])
+  await f.put(gcSp, cRep(cSp, 'gc'))
+  await f.deliver(cSp, gcSp, 'gc', true, 'gr')
+  const wSp = await f.watch(cSp, 'child')
+  const itsSp = H.eventsOf(wSp.ev, 'timeline.item').map((e) => e.item)
+  const aud = itsSp.find((i) => i.id === 'child:step:1')
+  deq(
+    [aud, wSp.h.isRunning(), await f.act(pSp)],
+    [{ type: 'user_message', id: 'child:step:1', text: 'Audit' }, true, true],
   )
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-  const settled = await alive(
-    settleBrainTurn(f.root, parent, 'p-nolf', () => {}, {
-      pollIntervalMs: 5,
-      stallTimeoutMs: 50,
-      runtimeEpoch: epoch,
-    }),
-  )
-  assert.equal(settled.status, 'completed')
-
-  await f.deliver(parent, child, 'after', true, 'msg-after')
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    true,
-  )
-  await appendFile(
-    f.path(parent),
-    encode([message(6, child, 'after'), done(7, 'after done')]),
-  )
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, {
-      includeDaemons: true,
-      runtimeEpoch: epoch,
-    }),
-    false,
-  )
-})
-
-class GatedChildReader extends TranscriptReader {
-  private readonly shouldGate: (nativeId: string) => boolean
-  private readonly onEnter: () => void
-  private readonly gate: Promise<void>
-
-  constructor(
-    shouldGate: (nativeId: string) => boolean,
-    onEnter: () => void,
-    gate: Promise<void>,
-  ) {
-    super()
-    this.shouldGate = shouldGate
-    this.onEnter = onEnter
-    this.gate = gate
-  }
-
-  override async read(root: string, nativeId: string) {
-    if (this.shouldGate(nativeId)) {
-      this.onEnter()
-      await this.gate
-    }
-    return super.read(root, nativeId)
-  }
-}
-
-function createGatedChildReader(targetId: string) {
-  let armed = false
-  let resolveEntered!: () => void
-  const entered = new Promise<void>((resolve) => {
-    resolveEntered = resolve
-  })
-  let releaseGate!: () => void
-  const gate = new Promise<void>((resolve) => {
-    releaseGate = resolve
-  })
-  return {
-    arm() {
-      armed = true
-    },
-    entered,
-    release() {
-      releaseGate()
-    },
-    createTranscriptReader(): TranscriptReader {
-      return new GatedChildReader(
-        (id) => {
-          if (!armed || id !== targetId) return false
-          armed = false
-          return true
-        },
-        resolveEntered,
-        gate,
-      )
-    },
-  }
-}
-
-test(
-  'forceStopAll after slow child cancel unblocks SubagentRegistry and isolates later child turns from the stale cancelAll loop',
-  { timeout: 10_000 },
-  async (t) => {
-    const f = await fixture()
-    const collector = createEventCollector()
-    const readerGate = createGatedChildReader(child)
-    const child2 = '44444444-4444-4444-8444-444444444444'
-    const registry = new SubagentRegistry({
-      sessionId: 'p',
-      cwd: f.root,
-      brainRoot: f.root,
-      capabilities: ['session.subsession'],
-      emit: collector.emit,
-      getNativeId: () => parent,
-      isParentTurnActive: () => true,
-      isLoading: () => false,
-      isUnavailable: () => false,
-      createTranscriptReader: readerGate.createTranscriptReader,
-    })
-    t.after(async () => {
-      readerGate.release()
-      registry.closeAll()
-      await f.close()
-    })
-
-    await f.put(child, [
-      message(0, parent, 'work'),
-      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-    ])
-    registry.linkSubsession('p', parent, {
-      type: 'tool_call',
-      id: 'spawn-1',
-      callId: 'spawn-1',
-      name: 'invoke_subagent',
-      status: 'completed',
-      error: null,
-      detail: { type: 'sub_agent', childSessionId: child, log: '' },
-    })
-    await registry.waitCurrentReady()
-    assert.equal(registry.hasRunningChildren(), true)
-
-    readerGate.arm()
-    const staleCancel = registry.cancelAll()
-    await readerGate.entered
-    registry.forceStopAll()
-
-    const msgItem: ProviderTimelineItem = {
-      type: 'tool_call',
-      id: 'msg-child2',
-      callId: 'msg-child2',
-      name: 'send_message',
-      status: 'completed',
-      error: null,
-      detail: { type: 'sub_agent', childSessionId: child2, log: '' },
-    }
-    await f.subagent(parent, child2)
-    assert.equal(await registry.prepareMessageItem(msgItem), true)
-    assert.deepEqual(msgItem.detail, {
-      type: 'sub_agent',
-      childSessionId: child2,
-      log: '',
-    })
-
-    await f.put(child2, [
-      message(0, parent, 'work 2'),
-      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-    ])
-    registry.linkSubsession('p', parent, msgItem)
-    await registry.waitCurrentReady()
-    assert.equal(registry.hasChild(child2), true)
-    assert.equal(registry.hasRunningChildren(), true)
-
-    readerGate.release()
-    await staleCancel
-    assert.equal(registry.hasRunningChildren(), true)
-
-    await appendFile(f.path(child2), encode([done(2, 'child2 finished')]))
-    await collector.wait(
-      (event) =>
-        event.type === 'session.turn' &&
-        event.sessionId === `p:child:${child2}` &&
-        event.state === 'completed',
-    )
-    assert.equal(
-      collector.events.some(
-        (event) =>
-          event.type === 'session.turn' &&
-          event.sessionId === `p:child:${child2}` &&
-          event.state === 'canceled',
-      ),
-      false,
-    )
-  },
-)
-
-test('schedule with IsDaemon: true is a standing daemon while non-daemon CronExpression stays blocking and counts down MaxIterations', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-
-  // 1. Recurring CronExpression with IsDaemon: true settles immediately, reports daemon-only work, and decrements on MaxIterations.
-  const cronDaemonId = `${parent}/task-cron-daemon`
-  await f.put(parent, [
-    { step_index: 0, type: 'USER_INPUT', content: 'start daemon cron' },
-    {
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'cron-daemon',
-          name: 'schedule',
-          args: {
-            CronExpression: '*/5 * * * *',
-            IsDaemon: true,
-            Prompt: 'poll status',
-            MaxIterations: 2,
-          },
-        },
-      ],
-    },
-    {
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${cronDaemonId}\n`,
-    },
-    done(3, 'Daemon cron scheduled.'),
-  ])
-
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-    true,
-  )
-  const settledDaemon = await settleBrainTurn(f.root, parent, 'p', () => {}, {
+  const runSp = f.settle(pSp, {
+    signal: f.mkObs().abort.signal,
     minStepIndex: -1,
   })
-  assert.equal(settledDaemon.status, 'completed')
+  await f.deliver(pSp, cSp, 'fin', true, 'cr')
+  await f.app(cSp, [msg(5, gcSp, 'gc'), ...rep(pSp, 'fin', 6)])
+  await f.app(pSp, wake(5, cSp, 'fin'))
+  eq((await runSp).status, 'completed')
 
-  await appendFile(
-    f.path(parent),
-    encode([message(4, cronDaemonId, 'poll status'), done(5, 'Tick #1')]),
-  )
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
+  const rootN = new BrainNode(P, 'p', { allowInitialSpawnPrompt: false })
+  deq(rootN.ingest(msg(0, C, 'w')), [])
+  const cMsg = BS.countRowMessages(msg(0, C, 'w'), false)
+  deq([rootN.consumedMessages, cMsg], [1, 1])
+  const qN = new BrainNode(C, 'c')
+  const qTxt =
+    'Analyze:\nsender=t1 content=Task id "t1" finished with result:\nok'
+  const qIt = { type: 'user_message', id: 'c:step:0', text: qTxt }
+  deq(qN.ingest(sysM(0, `${mLine(1, P, qTxt)}\n${mLine(2, P, 'fu')}`)), [qIt])
+  eq(qN.consumedMessages, 1)
+
+  const tN = `${p16}/tn`
+  const r16a = [usr(1, 'b'), ...bgCmd(2, 'c1', tN, { CommandLine: 'b' })]
+  const r16b = [doneU(4, 'S.', 120, 5), msg(5, tN, bgRes(tN, 'ok'))]
+  const r16c = [
+    rd(6, 'r1', '/r'),
+    gen(7, 'body'),
+    pln(8, { inputTokens: 180, outputTokens: 2 }),
+  ]
+  await f.put(p16, [...r16a, ...r16b, ...r16c])
+  const sn16: SnRow[] = [
+    ['c1', 'run_command', { CommandLine: 'b' }],
+    ['r1', 'read_file', { Path: '/r' }],
+  ]
+  const b16 = acpO(['c1', 'r1'], 'S.', ['c1', 'r1'], sn16, { minStepIndex: 0 })
+  const intra = await f.settleIt(p16, { ...b16, hasPostRpcAcp: () => false })
+  deq([intra.wokeUp, intra.wakeupUsage], [undefined, undefined])
+  deq(toolOuts(intra.items), ['c1:ok', 'r1:body'])
+  const post = await f.settle(p16, { ...b16, hasPostRpcAcp: () => true })
+  deq([post.wokeUp, post.wakeupUsage], [true, uTok(180, 2)])
+})
+
+// ─── Section 8: Multi-Level Re-Wakeup Turn Isolation & RuntimeEpoch Fencing ──
+
+test('re-waking children across turns isolates prior failed descendants and retry timeouts', async (t) => {
+  const f = await mkFix(t)
+  const [gc2, p2, c2] = ids(3)
+  const pT1 = inv(C)
+  const cT1: R[] = [msg(0, P, 'w'), ...sp2(G, 1, 'gc1'), done(3)]
+  await f.put(P, pT1)
+  await f.sub(P, C, 3, 'invoke')
+  await f.put(C, cT1)
+  await f.sub(C, G, 2, 'gc1')
+  await f.put(G, cErr(C, 'GC1 crashed'))
+  const w1 = await f.watch(C, 'child')
+  ok(hasTurn(w1.ev, 'failed', { match: /GC1 crashed/ }))
+  eq((await f.settle(P, { minStepIndex: -1 })).status, 'failed')
+
+  await f.put(P, [...pT1, usr(5, 'go'), ...rep(C, 'w1', 6)])
+  await f.del(C, P, 7, 'r6', { id: 'w1' })
+  await f.sub(C, gc2, 6, 'gc2')
+  await f.put(gc2, [msg(0, C, 's2'), cmd(1, 'cmd')])
+  const cT2 = [...cT1, msg(4, P, 'w1'), ...sp2(gc2, 5, 'gc2')]
+  await f.rewrite(C, [...cT2, ...rep(P, 'sg2', 7)])
+  await f.deliver(P, C, 'sg2', true, 'cw1')
+  await f.app(P, [msg(9, C, 'sg2'), ...rep(C, 'w2', 10)])
+  await f.del(C, P, 11, 'r10', { id: 'w2' })
+  await f.app(C, wake(10, P, 'w2'))
+  eq(await f.act(P), true)
+  const run1 = f.settle(P, { signal: f.mkObs().abort.signal, minStepIndex: 4 })
+  await f.deliver(C, gc2, 'g2', true, 'g2d')
+  await f.app(gc2, [gen(2, 'ok'), ...rep(C, 'g2', 3)])
+  await f.deliver(P, C, 't2', true, 'cw2')
+  await f.app(C, [msg(12, gc2, 'g2'), ...rep(P, 't2', 13)])
+  await f.app(P, wake(13, C, 't2'))
+  eq((await run1).status, 'completed')
+  await w1.h.flush()
+  deq([w1.h.isRunning(), await f.act(P)], [false, false])
+  deq(tidStates(w1.ev), t12('failed', 'completed'))
+
+  const p2T1: R[] = [...inv(c2), ...rep(c2, 'w1', 5)]
+  await f.put(p2, p2T1)
+  await f.wire(p2, c2, 3, 'invoke', [
+    ...cDone(p2),
+    msg(2, p2, 'w1'),
+    oldIntr(3),
+  ])
+  await f.del(c2, p2, 6, 's1', { id: 'u1' })
+  const w2 = await f.watch(c2, 'child', { retryMs: 40 })
+  ok(hasTurn(w2.ev, 'failed', { turnId: 'child:turn:1' }))
+  eq(
+    (await f.settle(p2, { minStepIndex: -1, retryTimeoutMs: 40 })).stalled,
     true,
   )
 
-  await appendFile(
-    f.path(parent),
-    encode([message(6, cronDaemonId, 'poll status'), done(7, 'Tick #2')]),
-  )
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-    false,
-  )
-
-  // 2. Non-daemon CronExpression (IsDaemon omitted) stays blocking in background across Tick #1 and clears after Tick #2.
-  const cronOmittedId = `${parent}/task-cron-omitted`
-  await appendFile(
-    f.path(parent),
-    encode([
-      { step_index: 8, type: 'USER_INPUT', content: 'start non-daemon cron' },
-      {
-        step_index: 9,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'cron-omitted',
-            name: 'schedule',
-            args: {
-              CronExpression: '*/5 * * * *',
-              Prompt: 'poll status',
-              MaxIterations: 2,
-              TimerCondition: 'any',
-            },
-          },
-        ],
-      },
-      {
-        step_index: 10,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${cronOmittedId}\n`,
-      },
-      done(11, 'Blocking cron scheduled.'),
-    ]),
-  )
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-
-  // Unrelated sender does not early-cancel a cron, and Tick #1 decrements remainingIterations (2 -> 1) without deleting it.
-  await appendFile(
-    f.path(parent),
-    encode([
-      message(12, 'unrelated-sender', 'hello'),
-      message(13, cronOmittedId, 'poll status'),
-      done(14, 'Tick #1'),
-    ]),
-  )
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-
-  // Tick #2 reaches MaxIterations (1 -> deleted), allowing the turn to settle cleanly.
-  await appendFile(
-    f.path(parent),
-    encode([message(15, cronOmittedId, 'poll status'), done(16, 'Tick #2')]),
-  )
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-  const settledOmitted = await settleBrainTurn(f.root, parent, 'p', () => {}, {
+  await f.put(p2, [...p2T1, usr(8, 't2'), ...rep(c2, 'w2', 9)])
+  const o2 = {
+    signal: f.mkObs().abort.signal,
     minStepIndex: 7,
-  })
-  assert.equal(settledOmitted.status, 'completed')
-
-  // 3. Unlimited non-daemon CronExpression (IsDaemon: false) stays blocking across ticks until manage_task(kill).
-  const cronFalseId = `${parent}/task-cron-false`
-  await appendFile(
-    f.path(parent),
-    encode([
-      { step_index: 17, type: 'USER_INPUT', content: 'start unlimited cron' },
-      {
-        step_index: 18,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'cron-false',
-            name: 'schedule',
-            args: {
-              CronExpression: '0 * * * *',
-              IsDaemon: false,
-              Prompt: 'hourly check',
-            },
-          },
-        ],
-      },
-      {
-        step_index: 19,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: `Tool is running as a background task with task id: ${cronFalseId}\n`,
-      },
-      done(20, 'Hourly cron scheduled.'),
-      message(21, cronFalseId, 'hourly check'),
-      done(22, 'Hourly tick #1'),
-    ]),
-  )
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
-
-  await appendFile(
-    f.path(parent),
-    encode([
-      { step_index: 23, type: 'USER_INPUT', content: 'stop hourly cron' },
-      {
-        step_index: 24,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'kill-cron',
-            name: 'manage_task',
-            args: { Action: 'kill', TaskId: cronFalseId },
-          },
-        ],
-      },
-      {
-        step_index: 25,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: `Killed task ${cronFalseId}`,
-      },
-      done(26, 'Stopped hourly cron.'),
-    ]),
-  )
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), false)
-  assert.equal(
-    await hasActiveBackgroundWork(f.root, parent, { includeDaemons: true }),
-    false,
-  )
-
-  // 4. Whitespace-only CronExpression and one-shot DurationSeconds timer register as blocking background tasks and clear on tick or TimerCondition.
-  const blankCronProjector = new BrainTranscriptProjector(parent)
-  blankCronProjector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [
-      {
-        id: 'cron-blank',
-        name: 'schedule',
-        args: { CronExpression: '   ', Prompt: 'not a cron' },
-      },
-    ],
-  })
-  blankCronProjector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: `Tool is running as a background task with task id: ${parent}/task-blank\n`,
-  })
-  assert.equal(blankCronProjector.hasBackground(), true)
-  assert.equal(blankCronProjector.hasDaemons(), false)
-
-  const timerProjector = new BrainTranscriptProjector(parent)
-  timerProjector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [
-      {
-        id: 'oneshot-timer',
-        name: 'schedule',
-        args: {
-          DurationSeconds: 60,
-          Prompt: 'wake up once',
-          TimerCondition: 'any',
-        },
-      },
-    ],
-  })
-  timerProjector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: `Tool is running as a background task with task id: ${parent}/task-timer\n`,
-  })
-  assert.equal(timerProjector.hasBackground(), true)
-  assert.equal(timerProjector.hasDaemons(), false)
-  const canceledTimerItems = timerProjector.project(
-    message(3, 'other-agent', 'wake early'),
-  )
-  assert.equal(timerProjector.hasBackground(), false)
-  assert.equal(canceledTimerItems[0]?.type, 'tool_call')
-  assert.equal(
-    canceledTimerItems[0]?.type === 'tool_call' && canceledTimerItems[0].status,
-    'canceled',
-  )
+    retryTimeoutMs: 40,
+  }
+  const run2 = f.settle(p2, o2)
+  await f.del(c2, p2, 10, 's2', { id: 'u2' })
+  await f.del(p2, c2, 6, 'sd', { id: 'cd' })
+  await f.app(c2, [msg(4, p2, 'w2'), ...rep(p2, 'rec', 5)])
+  await f.app(p2, wake(12, c2, 'rec'))
+  eq((await run2).status, 'completed')
+  await w2.h.flush()
+  const a2 = await f.act(p2, { retryTimeoutMs: 40 })
+  deq([w2.h.isRunning(), a2], [false, false])
+  deq(tidStates(w2.ev), t12('failed', 'completed'))
 })
 
-test('isRestartNotice matches background-only recovery variant and clears background and daemon tasks', () => {
-  const bgOnlyNotice = message(
-    4,
-    'system',
-    '[Notice] All your background tasks have been stopped due to server restart.',
-  )
-  assert.equal(isRestartNotice(bgOnlyNotice), true)
-  assert.equal(
-    isRestartNotice(
-      message(
-        4,
-        child,
-        '[Notice] All your background tasks have been stopped due to server restart.',
-      ),
-    ),
-    false,
-  )
-
-  const projector = new BrainTranscriptProjector(parent)
-  projector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [
-      { id: 'bg-1', name: 'run_command', args: { CommandLine: 'watch' } },
-      {
-        id: 'daemon-1',
-        name: 'run_command',
-        args: { CommandLine: 'serve', IsDaemon: true },
-      },
-    ],
-  })
-  projector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: `Tool is running as a background task with task id: ${parent}/task-bg\n`,
-  })
-  projector.project({
-    step_index: 3,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: `Tool is running as a background task with task id: ${parent}/task-daemon\n`,
-  })
-  assert.equal(projector.hasBackground(), true)
-  assert.equal(projector.hasDaemons(), true)
-  projector.project(bgOnlyNotice)
-  assert.equal(projector.hasBackground(), false)
-  assert.equal(projector.hasDaemons(), false)
-})
-
-test('1.5.16+ intra-RPC wakeup with NotificationTimeoutSeconds, Brain output recovery, and silent trailing PLANNER_RESPONSE avoids double-counting', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  const taskId = `${parent}/task-notify`
-
-  await f.put(parent, [
-    { step_index: 1, type: 'USER_INPUT', content: 'run build' },
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'cmd-1',
-          name: 'run_command',
-          args: { CommandLine: 'build', NotificationTimeoutSeconds: 30 },
-        },
-      ],
-      input_tokens: 100,
-      output_tokens: 10,
-    },
-    {
-      step_index: 3,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: `Tool is running as a background task with task id: ${taskId}\n`,
-    },
-    { ...done(4, 'Started build.'), input_tokens: 120, output_tokens: 5 },
-    message(5, taskId, 'Background command is still running after 30s: build'),
-    { ...done(6, 'Still running.'), input_tokens: 140, output_tokens: 5 },
+test('nested Turn-2 replay, peer-woken settlement, stalled follow-up send_message, and parent/child error isolation', async (t) => {
+  const f = await mkFix(t)
+  const [gg1, gg2, peer, p2, c2, sib, stC, p3, c3] = ids(9)
+  const sp2B = tcs(1, [
+    ['invoke_subagent', 'sc'],
+    ['invoke_subagent', 'sp'],
   ])
-  // NotificationTimeoutSeconds progress notice must not clear the running background task.
-  assert.equal(await hasActiveBackgroundWork(f.root, parent), true)
+  const gC = gen(2, JSON.stringify({ conversationId: C }))
+  const gP = gen(3, JSON.stringify({ conversationId: peer }))
+  const p0 = [usr(0, 't1'), sp2B, gC, gP, done(4)]
+  await f.put(P, [...p0, usr(5, 't2'), ...rep(C, 'wc2', 6)])
+  const cR = [msg(0, P, 'ic'), ...sp2(G, 1, 'sg'), done(3)]
+  await f.wire(P, C, 2, 'sc', [...cR, msg(4, P, 'wc2'), ...rep(G, 'wg2', 5)])
+  await f.wire(P, peer, 3, 'sp', cDone(P))
+  const gR = [msg(0, C, 'ig'), ...sp2(gg1, 1, 's1'), done(3)]
+  const gR2 = [msg(4, C, 'wg2'), ...sp2(gg2, 5, 's2'), done(7)]
+  await f.wire(C, G, 2, 'sg', [...gR, ...gR2])
+  await f.wire(G, gg1, 2, 's1', cErr(G, 'gg1 fail'))
+  await f.wire(G, gg2, 6, 's2', cDone(G))
+  await f.del(C, P, 7, 'r6', { id: 'wc2' })
+  await f.del(G, C, 6, 'r5', { id: 'wg2' })
+  deq(tStates((await f.watch(G, 'gc')).ev), ['started', 'completed'])
 
-  await appendFile(
-    f.path(parent),
-    encode([
-      message(7, taskId, `Task id "${taskId}" finished with result:\nok`),
-      {
-        step_index: 8,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          {
-            id: 'read-1',
-            name: 'read_file',
-            args: { Path: '/tmp/report.txt' },
-          },
-        ],
-        input_tokens: 160,
-        output_tokens: 8,
-      },
-      {
-        step_index: 9,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: 'report body',
-      },
-      {
-        step_index: 10,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        input_tokens: 180,
-        output_tokens: 2,
-      },
-    ]),
-  )
-  const foregroundAcp: ForegroundAcpSegment[] = [
-    { type: 'tool_call', callId: 'cmd-1' },
-    { type: 'assistant_message', text: 'Started build.' },
-    { type: 'assistant_message', text: 'Still running.' },
-    { type: 'tool_call', callId: 'read-1' },
+  const pCol = H.createEventCollector()
+  await f.watchRaw(f.root, peer, 'peer', pCol.emit, 5).ready
+  await f.del(peer, C, 8, 'pc', { id: 'pm' })
+  await f.app(peer, wake(2, C, 'ping'))
+  await waitTurn(pCol, 'completed', { turnId: 'peer:turn:2' })
+
+  const pT1: R[] = [
+    usr(0, 't1'),
+    ...sp2(c2, 1, 'sc'),
+    ...sp2(sib, 3, 'ss'),
+    done(5),
   ]
-  const snapshots = new Map([
-    [
-      'cmd-1',
-      {
-        toolCallId: 'cmd-1',
-        title: 'run_command',
-        rawInput: { CommandLine: 'build', NotificationTimeoutSeconds: 30 },
-      },
-    ],
-    [
-      'read-1',
-      {
-        toolCallId: 'read-1',
-        title: 'read_file',
-        rawInput: { Path: '/tmp/report.txt' },
-      },
-    ],
-  ])
-  const intraItems: ProviderTimelineItem[] = []
-  const intra = await settleBrainTurn(
-    f.root,
-    parent,
-    'p',
-    (item) => intraItems.push(item),
-    {
-      minStepIndex: 0,
-      acpToolCallIds: ['cmd-1', 'read-1'],
-      foregroundAcp,
-      hasPostRpcAcp: () => false,
-      toolSnapshot: (id) => snapshots.get(id),
-    },
-  )
-  assert.equal(intra.status, 'completed')
-  assert.equal(intra.wokeUp, undefined)
-  assert.equal(intra.wakeupUsage, undefined)
-  const completedCmd = intraItems.find(
-    (item) => item.type === 'tool_call' && item.callId === 'cmd-1',
-  )
-  assert.ok(
-    completedCmd?.type === 'tool_call' &&
-      completedCmd.status === 'completed' &&
-      completedCmd.detail.type === 'shell',
-  )
-  assert.equal(completedCmd.detail.output, 'ok')
-  const recoveredRead = intraItems.find(
-    (item) => item.type === 'tool_call' && item.callId === 'read-1',
-  )
-  assert.ok(
-    recoveredRead?.type === 'tool_call' &&
-      recoveredRead.status === 'completed' &&
-      recoveredRead.detail.type === 'read',
-  )
-  assert.equal(recoveredRead.detail.content, 'report body')
+  await f.put(p2, pT1)
+  await f.wire(p2, c2, 2, 'sc', cDone(p2))
+  await f.wire(p2, sib, 4, 'ss', cDone(p2))
+  const cW = await f.watch(c2, 'child', { pAct: () => true, retryMs: 40 })
+  await f.del(c2, p2, 8, 'w1c', { id: 'w1' })
+  await f.del(sib, p2, 10, 'wsc', { id: 'ws' })
+  await f.deliver(p2, sib, 's2', true, 's2r')
+  await f.app(sib, wake(2, p2, 'ws'))
+  await f.del(c2, p2, 14, 'w2c', { id: 'w2', read: false })
+  const p2a = [
+    ...pT1,
+    usr(6, 't2'),
+    ...sd2(c2, 'w1', 7, 'w1c'),
+    ...sd2(sib, 'ws', 9, 'wsc'),
+  ]
+  const p2b = [
+    done(11),
+    msg(12, sib, 's2'),
+    ...sd2(c2, 'w2', 13, 'w2c'),
+    done(15),
+  ]
+  await f.put(p2, [...p2a, ...p2b])
+  await f.app(c2, [msg(2, p2, 'w1'), oldIntr(3)])
+  const s2O = { minStepIndex: 5, retryTimeoutMs: 40, stallTimeoutMs: 200 }
+  eq((await f.settle(p2, s2O)).stalled, true)
+  await cW.h.flush()
+  deq(tidStates(cW.ev), t12('completed', 'failed'))
 
-  // When post-RPC ACP activity was observed, a silent trailing step is still billed as post-RPC wakeup.
-  const post = await settleBrainTurn(f.root, parent, 'p', () => {}, {
-    minStepIndex: 0,
-    acpToolCallIds: ['cmd-1', 'read-1'],
-    foregroundAcp,
-    hasPostRpcAcp: () => true,
-    toolSnapshot: (id) => snapshots.get(id),
-  })
-  assert.equal(post.status, 'completed')
-  assert.equal(post.wokeUp, true)
-  assert.deepEqual(post.wakeupUsage, {
-    inputTokens: 180,
-    cachedReadTokens: 0,
-    outputTokens: 2,
-  })
+  await f.wire(p2, stC, 17, 'sst', [msg(0, p2, 'ist'), oldIntr(1)])
+  await f.del(stC, p2, 19, 'fuc', { id: 'fu', read: false })
+  await f.app(p2, [...sp2(stC, 16, 'sst'), ...sd2(stC, 'fu', 18, 'fuc')])
+  const wSt = await f.watch(stC, 'st', { pAct: () => false, retryMs: 40 })
+  deq(tStates(wSt.ev), ['started', 'failed'])
+
+  await f.put(p3, inv(c3))
+  await f.wire(p3, c3, 3, 'inv', cDone(p3))
+  eq(await f.act(p3), false)
+  await f.del(c3, p3, 7, 'r6', { id: 'w2m' })
+  await f.app(c3, [msg(2, p3, 't2'), runR(3)])
+  await f.put(p3, [
+    ...inv(c3),
+    usr(5, 't2'),
+    ...rep(c3, 't2', 6),
+    err(9, 'Parent crashed'),
+  ])
+  eq(await f.act(p3), true)
+  await f.app(c3, [...dCron(4, 'd1', `${c3}/t5`), done(6)])
+  deq([await f.act(p3), await f.actD(p3)], [false, true])
+  await f.app(p3, [msg(10, 'system', R_ALL)])
+  eq(await f.actD(p3), false)
 })
 
-test('settleBrainTurn resets stall watchdog after a host-sleep clock jump and still stalls on normal increments', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
+test('watchBrain turnFloor preserves child retry/fatal errors on reports, same-turn wakeups, and unwoken Turn-1 siblings', async (t) => {
+  const f = await mkFix(t)
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const [c1, c2, p3, c3, p4, c4, gc4, oldGc] = ids(8)
 
-  const items: ProviderTimelineItem[] = []
-  const obs = manualObs()
-  const abort = new AbortController()
-  t.after(async () => {
-    abort.abort()
-    await obs.dispose()
-  })
+  await f.wire(P, c1, 2, 'sc', [msg(0, P, 'w'), intr(1)])
+  await f.sub(c1, G, 2, 'sg')
+  const w1 = await f.watch(c1, 'c', { poll: 60_000, retryMs: 200 })
+  await f.app(c1, [msg(2, G, 'late')])
+  await w1.h.flush()
+  eq(w1.h.isRunning(), true)
+  t.mock.timers.tick(200)
+  await w1.h.flush()
+  deq([w1.h.isRunning(), hasTurn(w1.ev, 'failed')], [false, true])
 
-  await f.put(parent, [
-    { step_index: 1, type: 'USER_INPUT', content: 'run' },
-    { step_index: 2, type: 'PLANNER_RESPONSE', status: 'RUNNING' },
-  ])
+  const c2R = [msg(0, P, 'w'), err(1, 'Fatal child'), msg(2, G, 'late')]
+  await f.wire(P, c2, 2, 'sc', c2R)
+  await f.sub(c2, G, 2, 'sg')
+  const w2 = await f.watch(c2, 'c', { poll: 50 })
+  ok(hasTurn(w2.ev, 'failed', { exact: 'Fatal child' }))
 
-  const steps = createStepTracker()
-  const step2Seen = steps.waitFor(2)
-  let settled = false
-  const running = alive(
-    settleBrainTurn(f.root, parent, 'p', (item) => items.push(item), {
-      signal: abort.signal,
-      observation: obs,
-      pollIntervalMs: 200,
-      stallTimeoutMs: 12_000,
-      onStep: steps.onStep,
-    }),
-  ).then((result) => {
-    settled = true
-    return result
-  })
-  t.after(async () => {
-    abort.abort()
-    await obs.dispose()
-    await running.catch(() => undefined)
-  })
+  const p3a = [usr(0, 't1'), done(1), usr(2, 't2'), ...rep(c3, 'w1', 3)]
+  await f.put(p3, [...p3a, ...rep(c3, 'w2', 6)])
+  const c3a = [...cDone(p3), msg(2, p3, 'first'), err(3, 'same-turn fatal')]
+  await f.wire(p3, c3, 0, 'sp', [...c3a, msg(4, p3, 'second')])
+  await f.del(c3, p3, 4, 'first')
+  await f.del(c3, p3, 7, 'second')
+  const w3 = await f.watch(c3, 'c', { poll: 50 })
+  ok(hasTurn(w3.ev, 'failed', { exact: 'same-turn fatal' }))
 
-  await step2Seen
-  assert.equal(settled, false)
+  const p4a = [
+    ...inv(c4),
+    usr(5, 't2'),
+    ...rep(c4, 'tag', 6),
+    ...rep(c4, 'untag', 9),
+  ]
+  await f.put(p4, [...p4a, done(12), usr(13, 't3'), done(14)])
+  const c4a = [
+    msg(0, p4, 'i'),
+    ...sp2(gc4, 1, 'inv'),
+    done(4),
+    msg(5, p4, 'tag'),
+  ]
+  const c4b = [msg(6, p4, 'untag'), ...rep(gc4, 'gct2', 7), done(10)]
+  await f.wire(p4, c4, 2, 'inv', [...c4a, ...c4b])
+  await f.del(c4, p4, 7, 'sc1', { id: 't2c' })
+  await f.deliver(c4, p4, 'untag', true, 'u2c')
+  const gc4a = [msg(0, c4, 'igc'), ...sp2(oldGc, 1, 'iold'), done(4)]
+  await f.wire(c4, gc4, 2, 'inv', [...gc4a, ...wake(5, c4, 'gct2')])
+  await f.del(gc4, c4, 8, 'sgc', { id: 'wgc' })
+  await f.wire(gc4, oldGc, 2, 'iold', cErr(gc4, 'old fail'))
+  const w4a = await f.watch(gc4, 'gc', { poll: 50 })
+  deq([hasTurn(w4a.ev, 'completed'), hasTurn(w4a.ev, 'failed')], [true, false])
+  w4a.h()
 
-  // Single wall-clock jump > expectedPollMs (200) + 10_000 exceeds stallTimeoutMs (12_000) but resets lastActivity.
-  t.mock.timers.tick(15_200)
-  await flushObs(obs)
-  assert.equal(
-    settled,
-    false,
-    'wall-clock jump beyond poll interval + 10s must reset stall watchdog instead of failing',
-  )
-
-  // Advancing in normal increments (< 10_200ms each) past stallTimeoutMs (12_000ms) stalls as expected.
-  t.mock.timers.tick(5_000)
-  await flushObs(obs)
-  assert.equal(settled, false)
-
-  t.mock.timers.tick(5_000)
-  await flushObs(obs)
-  assert.equal(settled, false)
-
-  t.mock.timers.tick(2_000)
-  await flushObs(obs)
-  const result = await running
-  assert.equal(result.status, 'failed')
-  assert.equal(result.stalled, true)
-  assert.match(String(result.error), /idle for 12s without a final response/)
-  assert.deepEqual(items.map(errorIdOrType), ['p:step:2:stalled'])
+  await f.app(p4, [...rep(c4, 'w3', 15), done(18)])
+  await f.del(c4, p4, 16, 'sc3', { id: 't3c' })
+  await f.app(c4, wake(11, p4, 'w3'))
+  const w4b = await f.watch(gc4, 'gc2', { poll: 50, pAct: () => true })
+  deq([hasTurn(w4b.ev, 'completed'), hasTurn(w4b.ev, 'failed')], [true, false])
 })
 
-test('daemon run_command completes its tool card on SYSTEM_MESSAGE result and multiline headers cannot match tasks', () => {
-  const projector = new BrainTranscriptProjector(parent)
-  const daemonTaskId = `${parent}/task-daemon`
-  const timerTaskId = `${parent}/task-timer`
+test('isWokenActive and captureRuntimeEpoch fence pre-restart artifacts across drained wakeups, O_TRUNC, and no-LF tails', async (t) => {
+  const f = await mkFix(t)
+  const wRows: R[] = [usr(0, 's'), done(1), msg(2, C, 'wake'), runR(3)]
+  const wN = new BrainNode(P, 'p')
+  ingAll(wN, wRows)
+  deq([wN.isWokenWorking(), wN.isWokenActive()], [false, true])
+  await f.put(P, wRows)
+  await f.deliver(P, C, 'wake', true, 'mw')
+  eq(await f.act(P), true)
 
-  projector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [
-      {
-        id: 'daemon-cmd',
-        name: 'run_command',
-        args: { CommandLine: 'serve --port 8080', IsDaemon: true },
-      },
-      {
-        id: 'timer-1',
-        name: 'schedule',
-        args: {
-          DurationSeconds: 60,
-          TimerCondition: 'peer-1',
-          Prompt: 'check',
-        },
-      },
-    ],
-  })
-  projector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: `Tool is running as a background task with task id: ${daemonTaskId}\n`,
-  })
-  projector.project({
-    step_index: 3,
-    type: 'GENERIC',
-    status: 'RUNNING',
-    content: `Tool is running as a background task with task id: ${timerTaskId}\n`,
-  })
-  assert.equal(projector.hasDaemons(), true)
-  assert.equal(projector.hasBackground(), true)
+  const [staleP, racedC, pMon, pNoLf] = ids(4)
+  const chkSettleEp = async (id: string, ep: Ep) => {
+    const r = await f.settle(id, { stallTimeoutMs: 50, runtimeEpoch: ep })
+    deq([await f.actD(id, ep), r.status], [false, 'completed'])
+  }
+  await f.put(C, cRun(staleP))
+  await f.sub(staleP, C, 1, 'i1')
+  await f.sub(staleP, racedC, 99, 'ir')
+  await f.deliver(staleP, C, 'unread', false, 'mu')
+  await f.deliver(staleP, C, 'deficit', true, 'md')
+  const c1Sp: TcSpec = [
+    'schedule',
+    'c1',
+    { CronExpression: '0 * * * *', Prompt: 'p', IsDaemon: true },
+  ]
+  const oldT = tcs(1, [['run_command', 'b1'], c1Sp, ['invoke_subagent', 'i1']])
+  const st0 = [
+    usr(0, 'old'),
+    oldT,
+    bg(2, `${staleP}/t1`),
+    bg(3, `${staleP}/t2`),
+  ]
+  await f.put(staleP, [...st0, gen(4, `L ${C}`), done(5)])
+  eq(await f.actD(staleP), true)
+  const ep = await B.captureRuntimeEpoch(f.root, staleP)
+  chkEp(ep, 5, ['md', 'mu'], [C, racedC])
+  eq(await f.actD(staleP, ep), false)
+  await f.deliver(staleP, C, 'unread', true, 'mu')
+  await chkSettleEp(staleP, ep)
+  await f.app(staleP, [usr(6, 't1'), ...wake(7, C, 'unread')])
+  await f.deliver(staleP, C, 'fresh', true, 'mf')
+  eq(await f.actD(staleP, ep), true)
+  await f.app(staleP, wake(9, C, 'fresh'))
+  await chkSettleEp(staleP, ep)
+  await f.app(staleP, [...dCron(11, 'cn', `${staleP}/t3`), done(13)])
+  eq(await f.act(staleP, { includeDaemons: false, runtimeEpoch: ep }), false)
+  eq(await f.actD(staleP, ep), true)
 
-  // Multiline body containing `[Message]\n...sender=peer-1` must not match as a single-line header.
-  const ignored = projector.project({
-    step_index: 4,
-    type: 'SYSTEM_MESSAGE',
-    content:
-      '<SYSTEM_MESSAGE>\n[Message]\ntimestamp=2026-11-26T10:00:00Z sender=peer-1 content=not a header\n</SYSTEM_MESSAGE>',
+  await f.sub(pMon, C, 1, 'i1')
+  await f.deliver(pMon, C, 'old', true, 'mr')
+  await f.deliver(pMon, C, 'unread', false, 'mu')
+  const monRows = [usr(1, 'old'), ...wake(2, C, 'old')]
+  await f.put(pMon, monRows)
+  const ep1 = await B.captureRuntimeEpoch(f.root, pMon)
+  await f.rewrite(pMon, monRows, async () => {
+    const o = { minAfterStep: ep1!.afterStepIndex, previous: ep1 }
+    chkEp(await B.captureRuntimeEpoch(f.root, pMon, o), 3, ['mr', 'mu'], [C])
   })
-  assert.deepEqual(ignored, [])
-  assert.equal(projector.hasBackground(), true)
-  assert.equal(projector.hasDaemons(), true)
 
-  const finished = projector.project({
-    step_index: 5,
-    type: 'SYSTEM_MESSAGE',
-    content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T10:00:05Z sender=${daemonTaskId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${daemonTaskId}" finished with result:\nCommand exited with code 0.\n\nCommand output:\nstopped cleanly\n</SYSTEM_MESSAGE>`,
-  })
-  assert.equal(projector.hasDaemons(), false)
-  assert.equal(projector.hasBackground(), true)
-  assert.equal(finished.length, 1)
-  assert.equal(finished[0].type, 'tool_call')
-  assert.equal(finished[0].callId, 'daemon-cmd')
-  assert.equal(finished[0].status, 'completed')
-  assert.deepEqual(finished[0].detail, {
-    type: 'shell',
-    command: 'serve --port 8080',
-    cwd: undefined,
-    output: 'Command exited with code 0.\n\nCommand output:\nstopped cleanly',
-    exitCode: 0,
-  })
+  await f.deliver(pNoLf, C, 'late', true, 'ml')
+  await f.put(pNoLf, [usr(1, 'old'), done(2)])
+  await fs.appendFile(f.path(pNoLf), JSON.stringify(msg(3, C, 'late')))
+  const epLf = await B.captureRuntimeEpoch(f.root, pNoLf)
+  chkEp(epLf, 3, ['ml'], [])
+  await fs.appendFile(f.path(pNoLf), '\n' + encode([usr(4, 'next'), done(5)]))
+  await chkSettleEp(pNoLf, epLf)
+  await f.deliver(pNoLf, C, 'after', true, 'ma')
+  eq(await f.actD(pNoLf, epLf), true)
+  await f.app(pNoLf, wake(6, C, 'after'))
+  eq(await f.actD(pNoLf, epLf), false)
 })
 
-test('readSubagents recovers spawn metadata after a transiently torn invoke_subagent message file', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  const childId = randomUUID()
-  const subDir = join(f.root, parent, '.system_generated/subagents')
-  await writeFileAtomic(
-    join(subDir, `${childId}.json`),
-    JSON.stringify({
-      conversationId: childId,
-      spawnStepIndex: 0,
-      state: 'SUBAGENT_STATE_ALIVE',
-    }),
-  )
-
-  const msgDir = join(f.root, childId, '.system_generated/messages')
-  await mkdir(msgDir, { recursive: true })
-  await f.deliver(childId, parent, 'later wakeup', false, 'wake-1', {
-    conversationId: parent,
-    stepIndex: 9,
-    callId: 'send-call',
-    name: 'send_message',
-  })
-  await writeFile(join(msgDir, 'init-1.json'), '{')
-
-  const [before] = await readSubagents(f.root, parent)
-  assert.equal(before.conversationId, childId)
-  assert.equal(before.spawnCallId, undefined)
-  assert.equal(before.spawnStepIndex, 0)
-
-  await f.deliver(childId, parent, 'spawn task', true, 'init-1', {
-    conversationId: parent,
-    stepIndex: 4,
-    callId: 'spawn-call-1',
-    name: 'invoke_subagent',
-  })
-
-  const [after] = await readSubagents(f.root, parent)
-  assert.equal(after.conversationId, childId)
-  assert.equal(after.spawnCallId, 'spawn-call-1')
-  assert.equal(after.spawnStepIndex, 4)
-})
-
-test('settleBrainTurn surfaces hidden SQLite errors immediately without stalling across USER_INPUT, GENERIC DONE, and retryPending', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-
-  // 1. Hidden 404 right after USER_INPUT fails immediately without stalled: true.
-  const s1 = randomUUID()
-  await f.put(s1, [{ step_index: 1, type: 'USER_INPUT', content: 'hi' }])
-  const res1 = await settleBrainTurn(f.root, s1, 's1', () => {}, {
+test('openBrainTurn handoff preserves monotonic lastStep, pre-turn consumedMessages, and minStepIndex floor', async (t) => {
+  const f = await mkFix(t)
+  const [p1, p2, p3, p4] = ids(4)
+  const base = {
+    root: f.root,
+    sessionId: 'p',
+    onItem: () => {},
+    autostart: false,
     pollIntervalMs: 5,
-    stallTimeoutMs: 120_000,
-    readHiddenError: async () =>
-      'NOT_FOUND (404): Requested entity was not found.',
-  })
-  assert.equal(res1.status, 'failed')
-  assert.equal(res1.stalled, undefined)
-  assert.equal(res1.error, 'NOT_FOUND (404): Requested entity was not found.')
+  }
+  const open = (nativeId: string, ex: Partial<B.OpenBrainTurnOptions> = {}) =>
+    B.openBrainTurn({ ...base, nativeId, ...ex })
 
-  // 2. Hidden 401 after GENERIC DONE fails immediately without stalled: true.
-  const s2 = randomUUID()
-  await f.put(s2, [
-    { step_index: 1, type: 'USER_INPUT', content: 'run' },
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [{ id: 'c1', name: 'run_command', args: {} }],
-    },
-    { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'ok' },
-  ])
-  const res2 = await settleBrainTurn(f.root, s2, 's2', () => {}, {
-    pollIntervalMs: 5,
-    stallTimeoutMs: 120_000,
-    readHiddenError: async () => 'UNAUTHENTICATED (401): invalid credentials',
-  })
-  assert.equal(res2.status, 'failed')
-  assert.equal(res2.stalled, undefined)
-  assert.equal(res2.error, 'UNAUTHENTICATED (401): invalid credentials')
+  const s1: [number, boolean | undefined][] = []
+  const h1 = open(p1, { onStep: (s, c) => s1.push([s, c]) })
+  await f.put(p1, [usr(0, 'a')])
+  await h1.poll()
+  await f.app(p1, [runR(1)])
+  await h1.poll()
+  const r1 = await h1.settle({ readHiddenError: async () => 'hidden boom' })
+  deq([r1.status, r1.error, s1.at(-1)?.[0]], ['failed', 'hidden boom', 1])
 
-  // 3. Hidden terminal error arriving while retryPending is active fails immediately instead of waiting retryTimeoutMs.
-  const s3 = randomUUID()
-  await f.put(s3, [
-    { step_index: 1, type: 'USER_INPUT', content: 'retry me' },
-    {
-      step_index: 2,
-      source: 'SYSTEM',
-      type: 'ERROR_MESSAGE',
-      status: 'DONE',
-      error: 'API error (attempt 8): request failed: EOF',
-    },
-  ])
-  const res3 = await settleBrainTurn(f.root, s3, 's3', () => {}, {
-    pollIntervalMs: 5,
-    retryTimeoutMs: 15 * 60_000,
-    readHiddenError: async () =>
-      'agent executor error: generating and executing: request failed: EOF',
-  })
-  assert.equal(res3.status, 'failed')
-  assert.equal(res3.stalled, undefined)
-  assert.equal(
-    res3.error,
-    'agent executor error: generating and executing: request failed: EOF',
-  )
-})
+  const s2: [number, boolean | undefined][] = []
+  const h2 = open(p2, { onStep: (s, c) => s2.push([s, c]) })
+  await f.put(p2, [usr(0, 'a')])
+  await h2.poll()
+  await f.app(p2, [done(1)])
+  deq([(await h2.settle()).status, s2.at(-1)?.[0]], ['completed', 1])
 
-test('settleBrainTurn ignores stale readHiddenError when transcript settles mid-check and still stalls on genuine idle', async (t) => {
-  const f = await fixture()
-  t.after(() => f.close())
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const h3 = open(p3)
+  const r3Rows = [
+    usr(0, 't1'),
+    doneU(1, 'o', 50, 5),
+    err(2, 'old'),
+    usr(3, 't2'),
+  ]
+  await f.put(p3, [...r3Rows, done(4)])
+  await h3.poll()
+  const r3 = await h3.settle({ minStepIndex: 2 })
+  deq([r3.status, r3.lastStepUsage], ['completed', undefined])
 
-  // 1. Transcript settles while readHiddenError is in flight: stale check is discarded.
-  const sRace = randomUUID()
-  await f.put(sRace, [{ step_index: 1, type: 'USER_INPUT', content: 'race' }])
-  let releaseHidden!: (value: string | undefined) => void
-  let markEntered!: () => void
-  const hiddenStarted = new Promise<void>((resolve) => {
-    markEntered = resolve
-  })
-  const racePromise = settleBrainTurn(f.root, sRace, 'race', () => {}, {
-    pollIntervalMs: 5,
-    stallTimeoutMs: 120_000,
-    readHiddenError: () => {
-      markEntered()
-      return new Promise<string | undefined>((resolve) => {
-        releaseHidden = resolve
-      })
-    },
-  })
-  await hiddenStarted
-  await f.put(sRace, [
-    { step_index: 1, type: 'USER_INPUT', content: 'race' },
-    done(2, 'actually completed'),
-  ])
-  releaseHidden('NOT_FOUND (404): stale error')
-  const raceResult = await racePromise
-  assert.equal(raceResult.status, 'completed')
-
-  // 2. Genuine stall with no hidden error still triggers final readHiddenError check and stalls cleanly.
-  const sStall = randomUUID()
-  await f.put(sStall, [{ step_index: 1, type: 'USER_INPUT', content: 'hang' }])
-  const obsStall = manualObs()
-  t.after(() => obsStall.dispose())
-  let hiddenCalls = 0
-  const stallPromise = settleBrainTurn(f.root, sStall, 'stall', () => {}, {
-    observation: obsStall,
-    stallTimeoutMs: 500,
-    readHiddenError: async () => {
-      hiddenCalls += 1
-      return undefined
-    },
-  })
-  await flushObs(obsStall)
-  assert.equal(hiddenCalls, 1)
-  t.mock.timers.tick(500)
-  await flushObs(obsStall)
-  const stallResult = await stallPromise
-  assert.equal(stallResult.status, 'failed')
-  assert.equal(stallResult.stalled, true)
-  assert.equal(hiddenCalls, 2)
+  await f.deliver(p4, C, 'w1', true, 'm1')
+  await f.put(p4, [usr(0, 't1'), done(1), msg(2, C, 'w1'), done(4)])
+  const { obs } = f.mkObs()
+  const h4 = open(p4, { minStepIndex: 4, reader: obs, pollIntervalMs: 1 })
+  await h4.poll()
+  const o4 = { transcriptGraceMs: 500, stallTimeoutMs: 250 }
+  const p4Run = alive(h4.settle(o4)).finally(() => obs.finish())
+  await obs.poll()
+  await f.app(p4, [usr(5, 't2'), done(6)])
+  await obs.poll()
+  const r4 = await p4Run
+  deq([r4.status, r4.stalled], ['completed', undefined])
 })

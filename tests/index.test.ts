@@ -10,87 +10,59 @@ import contribute from '../index.server.ts'
 import { PACKAGE_VERSION } from '../server/common.ts'
 
 function createRecordingServerContext() {
-  let usage: UsageSourceRegistration | undefined
-  let provider: ProviderRegistration | undefined
-  const unexpected = (method: string) => () => {
-    throw new Error(`Unexpected PluginServerContext.${method} call`)
+  const rec: {
+    usage?: UsageSourceRegistration
+    provider?: ProviderRegistration
+  } = {}
+  const fail = (name: string) => () => {
+    throw new Error(`Unexpected PluginServerContext.${name} call`)
   }
-  const server: PluginServerContext = {
-    registerSettings: unexpected('registerSettings'),
-    handle: unexpected('handle'),
-    addHook: unexpected('addHook'),
-    on: unexpected('on'),
-    before: unexpected('before'),
-    registerUsageSource(source) {
-      usage = source
-    },
-    registerProvider(registration) {
-      provider = registration
-    },
-    registerWorktreeManager: unexpected('registerWorktreeManager'),
-    registerTunnelProvider: unexpected('registerTunnelProvider'),
-    notifications: {
-      send: unexpected('notifications.send'),
-    },
+  const base = {
+    registerUsageSource: (s: UsageSourceRegistration) => void (rec.usage = s),
+    registerProvider: (r: ProviderRegistration) => void (rec.provider = r),
+    notifications: { send: fail('notifications.send') },
   }
-  return {
-    server,
-    get usage() {
-      return usage
-    },
-    get provider() {
-      return provider
-    },
-  }
+  const server = new Proxy(base, {
+    get: (t, p) => (p in t ? t[p as keyof typeof t] : fail(String(p))),
+  }) as unknown as PluginServerContext
+  return { server, rec }
 }
 
 function findEscapingRuntimeImports(root: string): string[] {
-  const allowedRoots = ['server', 'client', 'shared'].map((dir) =>
-    resolve(root, dir),
+  const ok = ['server', 'client', 'shared'].map((d) => resolve(root, d))
+  const srv = readdirSync(resolve(root, 'server'))
+    .filter((f) => f.endsWith('.ts'))
+    .map((f) => resolve(root, 'server', f))
+  const re = /\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g
+  return [resolve(root, 'index.server.ts'), ...srv].flatMap((f) =>
+    [...readFileSync(f, 'utf8').matchAll(re)]
+      .filter((m) => {
+        const tgt = resolve(dirname(f), m[1])
+        return !ok.some((a) => tgt === a || tgt.startsWith(a + sep))
+      })
+      .map((m) => `${relative(root, f)} -> ${m[1]}`),
   )
-  const files = [
-    resolve(root, 'index.server.ts'),
-    ...readdirSync(resolve(root, 'server'))
-      .filter((f) => f.endsWith('.ts'))
-      .map((f) => resolve(root, 'server', f)),
-  ]
-  const specifierPattern =
-    /\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g
-  const violations: string[] = []
-  for (const file of files) {
-    const source = readFileSync(file, 'utf8')
-    for (const match of source.matchAll(specifierPattern)) {
-      const target = resolve(dirname(file), match[1])
-      const insideAllowed = allowedRoots.some(
-        (allowed) => target === allowed || target.startsWith(allowed + sep),
-      )
-      if (!insideAllowed) {
-        violations.push(`${relative(root, file)} -> ${match[1]}`)
-      }
-    }
-  }
-  return violations
 }
 
 test('contribute registers provider and usage source', () => {
-  const recorder = createRecordingServerContext()
-  const cleanup = contribute(recorder.server)
+  const { server, rec } = createRecordingServerContext()
+  const cleanup = contribute(server)
   assert.equal(typeof cleanup, 'function')
   cleanup()
 
-  assert.ok(recorder.usage)
-  assert.equal(recorder.usage.id, 'agy')
-  assert.equal(recorder.usage.label, 'Antigravity')
-  assert.equal(recorder.usage.icon, 'icon.svg')
-  assert.equal(typeof recorder.usage.discover, 'function')
-  assert.equal(typeof recorder.usage.fetch, 'function')
+  assert.deepEqual(
+    [rec.usage?.id, rec.usage?.label, rec.usage?.icon],
+    ['agy', 'Antigravity', 'icon.svg'],
+  )
+  assert.equal(typeof rec.usage?.discover, 'function')
+  assert.equal(typeof rec.usage?.fetch, 'function')
 
-  assert.ok(recorder.provider)
-  assert.equal(recorder.provider.id, 'agy')
-  assert.equal(recorder.provider.label, 'Antigravity (ACP)')
-  assert.equal(recorder.provider.catalogRefresh, 'on_demand')
-  assert.ok(recorder.provider.docsUrl)
-  assert.equal(typeof recorder.provider.installation?.inspect, 'function')
+  assert.deepEqual(
+    [rec.provider?.id, rec.provider?.label, rec.provider?.catalogRefresh],
+    ['agy', 'Antigravity (ACP)', 'on_demand'],
+  )
+  assert.ok(rec.provider?.docsUrl)
+  assert.equal(typeof rec.provider?.installation?.inspect, 'function')
 })
 
 test('PACKAGE_VERSION matches package.json and server imports respect Paseo runtime boundaries', () => {

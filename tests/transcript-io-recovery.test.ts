@@ -1,85 +1,64 @@
 import assert from 'node:assert/strict'
-import { test, type TestContext } from 'node:test'
 import {
-  mkdtemp,
-  mkdir,
-  writeFile,
   appendFile,
+  mkdir,
   open,
-  rm,
+  writeFile,
   type FileHandle,
 } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { TranscriptReader, StepDedupe } from '../server/brain-io.ts'
+import { test, type TestContext } from 'node:test'
+import { StepDedupe, TranscriptReader } from '../server/brain-store.ts'
 import { ModelUsageObserver } from '../server/brain.ts'
-import { checkpointRow } from './brain-fixtures.ts'
+import { checkpointRow as cp, plannerStep } from './brain-fixtures.ts'
+import { deq, eq, tmpDir } from './helpers.ts'
 
 const id = '11111111-1111-4111-8111-111111111111'
-const checkpoint = (step_index: number) => checkpointRow(step_index)
-const planner = (step_index: number, content: string) => ({
-  step_index,
-  type: 'PLANNER_RESPONSE',
-  status: 'DONE',
-  input_tokens: 70,
-  output_tokens: 3,
-  content,
-})
-const line = (row: object) => Buffer.from(JSON.stringify(row) + '\n')
+const plan = (step: number, content: string) =>
+  plannerStep(step, { content, inputTokens: 70, outputTokens: 3 })
+const line = (row: object) => Buffer.from(`${JSON.stringify(row)}\n`)
 
 async function fixture(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'agy-reader-io-'))
+  const root = await tmpDir(t, 'agy-reader-io-')
   const dir = join(root, id, '.system_generated/logs')
   await mkdir(dir, { recursive: true })
   const path = join(dir, 'transcript_full.jsonl')
   await writeFile(path, '')
-  t.after(() => rm(root, { recursive: true, force: true }))
   return { root, path }
 }
 
-function createFaultyOpen() {
+function faultyOpen() {
   let failReadAt: number | undefined
   let readFailed = false
   let failCloseAt: number | undefined
   let closeFailed = false
-
   const openFile = (async (
     ...args: Parameters<typeof open>
   ): Promise<FileHandle> => {
-    const handle = await open(...args)
+    const h = await open(...args)
     let armedClose = false
-    const wrapped = {
-      stat: () => handle.stat(),
-      read: async (
-        buffer: Buffer,
-        offset: number,
-        length: number,
-        position: number,
-      ) => {
-        // Exclude the small identity/probe reads; interrupt an actual payload chunk.
+    return {
+      stat: () => h.stat(),
+      read: async (buf: Buffer, off: number, len: number, pos: number) => {
+        // Exclude small identity/probe reads; interrupt an actual payload chunk.
         if (
           failReadAt !== undefined &&
           !readFailed &&
-          position === failReadAt &&
-          length > 4096
+          pos === failReadAt &&
+          len > 4096
         ) {
           readFailed = true
           throw Object.assign(new Error('controlled payload EBUSY'), {
             code: 'EBUSY',
           })
         }
-        const result = await handle.read(buffer, offset, length, position)
-        if (
-          failCloseAt !== undefined &&
-          !closeFailed &&
-          position === failCloseAt
-        ) {
+        const res = await h.read(buf, off, len, pos)
+        if (failCloseAt !== undefined && !closeFailed && pos === failCloseAt)
           armedClose = true
-        }
-        return result
+        return res
       },
       close: async () => {
-        await handle.close()
+        await h.close()
         if (armedClose) {
           armedClose = false
           closeFailed = true
@@ -88,164 +67,129 @@ function createFaultyOpen() {
           })
         }
       },
-    }
-    return wrapped as unknown as FileHandle
+    } as unknown as FileHandle
   }) as typeof open
-
   return {
     openFile,
-    failReadOnceAt(position: number) {
-      failReadAt = position
-      readFailed = false
-      return () => readFailed
-    },
-    failCloseAfterReadAt(position: number) {
-      failCloseAt = position
-      closeFailed = false
-      return () => closeFailed
-    },
+    failReadOnceAt: (pos: number) => (
+      (failReadAt = pos),
+      (readFailed = false),
+      () => readFailed
+    ),
+    failCloseAfterReadAt: (pos: number) => (
+      (failCloseAt = pos),
+      (closeFailed = false),
+      () => closeFailed
+    ),
   }
 }
 
-async function assertReaderRecoveryAt(t: TestContext, position: number) {
+async function assertRecoveryAt(t: TestContext, pos: number) {
   const f = await fixture(t)
   await writeFile(
     f.path,
-    Buffer.concat([line(checkpoint(1)), line(planner(2, 'x'.repeat(1400000)))]),
+    Buffer.concat([line(cp(1)), line(plan(2, 'x'.repeat(1_400_000)))]),
   )
-  const fault = createFaultyOpen()
+  const fault = faultyOpen()
   const reader = new TranscriptReader(fault.openFile)
-  const failed = fault.failReadOnceAt(position)
+  const failed = fault.failReadOnceAt(pos)
   const usage = new ModelUsageObserver(-1, () => {})
   const dedupe = new StepDedupe()
   await assert.rejects(reader.read(f.root, id), /controlled payload EBUSY/)
-  assert.equal(failed(), true)
+  eq(failed(), true)
   const res = await reader.read(f.root, id)
   usage.observe(res)
-  assert.equal(usage.latest?.inputTokens, 70)
-  assert.equal(
+  eq(usage.latest?.inputTokens, 70)
+  eq(
     res.rows.filter((r) => r.type === 'CHECKPOINT' && dedupe.fresh(r)).length,
     1,
   )
-  const empty = await reader.read(f.root, id)
-  assert.equal(empty.rows.length, 0)
+  eq((await reader.read(f.root, id)).rows.length, 0)
 }
 
-test('reader recovery delivers an unreturned prefix exactly once after I/O at 0', (t) =>
-  assertReaderRecoveryAt(t, 0))
-
-test('reader recovery delivers an unreturned prefix exactly once after I/O at 1048576', (t) =>
-  assertReaderRecoveryAt(t, 1024 * 1024))
-
-test('append I/O rollback retains an already-delivered prefix and torn UTF-8 remainder', async (t) => {
-  const f = await fixture(t)
-  const fault = createFaultyOpen()
-  const reader = new TranscriptReader(fault.openFile)
-  const content = '界'.repeat(500000)
-  const row = line(planner(2, content))
-  const cut = row.indexOf(Buffer.from('界')) + 1
-  const initial = Buffer.concat([line(checkpoint(1)), row.subarray(0, cut)])
-  await writeFile(f.path, initial)
-  const first = await reader.read(f.root, id)
-  assert.deepEqual(first.rows, [checkpoint(1)])
-  assert.equal(first.snapshotStepIndices, undefined)
-  await appendFile(
-    f.path,
-    Buffer.concat([row.subarray(cut), line(checkpoint(3))]),
-  )
-  const committed = line(checkpoint(1)).length
-  const failed = fault.failReadOnceAt(committed + 1024 * 1024)
-  await assert.rejects(reader.read(f.root, id), /controlled payload EBUSY/)
-  assert.equal(failed(), true)
-  const recovered = await reader.read(f.root, id)
-  assert.equal(
-    recovered.reset,
-    false,
-    'rollback restores the prior valid cursor, not an unrelated generation',
-  )
-  assert.deepEqual(recovered.rows, [planner(2, content), checkpoint(3)])
-  assert.deepEqual(recovered.snapshotStepIndices, new Set([1, 2, 3]))
-  assert.deepEqual((await reader.read(f.root, id)).rows, [])
+test('reader recovery delivers an unreturned prefix once after I/O at 0 and 1048576', async (t) => {
+  await assertRecoveryAt(t, 0)
+  await assertRecoveryAt(t, 1024 * 1024)
 })
 
-test('rewrite I/O rollback cannot prune old identities before the replacement UTF-8 tail completes', async (t) => {
+test('append I/O rollback retains already-delivered prefix and torn UTF-8 remainder', async (t) => {
   const f = await fixture(t)
-  const fault = createFaultyOpen()
+  const fault = faultyOpen()
+  const reader = new TranscriptReader(fault.openFile)
+  const content = '界'.repeat(500_000)
+  const row = line(plan(2, content))
+  const cut = row.indexOf(Buffer.from('界')) + 1
+  await writeFile(f.path, Buffer.concat([line(cp(1)), row.subarray(0, cut)]))
+  const first = await reader.read(f.root, id)
+  deq(first.rows, [cp(1)])
+  eq(first.snapshotStepIndices, undefined)
+  await appendFile(f.path, Buffer.concat([row.subarray(cut), line(cp(3))]))
+  const failed = fault.failReadOnceAt(line(cp(1)).length + 1024 * 1024)
+  await assert.rejects(reader.read(f.root, id), /controlled payload EBUSY/)
+  eq(failed(), true)
+  const rec = await reader.read(f.root, id)
+  eq(rec.reset, false)
+  deq(rec.rows, [plan(2, content), cp(3)])
+  deq(rec.snapshotStepIndices, new Set([1, 2, 3]))
+  deq((await reader.read(f.root, id)).rows, [])
+})
+
+test('rewrite I/O rollback cannot prune old identities before replacement UTF-8 tail completes', async (t) => {
+  const f = await fixture(t)
+  const fault = faultyOpen()
   const reader = new TranscriptReader(fault.openFile)
   const dedupe = new StepDedupe()
-  await writeFile(
-    f.path,
-    Buffer.concat([line(checkpoint(1)), line(checkpoint(8))]),
-  )
+  await writeFile(f.path, Buffer.concat([line(cp(1)), line(cp(8))]))
   const old = await reader.read(f.root, id)
-  assert.deepEqual(old.snapshotStepIndices, new Set([1, 8]))
-  assert.deepEqual(
-    old.rows.map((row) => dedupe.fresh(row)),
+  deq(old.snapshotStepIndices, new Set([1, 8]))
+  deq(
+    old.rows.map((r) => dedupe.fresh(r)),
     [true, true],
   )
-  const tail = line(planner(9, '界'))
+  const tail = line(plan(9, '界'))
   const cut = tail.indexOf(Buffer.from('界')) + 1
-  const replacement = [
-    checkpoint(1),
-    planner(2, 'x'.repeat(1400000)),
-    checkpoint(3),
-  ]
+  const repl = [cp(1), plan(2, 'x'.repeat(1_400_000)), cp(3)]
   await writeFile(
     f.path,
-    Buffer.concat([...replacement.map(line), tail.subarray(0, cut)]),
+    Buffer.concat([...repl.map(line), tail.subarray(0, cut)]),
   )
   const failed = fault.failReadOnceAt(1024 * 1024)
   await assert.rejects(reader.read(f.root, id), /controlled payload EBUSY/)
-  assert.equal(failed(), true)
-  assert.equal(dedupe.fresh(checkpoint(8)), false)
-  const recovered = await reader.read(f.root, id)
-  assert.equal(recovered.reset, true)
-  assert.deepEqual(recovered.rows, replacement)
-  assert.equal(recovered.snapshotStepIndices, undefined)
-  assert.equal(dedupe.fresh(checkpoint(1)), false)
-  assert.equal(dedupe.fresh(checkpoint(3)), true)
-  assert.equal(
-    dedupe.fresh(checkpoint(8)),
-    false,
-    'a successful partial read still has no deletion authority',
-  )
+  eq(failed(), true)
+  eq(dedupe.fresh(cp(8)), false)
+  const rec = await reader.read(f.root, id)
+  eq(rec.reset, true)
+  deq(rec.rows, repl)
+  eq(rec.snapshotStepIndices, undefined)
+  eq(dedupe.fresh(cp(1)), false)
+  eq(dedupe.fresh(cp(3)), true)
+  eq(dedupe.fresh(cp(8)), false)
   await appendFile(f.path, tail.subarray(cut))
   const complete = await reader.read(f.root, id)
-  assert.equal(complete.reset, false)
-  assert.deepEqual(complete.rows, [planner(9, '界')])
-  assert.deepEqual(complete.snapshotStepIndices, new Set([1, 2, 3, 9]))
+  eq(complete.reset, false)
+  deq(complete.rows, [plan(9, '界')])
+  deq(complete.snapshotStepIndices, new Set([1, 2, 3, 9]))
   dedupe.prune(complete.snapshotStepIndices!)
-  assert.equal(dedupe.fresh(checkpoint(8)), true)
-  assert.equal(dedupe.fresh(checkpoint(3)), false)
+  eq(dedupe.fresh(cp(8)), true)
+  eq(dedupe.fresh(cp(3)), false)
 })
 
 test('close failure rolls back snapshot candidates without retaining undelivered indices', async (t) => {
   const f = await fixture(t)
-  const fault = createFaultyOpen()
+  const fault = faultyOpen()
   const reader = new TranscriptReader(fault.openFile)
-  const row = line(planner(2, '界'))
+  const row = line(plan(2, '界'))
   const cut = row.indexOf(Buffer.from('界')) + 1
-  const initial = Buffer.concat([line(checkpoint(1)), row.subarray(0, cut)])
-  await writeFile(f.path, initial)
-  assert.deepEqual((await reader.read(f.root, id)).rows, [checkpoint(1)])
-  await appendFile(
-    f.path,
-    Buffer.concat([row.subarray(cut), line(checkpoint(3))]),
-  )
-  const failed = fault.failCloseAfterReadAt(line(checkpoint(1)).length)
+  const init = Buffer.concat([line(cp(1)), row.subarray(0, cut)])
+  await writeFile(f.path, init)
+  deq((await reader.read(f.root, id)).rows, [cp(1)])
+  await appendFile(f.path, Buffer.concat([row.subarray(cut), line(cp(3))]))
+  const failed = fault.failCloseAfterReadAt(line(cp(1)).length)
   await assert.rejects(reader.read(f.root, id), /controlled close EIO/)
-  assert.equal(failed(), true)
-  // Replace only the uncommitted suffix; the previously delivered cursor/probes remain valid.
-  await writeFile(
-    f.path,
-    Buffer.concat([initial, row.subarray(cut), line(checkpoint(4))]),
-  )
-  const recovered = await reader.read(f.root, id)
-  assert.equal(recovered.reset, false)
-  assert.deepEqual(recovered.rows, [planner(2, '界'), checkpoint(4)])
-  assert.deepEqual(
-    recovered.snapshotStepIndices,
-    new Set([1, 2, 4]),
-    'failed candidate step 3 cannot authorize pruning',
-  )
+  eq(failed(), true)
+  await writeFile(f.path, Buffer.concat([init, row.subarray(cut), line(cp(4))]))
+  const rec = await reader.read(f.root, id)
+  eq(rec.reset, false)
+  deq(rec.rows, [plan(2, '界'), cp(4)])
+  deq(rec.snapshotStepIndices, new Set([1, 2, 4]))
 })

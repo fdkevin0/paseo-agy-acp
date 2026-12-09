@@ -1,8 +1,7 @@
 import type { ToolCall } from '@agentclientprotocol/sdk/unstable'
 import type { ProviderTimelineItem } from '@getpaseo/plugin/server/provider'
-import { sameJson, type InboxState, type SubagentRecord } from './brain-io.ts'
-import { BrainTranscriptProjector } from './brain-projector.ts'
-import { record } from './common.ts'
+import type { InboxState, Row, SubagentRecord } from './brain-store.ts'
+import { BrainNode, bindAcpTools } from './brain.ts'
 import { mergeSubagentChildId, toolDetail } from './mapping.ts'
 
 export interface HistoryEntry {
@@ -23,28 +22,10 @@ const normUser = (t: string) => {
 const UNLOCATED =
   'History contains a context compaction whose exact position is unknown.'
 
-export function alignReplayTools(
-  rows: readonly Record<string, unknown>[],
-  acpIds: readonly string[],
-) {
-  let slots = 0
-  let first: number | undefined
-  for (const raw of rows) {
-    const r = record(raw)
-    const s = Number(r.step_index)
-    if (first === undefined && Number.isInteger(s)) first = s
-    if (r.type === 'PLANNER_RESPONSE' && Array.isArray(r.tool_calls))
-      slots += r.tool_calls.length
-  }
-  if (!slots || !acpIds.length || slots === acpIds.length) return [...acpIds]
-  if (slots < acpIds.length && (first ?? 0) > 0) return acpIds.slice(-slots)
-  return Array.from({ length: slots }, (_, i) => acpIds[i])
-}
-
 export function mergeCompactionHistory(acp: Entries, brain: Entries) {
-  const idCnt = new Map<string, number>()
-  const callCnt = new Map<string, number>()
-  const acpTools = new Map<string, [ToolItem, number, boolean?]>()
+  const idCnt = new Map<string, number>(),
+    callCnt = new Map<string, number>(),
+    acpTools = new Map<string, [ToolItem, number, boolean?]>()
   acp.forEach(({ item, resultProvided }, i) => {
     if ('id' in item) idCnt.set(item.id, (idCnt.get(item.id) ?? 0) + 1)
     if (item.type !== 'tool_call') return
@@ -55,9 +36,11 @@ export function mergeCompactionHistory(acp: Entries, brain: Entries) {
     const it = e.item
     if (it.type === 'tool_call') {
       const m = (callCnt.get(it.callId) ?? 0) > 1
-      const no =
-        !e.verified || (e.anchor === false && (!m || it.status !== 'running'))
-      if (b && no) return
+      if (
+        b &&
+        (!e.verified || (e.anchor === false && (!m || it.status !== 'running')))
+      )
+        return
       return `t\0${it.callId}${m ? `\0${it.status === 'running' ? 'r' : 't'}` : ''}`
     }
     if (!('text' in it) || (!b && (idCnt.get(it.id) ?? 0) > 1)) return
@@ -73,17 +56,17 @@ export function mergeCompactionHistory(acp: Entries, brain: Entries) {
     return m
   }
   const match = (a0: number, a1: number, b0: number, b1: number) => {
-    const aPos = uniq(acp, a0, a1)
-    const bPos = uniq(brain, b0, b1, true)
-    const out: [number, number, boolean][] = []
+    const aPos = uniq(acp, a0, a1),
+      bPos = uniq(brain, b0, b1, true),
+      out: [number, number, boolean][] = []
     for (let i = b0; i < b1; i++) {
-      const k = key(brain[i], true)
-      const p = k ? aPos.get(k) : undefined
+      const k = key(brain[i], true),
+        p = k ? aPos.get(k) : undefined
       if (p != null && bPos.get(k!) === i)
         out.push([i, p, brain[i].item.type === 'tool_call'])
     }
-    const ok = (l: typeof out) => l.every((a, i) => !i || l[i - 1][1] < a[1])
-    const tools = out.filter((a) => a[2])
+    const ok = (l: typeof out) => l.every((a, i) => !i || l[i - 1][1] < a[1]),
+      tools = out.filter((a) => a[2])
     return ok(out)
       ? ([out, false] as const)
       : ([ok(tools) ? tools : [], true] as const)
@@ -99,17 +82,17 @@ export function mergeCompactionHistory(acp: Entries, brain: Entries) {
             : []
         return [...gap, a]
       })
-  const slots = new Map<number, HistoryEntry[]>()
-  const trail: HistoryEntry[] = []
-  const seenCp = new Set<string>()
+  const slots = new Map<number, HistoryEntry[]>(),
+    trail: HistoryEntry[] = [],
+    seenCp = new Set<string>()
   const ins = (i: number, e: HistoryEntry) =>
     slots.set(i, [...(slots.get(i) ?? []), e])
   let cur = 0
   brain.forEach((entry, idx) => {
     while (cur < anchors.length && anchors[cur][0] < idx) cur++
-    const l = cur > 0 ? anchors[cur - 1][1] + 1 : 0
-    const r = cur < anchors.length ? anchors[cur][1] : acp.length
-    const it = entry.item
+    const l = cur > 0 ? anchors[cur - 1][1] + 1 : 0,
+      r = cur < anchors.length ? anchors[cur][1] : acp.length,
+      it = entry.item
     if (it.type === 'compaction') {
       if (seenCp.has(it.id)) return
       seenCp.add(it.id)
@@ -144,44 +127,29 @@ export function mergeCompactionHistory(acp: Entries, brain: Entries) {
 export function projectReplayHistory(p: {
   mcpServerNames?: readonly string[]
   sessionId: string
-  rows: readonly Record<string, unknown>[]
+  rows: readonly Row[]
   inbox: InboxState
   subagents: readonly SubagentRecord[]
   acpHistory: Entries
   acpToolCallIds: readonly string[]
   acpToolSnapshots: ReadonlyMap<string, Readonly<ToolCall>>
-  acpResultProvided: (callId: string) => boolean
 }) {
   const { rows, inbox: ib, subagents: subs, acpToolSnapshots: snaps } = p
-  const proj = new BrainTranscriptProjector(
-    p.sessionId,
-    undefined,
-    false,
-    p.mcpServerNames,
-  )
+  const node = new BrainNode(p.sessionId, p.sessionId, {
+    allowInitialSpawnPrompt: false,
+    mcpServerNames: p.mcpServerNames,
+  })
   const claimed = new Set(ib.stepCallIds.values())
   for (const s of subs) if (s.spawnCallId) claimed.add(s.spawnCallId)
-  const aligned = alignReplayTools(rows, p.acpToolCallIds).map((id) =>
-    id && claimed.has(id) ? undefined : id,
-  )
-  const ver = new Set<string>()
-  let slot = 0
-  for (const raw of rows) {
-    const r = record(raw)
-    if (r.type !== 'PLANNER_RESPONSE' || !Array.isArray(r.tool_calls)) continue
-    r.tool_calls.forEach((v, idx) => {
-      const t = record(v)
-      const id = aligned[slot++]
-      const sn = id ? snaps.get(id) : undefined
-      const nat =
-        (typeof t.id === 'string' && !!t.id) ||
-        ib.stepCallIds.has(Number(r.step_index) + idx + 1)
-      if (id && !nat && sn?.rawInput != null && sameJson(t.args, sn.rawInput))
-        ver.add(id)
-    })
-  }
-  proj.syncMetadata(ib, subs)
-  proj.bindToolCallIds(aligned, ver)
+  const hasRes = new Map<string, boolean>()
+  for (const { item, resultProvided } of p.acpHistory)
+    if (item.type === 'tool_call') hasRes.set(item.callId, !!resultProvided)
+  node.syncMetadata(ib, subs)
+  bindAcpTools(node, rows, p.acpToolCallIds, (id) => snaps.get(id), {
+    replay: true,
+    claimed,
+    stepCallIds: ib.stepCallIds,
+  })
   const brain: HistoryEntry[] = []
   let lastKnownStepIndex = -1
   for (const row of rows) {
@@ -190,26 +158,26 @@ export function projectReplayHistory(p: {
       lastKnownStepIndex = step
     const ts =
       typeof row.created_at === 'string' ? { timestamp: row.created_at } : {}
-    const projected = proj.project(row)
-    if (proj.lastBackgroundAnchor)
-      brain.push({ ...proj.lastBackgroundAnchor, anchor: true, ...ts })
-    const isRes = row.type === 'GENERIC' || row.type === 'SYSTEM_MESSAGE'
-    const noA = row.type === 'PLANNER_RESPONSE' || row.type === 'SYSTEM_MESSAGE'
+    const projected = node.project(row)
+    if (node.lastBackgroundAnchor)
+      brain.push({ ...node.lastBackgroundAnchor, anchor: true, ...ts })
+    const isRes = row.type === 'GENERIC' || row.type === 'SYSTEM_MESSAGE',
+      noA = row.type === 'PLANNER_RESPONSE' || row.type === 'SYSTEM_MESSAGE'
     for (let item of projected) {
-      let ok = false
-      let anchor = true
+      let ok = false,
+        anchor = true
       if (item.type === 'tool_call') {
-        ok = proj.isVerifiedItem(item)
+        ok = node.isVerifiedItem(item)
         anchor = !noA
         if (
           ok &&
           item.status !== 'running' &&
           isRes &&
-          !p.acpResultProvided(item.callId)
+          !hasRes.get(item.callId)
         ) {
           const sn = snaps.get(item.callId)
           if (sn?.rawInput != null) {
-            const d = toolDetail({ ...sn, rawOutput: proj.toolRawOutput(item) })
+            const d = toolDetail({ ...sn, rawOutput: node.toolRawOutput(item) })
             item = { ...item, detail: mergeSubagentChildId(d, item.detail) }
           }
         }

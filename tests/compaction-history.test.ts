@@ -1,1931 +1,728 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { test } from 'node:test'
+import { test, type TestContext as TCtx } from 'node:test'
 import {
-  ProviderEventSchema,
-  type ProviderEvent,
-  type ProviderTimelineItem,
+  ProviderEventSchema as EvSchema,
+  type ProviderEvent as PEv,
+  type ProviderTimelineItem as PItem,
 } from '@getpaseo/plugin/server/provider'
 import type { SessionNotification } from '@agentclientprotocol/sdk/unstable'
-import { BrainTranscriptProjector } from '../server/brain-projector.ts'
-import { alignReplayTools, mergeCompactionHistory } from '../server/history.ts'
-import { Timeline } from '../server/mapping.ts'
-import { SessionManager } from '../server/session.ts'
-import { AgyUsageSource } from '../server/usage.ts'
-import { checkpointRow } from './brain-fixtures.ts'
-import { isolatedEnv, toolCalls as allToolCalls } from './helpers.ts'
+import { BrainNode, bindAcpTools } from '../server/brain.ts'
+import { mergeCompactionHistory as merge } from '../server/history.ts'
+import {
+  checkpointStep as cpS,
+  genericStep as gen,
+  plannerStep as pln,
+  systemStep as sys,
+  userStep as usr,
+  writeInbox as wrIb,
+  writeSubagent as wrSub,
+  writeTranscript as wr,
+  type Row,
+} from './brain-fixtures.ts'
+import {
+  createSessionHarness as mkH,
+  deq,
+  eq,
+  eventsOf,
+  toolCalls as allT,
+} from './helpers.ts'
 
-type SessionUpdate = SessionNotification['update']
-type ToolCallItem = Extract<ProviderTimelineItem, { type: 'tool_call' }>
-
-const native = '11111111-1111-4111-8111-111111111111'
-const child = '22222222-2222-4222-8222-222222222222'
-const response = (step_index: number, content: string) => ({
-  step_index,
-  type: 'PLANNER_RESPONSE',
-  status: 'DONE',
-  content,
-})
-const checkpoint = (step_index: number) =>
-  checkpointRow(step_index, { created_at: '2026-01-01T00:00:01Z' })
-const text = (value: string) => ({
-  sessionUpdate: 'agent_message_chunk',
-  content: { type: 'text', text: value },
-})
-const read = {
-  sessionUpdate: 'tool_call',
-  toolCallId: 'read-example',
-  title: 'read_file',
-  status: 'completed',
-  rawInput: { Path: '/example' },
-  rawOutput: 'read',
+type Upd = SessionNotification['update']
+type TC = Extract<Upd, { sessionUpdate: 'tool_call' }>
+type TI = Extract<PItem, { type: 'tool_call' }>
+type Spec = { id?: string; name: string; args?: unknown }
+type Rec = Record<string, unknown>
+type Meta = readonly { stepIndex: number; callId: string }[]
+type RpO = { history?: 'replay' | 'skip'; child?: readonly Row[]; meta?: Meta }
+type RdO = {
+  fp?: string
+  off?: number
+  err?: string
+  st?: 'completed' | 'failed'
 }
-const brainRead = [
-  {
-    step_index: 3,
-    type: 'PLANNER_RESPONSE',
-    status: 'DONE',
-    tool_calls: [
-      { id: 'read-example', name: 'read_file', args: { Path: '/example' } },
-    ],
-  },
-  { step_index: 4, type: 'GENERIC', status: 'DONE', content: 'read' },
-]
-const rows = [
-  response(1, 'BEFORE'),
-  checkpoint(2),
-  ...brainRead,
-  response(5, 'AFTER'),
-]
-// Synthetic SDK wire fixtures; no private conversation or guessed native fields.
-async function replay(
-  rows: object[],
-  updates: object[],
-  history: 'replay' | 'skip' = 'replay',
-  childRows?: object[],
-  metadata: readonly { stepIndex: number; callId: string }[] = [],
-) {
-  const home = await mkdtemp(join(tmpdir(), 'agy-compaction-history-'))
-  const root = join(home, '.gemini/antigravity-cli/brain')
-  async function put(id: string, rows: object[]) {
-    const dir = join(root, id, '.system_generated/logs')
-    await mkdir(dir, { recursive: true })
-    await writeFile(
-      join(dir, 'transcript_full.jsonl'),
-      rows.map((row) => JSON.stringify(row) + '\n').join(''),
-    )
-  }
-  await put(native, rows)
-  await writeFile(join(home, 'history-updates.json'), JSON.stringify(updates))
-  if (childRows) {
-    await put(child, childRows)
-    const dir = join(root, native, '.system_generated/subagents')
-    await mkdir(dir, { recursive: true })
-    await writeFile(
-      join(dir, `${child}.json`),
-      JSON.stringify({
-        conversationId: child,
-        state: 'SUBAGENT_STATE_ALIVE',
-        spawnStepIndex: 4,
-      }),
-    )
-  }
-  if (metadata.length) {
-    const dir = join(root, native, '.system_generated/messages')
-    await mkdir(dir, { recursive: true })
-    const read: Record<string, boolean> = {}
-    for (const [index, entry] of metadata.entries()) {
-      const id = `metadata-${index}`
-      read[id] = true
-      await writeFile(
-        join(dir, `${id}.json`),
-        JSON.stringify({
-          id,
-          sender: 'user',
-          recipient: native,
-          content: 'fixture',
-          sourceMetadata: {
-            tool: {
-              conversationId: native,
-              stepIndex: entry.stepIndex,
-              toolCall: {
-                id: entry.callId,
-                name: 'read_file',
-                argumentsJson: '{}',
-              },
-            },
-          },
-        }),
-      )
-    }
-    await writeFile(join(dir, 'read.json'), JSON.stringify(read))
-  }
-  const env = isolatedEnv(home)
-  const events: ProviderEvent[] = []
-  const manager = new SessionManager({
-    launch: {
-      command: process.execPath,
-      args: [
-        fileURLToPath(new URL('./compaction-history-acp.ts', import.meta.url)),
-      ],
-      env,
-    },
-    usage: new AgyUsageSource({ env }),
-    capabilities: ['session.subsession'],
-    emit: (event) => events.push(structuredClone(event)),
+
+const NATIVE = '11111111-1111-4111-8111-111111111111'
+const CHILD = '22222222-2222-4222-8222-222222222222'
+const CP_TS = '2026-01-01T00:00:01Z'
+const RID = 'read-example'
+const EX = '/example'
+const BR = 'Brain recovered'
+const cp = (s: number, ex: Row = {}) => cpS(s, { created_at: CP_TS, ...ex })
+const ch = (
+  k: 'agent_message' | 'user_message' | 'agent_thought',
+  text: string,
+) => ({ sessionUpdate: `${k}_chunk`, content: { type: 'text', text } }) as Upd
+const txt = (t: string) => ch('agent_message', t)
+const uCh = (t: string) => ch('user_message', t)
+const thCh = (t: string) => ch('agent_thought', t)
+const tc = (toolCallId: string, title: string, ex: Rec = {}): TC =>
+  ({
+    sessionUpdate: 'tool_call',
+    toolCallId,
+    title,
+    status: 'completed',
+    ...ex,
+  }) as TC
+const tcu = (toolCallId: string, ex: Rec): Upd =>
+  ({ sessionUpdate: 'tool_call_update', toolCallId, ...ex }) as Upd
+const rd = (id: string, Path: string, out?: unknown, ex: Rec = {}) =>
+  tc(id, 'read_file', {
+    rawInput: { Path },
+    ...(out !== undefined && { rawOutput: out }),
+    ...ex,
   })
-  try {
-    await manager.handle({
-      type: 'session.open',
-      requestId: 'open',
-      sessionId: 's',
-      history,
-      persistence: { version: 1, data: { sessionId: native } },
-      config: {
-        cwd: home,
-        env: {},
-        mcpServers: {},
-        settings: {},
-        persist: true,
-      },
-    })
-    return events
-  } finally {
-    await manager.close()
-    await rm(home, { recursive: true, force: true })
-  }
-}
-const timeline = (events: ProviderEvent[]) =>
-  events.flatMap((event) =>
-    event.type === 'timeline.item' && event.sessionId === 's' ? [event] : [],
-  )
-const labels = (events: ProviderEvent[]) =>
-  timeline(events).map(({ item }) =>
-    item.type === 'assistant_message' ? item.text : item.type,
-  )
-const toolCalls = (events: ProviderEvent[]): ToolCallItem[] =>
-  allToolCalls(timeline(events))
-const terminalTurnStates = (events: ProviderEvent[]) =>
-  events
-    .filter(
-      (event): event is Extract<ProviderEvent, { type: 'session.turn' }> =>
-        event.type === 'session.turn' && event.state !== 'started',
-    )
-    .map((event) => event.state)
-
-function withBrainTool(
+const readCall = rd(RID, EX, 'read')
+const wrap = (...m: Upd[]) => [txt('BEFORE'), ...m, txt('AFTER')]
+const pC = (s: number, toolCalls: readonly Spec[], ex?: Row) =>
+  pln(s, { toolCalls, ...ex })
+const p1 = (s: number, name: string, args: unknown, ex?: Row) =>
+  pC(s, [{ name, args }], ex)
+const p1i = (
+  s: number,
+  id: string,
   name: string,
   args: unknown,
-  genericContent?: unknown,
-  replaceGeneric = false,
-) {
-  return rows.map((row) => {
-    if (row.type === 'PLANNER_RESPONSE' && 'tool_calls' in row) {
-      return {
-        ...row,
-        tool_calls: [{ id: read.toolCallId, name, args }],
-      }
-    }
-    if (replaceGeneric && row.type === 'GENERIC') {
-      return { ...row, content: genericContent }
-    }
-    return row
-  })
-}
-
-async function assertFallbackReplay(
-  historyRows: readonly object[],
-  updates: readonly object[],
-  expectedTexts: readonly string[],
-) {
-  const events = await replay([...historyRows], [...updates])
-  const items = timeline(events).map(({ item }) => item)
-  assert.equal(items.filter((item) => item.type === 'compaction').length, 0)
-  assert.equal(items.filter((item) => item.type === 'notification').length, 1)
-  assert.deepEqual(
-    items
-      .filter((item) => item.type === 'assistant_message')
-      .map((item) => item.text),
-    expectedTexts,
-  )
-}
-
-test('SDK load places compaction between its exact history anchors and preserves ACP tool data', async () => {
-  const events = await replay(rows, [text('BEFORE'), read, text('AFTER')])
-  const order = labels(events)
-  assert.ok(order.indexOf('BEFORE') < order.indexOf('compaction'))
-  assert.ok(order.indexOf('compaction') < order.indexOf('tool_call'))
-  assert.ok(order.indexOf('tool_call') < order.indexOf('AFTER'))
-  const compact = timeline(events).find(
-    ({ item }) => item.type === 'compaction',
-  )!
-  assert.equal(compact.timestamp, '2026-01-01T00:00:01Z')
-  assert.equal(compact.item.id, 's:step:2:compaction')
-  const tool = timeline(events).find(
-    ({ item }) => item.type === 'tool_call',
-  )!.item
-  assert.ok(tool.type === 'tool_call')
-  assert.equal(tool.callId, 'read-example')
-  assert.equal(tool.detail.type, 'read')
-  assert.deepEqual(
-    await replay(rows, [text('BEFORE'), read, text('AFTER')], 'skip').then(
-      timeline,
-    ),
-    [],
-  )
+  content?: string,
+) => pC(s, [{ id, name, args }], content ? { content } : undefined)
+const pR = (s: number, id?: string, Path = '/brain') =>
+  pC(s, [{ ...(id ? { id } : {}), name: 'read_file', args: { Path } }])
+const sysM = (s: number, b: string): Row => ({
+  step_index: s,
+  type: 'SYSTEM_MESSAGE',
+  status: 'DONE',
+  content: `<SYSTEM_MESSAGE>\n${b}\n</SYSTEM_MESSAGE>`,
 })
-
-test('ACP-only content blocks one gap, not other provable checkpoints, and nothing is dropped', async () => {
-  const extra = {
-    sessionUpdate: 'agent_thought_chunk',
-    content: { type: 'text', text: 'ACP-only reasoning' },
-  }
-  const events = await replay(
-    [...rows, checkpoint(6)],
-    [text('BEFORE'), extra, read, text('AFTER')],
+const uReq = (s: number, b: string, ex?: Row) =>
+  usr(
+    s,
+    `<USER_REQUEST>\n${b}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nt\n</ADDITIONAL_METADATA>`,
+    {
+      status: 'DONE',
+      ...ex,
+    },
   )
-  const items = timeline(events).map(({ item }) => item)
-  assert.deepEqual(
-    items
-      .filter((item) => item.type === 'assistant_message')
-      .map((item) => item.text),
+const bgRun = (s: number, id: string, st: 'RUNNING' | 'WAITING' = 'RUNNING') =>
+  gen(s, `Tool is running as a background task with task id: ${id}`, st)
+const bgFin = (s: number, id: string) =>
+  sys(s, id, `Task id "${id}" finished with result:\npass`)
+const bRead: Row[] = [pR(3, RID, EX), gen(4, 'read')]
+const base: Row[] = [pln(1, 'BEFORE'), cp(2), ...bRead, pln(5, 'AFTER')]
+const tl = (evs: readonly PEv[]) => eventsOf(evs, 'timeline.item', 's')
+const byT = (it: readonly PItem[], k: string) => it.filter((i) => i.type === k)
+const lbls = (evs: readonly PEv[]) =>
+  tl(evs).map(({ item: i }) =>
+    i.type === 'assistant_message' ? i.text : i.type,
+  )
+const eqL = (evs: readonly PEv[], exp: string) => eq(lbls(evs).join('|'), exp)
+const rTools = (evs: readonly PEv[]): TI[] => allT(tl(evs))
+const withB = (name: string, args: unknown, out?: unknown, repG = false) =>
+  base.map((r) =>
+    r.type === 'PLANNER_RESPONSE' && 'tool_calls' in r
+      ? { ...r, tool_calls: [{ id: RID, name, args }] }
+      : repG && r.type === 'GENERIC'
+        ? { ...r, content: out }
+        : r,
+  )
+const rRows = withB('read_file', { Path: '/brain', StartLine: 9 }, BR, true)
+
+async function rp(
+  t: TCtx,
+  rows: readonly Row[],
+  upds: readonly Upd[],
+  o: RpO = {},
+) {
+  const h = await mkH(t, {
+    prefix: 'agy-ch-',
+    capabilities: ['session.subsession'],
+    acp: {
+      loadSessionHandler: async (p, rt) => {
+        for (const u of upds) await rt.emitUpdate(u, p.sessionId)
+        rt.emitCommands(undefined, p.sessionId)
+        return { configOptions: structuredClone(rt.configOptions) }
+      },
+    },
+  })
+  await wr(h.brainRoot, NATIVE, rows)
+  if (o.child) {
+    await wr(h.brainRoot, CHILD, o.child)
+    await wrSub(h.brainRoot, NATIVE, CHILD, {
+      spawnStepIndex: 4,
+      skipInit: true,
+    })
+  }
+  for (const [i, e] of (o.meta ?? []).entries()) {
+    const tool = { conversationId: NATIVE, ...e, name: 'read_file' }
+    await wrIb(h.brainRoot, NATIVE, {
+      id: `m-${i}`,
+      sender: 'user',
+      content: 'x',
+      read: true,
+      tool,
+    })
+  }
+  const persistence = { version: 1 as const, data: { sessionId: NATIVE } }
+  await h.open({ history: o.history ?? 'replay', persistence })
+  return h.events
+}
+
+async function fb(
+  t: TCtx,
+  r: readonly Row[],
+  u: readonly Upd[],
+  txts: string[],
+) {
+  const it = tl(await rp(t, r, u)).map(({ item }) => item)
+  deq([byT(it, 'compaction').length, byT(it, 'notification').length], [0, 1])
+  deq(
+    it.filter((i) => i.type === 'assistant_message').map((i) => i.text),
+    txts,
+  )
+}
+
+async function unvPos(t: TCtx, r: readonly Row[], meta?: Meta) {
+  const it = tl(await rp(t, r, [rd('b', '/acp', 'ACP')], { meta })).map(
+    (e) => e.item,
+  )
+  const tool = it.find((i) => i.type === 'tool_call')!
+  assert.ok(tool.type === 'tool_call' && tool.detail.type === 'read')
+  deq(
+    [
+      byT(it, 'compaction').length,
+      byT(it, 'notification').length,
+      tool.detail.content,
+    ],
+    [0, 1, 'ACP'],
+  )
+}
+
+async function chkRd(t: TCtx, u: readonly Upd[], ct?: string, o: RdO = {}) {
+  const {
+    status,
+    detail: d,
+    error,
+  } = rTools(await rp(t, rRows, wrap(...u))).at(-1)!
+  assert.ok(d.type === 'read')
+  deq(
+    [status, d.content, d.filePath, d.offset, error],
+    [o.st ?? 'completed', ct, o.fp ?? '/acp', o.off ?? 7, o.err ?? null],
+  )
+}
+
+async function chkUnk(
+  t: TCtx,
+  u: readonly Upd[],
+  inp: unknown,
+  out: unknown,
+  bIn: unknown = { from: 'Brain' },
+  st: 'completed' | 'failed' = 'completed',
+  err: string | null = null,
+) {
+  const rows = withB('Vendor.custom', bIn, null, true)
+  const {
+    detail: d,
+    status,
+    error,
+  } = rTools(await rp(t, rows, wrap(...u))).at(-1)!
+  assert.ok(d.type === 'unknown')
+  deq([d.input, d.output, status, error], [inp, out, st, err])
+}
+
+async function mixed(t: TCtx, bgFirst: boolean, n: number) {
+  const fg = { name: 'read_file', args: { Path: EX } }
+  const bgs = Array.from({ length: n }, (_, i) => ({
+    name: 'run_command',
+    args: { CommandLine: `t-${i}`, WaitMsBeforeAsync: 500 },
+  }))
+  const calls = bgFirst ? [...bgs, fg] : [fg, ...bgs]
+  const upds = calls.map((c, i) => {
+    const ok = c.name === 'read_file'
+    const st = ok ? 'completed' : 'failed'
+    return tc(`c-${i}`, c.name, {
+      status: st,
+      rawInput: c.args,
+      rawOutput: ok ? 'ok' : 'Tool failed',
+    })
+  })
+  const steps = calls.flatMap((c, i) => [
+    c.name === 'read_file'
+      ? gen(4 + i * 2, 'ok')
+      : bgRun(4 + i * 2, `t-${i}`, i % 2 ? 'WAITING' : 'RUNNING'),
+    cp(5 + i * 2),
+  ])
+  const rows: Row[] = [
+    pln(0, 'BEFORE'),
+    cp(1),
+    pC(2, calls),
+    cp(3),
+    ...steps,
+    pln(4 + calls.length * 2, 'AFTER'),
+  ]
+  const evs = await rp(t, rows, wrap(...upds))
+  const mid = calls.flatMap(() => ['tool_call', 'compaction'])
+  deq(lbls(evs), ['BEFORE', 'compaction', 'compaction', ...mid, 'AFTER'])
+  const exp = calls.map((c, i) => [
+    `c-${i}`,
+    c.name === 'read_file' ? 'completed' : 'failed',
+  ])
+  deq(
+    rTools(evs).map((x) => [x.callId, x.status]),
+    exp,
+  )
+}
+
+function chkProv(
+  runVer: boolean,
+  id?: string,
+  preP?: (p: BrainNode) => void,
+  preG?: (p: BrainNode) => void,
+) {
+  const p = new BrainNode('s')
+  preP?.(p)
+  const items = p.project(pR(1, id, '/f'))
+  preG?.(p)
+  items.push(...p.project(gen(2, 'res')))
+  const ts = items.filter((i) => i.type === 'tool_call')
+  const got = ts.map((i) => [i.status, i.callId, p.isVerifiedItem(i)])
+  deq(got, [
+    ['running', ts[0].callId, runVer],
+    ['completed', 'native', true],
+  ])
+  items.push(...p.project(cp(3)))
+  const bIn = items.map((item) => ({
+    item,
+    verified: p.isVerifiedItem(item),
+    anchor: item.type !== 'tool_call' || item.status !== 'running',
+  }))
+  const m = merge([{ item: ts[1], resultProvided: true }], bIn).map(
+    (e) => e.item,
+  )
+  deq([byT(m, 'compaction').length, byT(m, 'notification').length], [1, 0])
+}
+
+function chkSup(setup?: (p: BrainNode) => void, id?: string) {
+  const p = new BrainNode('s')
+  setup?.(p)
+  const all = [...p.project(pR(1, id, '/f')), ...p.project(pR(3, 'next', '/f'))]
+  const can = all.filter(
+    (i): i is TI => i.type === 'tool_call' && i.status === 'canceled',
+  )
+  deq(
+    [can.length, can[0].callId, p.isVerifiedItem(can[0])],
+    [1, 'native', true],
+  )
+}
+
+test('exact anchors, history skip, ACP-only blocking, fallback notices, conflicts, unknown tools, and child checkpoints', async (t) => {
+  const evs = await rp(t, base, wrap(readCall))
+  const c0 = tl(evs).find(({ item }) => item.type === 'compaction')!
+  const t0 = rTools(evs)[0]
+  eqL(evs, 'BEFORE|compaction|tool_call|AFTER')
+  deq(
+    [c0.timestamp, c0.item.id, t0.callId],
+    [CP_TS, 's:step:2:compaction', RID],
+  )
+  eq(t0.detail.type, 'read')
+  deq(tl(await rp(t, base, wrap(readCall), { history: 'skip' })), [])
+
+  const blk = await rp(t, [...base, cp(6)], wrap(thCh('ACP-only'), readCall))
+  const bi = tl(blk).map(({ item }) => item)
+  deq(
+    bi.filter((i) => i.type === 'assistant_message').map((i) => i.text),
     ['BEFORE', 'AFTER'],
   )
-  assert.ok(
-    items.some(
-      (item) => item.type === 'reasoning' && item.text === 'ACP-only reasoning',
-    ),
-  )
-  assert.equal(items.filter((item) => item.type === 'tool_call').length, 1)
-  assert.deepEqual(
-    items.filter((item) => item.type === 'compaction').map((item) => item.id),
+  assert.ok(bi.some((i) => i.type === 'reasoning' && i.text === 'ACP-only'))
+  deq(
+    byT(bi, 'compaction').map((i) => i.id),
     ['s:step:6:compaction'],
   )
-  const notices = items.filter((item) => item.type === 'notification')
-  assert.equal(notices.length, 1)
-  assert.equal(notices[0].id, 's:step:2:compaction:unlocated')
-  assert.equal(notices[0].level, 'info')
-  assert.match(notices[0].message, /position is unknown/)
-  const notice = timeline(events).find(
-    ({ item }) => item.type === 'notification',
-  )!
-  assert.equal(notice.timestamp, undefined)
-  assert.ok(ProviderEventSchema.safeParse(notice).success)
-})
-
-test('duplicate full text, fragmented snapshots, partial text and missing native call IDs use explicit fallback', async () => {
-  const repeatedRows = [
-    response(1, 'Same'),
-    checkpoint(2),
-    { ...response(3, 'Same'), thinking: 'separator' },
-  ]
-  const unverifiedInputRows = [
-    response(1, 'BEFORE'),
-    checkpoint(2),
-    {
-      step_index: 3,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [{ name: 'read_file', args: { Path: '/different' } }],
-    },
-    brainRead[1],
-    response(5, 'AFTER'),
-  ]
-  await assertFallbackReplay(
-    repeatedRows,
-    [
-      text('Same'),
-      {
-        sessionUpdate: 'agent_thought_chunk',
-        content: { type: 'text', text: 'separator' },
-      },
-      text('Same'),
-    ],
-    ['Same', 'Same'],
+  const n0 = tl(blk).find(({ item }) => item.type === 'notification')!
+  assert.ok(n0.item.type === 'notification')
+  deq(
+    [n0.item.id, n0.item.level, n0.timestamp],
+    ['s:step:2:compaction:unlocated', 'info', undefined],
   )
-  await assertFallbackReplay(
-    rows,
-    [text('BE'), text('FORE'), read, text('AFTER')],
+  eq(EvSchema.safeParse(n0).success, true)
+  assert.match(n0.item.message, /position is unknown/)
+
+  const f = (u: Upd[], x: string[], r: readonly Row[] = base) => fb(t, r, u, x)
+  const dupR = [
+    pln(1, 'Same'),
+    cp(2),
+    pln(3, { content: 'Same', thinking: 'sep' }),
+  ]
+  await f([txt('Same'), thCh('sep'), txt('Same')], ['Same', 'Same'], dupR)
+  await f(
+    [txt('BE'), txt('FORE'), readCall, txt('AFTER')],
     ['BE', 'BEFORE', 'AFTER'],
   )
-  await assertFallbackReplay(
-    rows,
-    [text('BEFORE (partial)'), read, text('AFTER')],
-    ['BEFORE (partial)', 'AFTER'],
-  )
-  await assertFallbackReplay(
-    unverifiedInputRows,
-    [text('BEFORE'), read, text('AFTER')],
-    ['BEFORE', 'AFTER'],
-  )
-  await assertFallbackReplay([checkpoint(1)], [], [])
-})
-
-test('conflicting anchors do not reorder ACP content or guess a checkpoint position', async () => {
-  const conflicting = [
-    response(1, 'BEFORE'),
-    response(2, 'AFTER'),
-    checkpoint(3),
-    ...brainRead.map((row) => ({ ...row, step_index: row.step_index + 1 })),
+  const diffR = [
+    pln(1, 'BEFORE'),
+    cp(2),
+    pR(3, undefined, '/diff'),
+    bRead[1],
+    pln(5, 'AFTER'),
   ]
-  const events = await replay(conflicting, [
-    text('BEFORE'),
-    read,
-    text('AFTER'),
-  ])
-  assert.deepEqual(labels(events), [
-    'BEFORE',
-    'tool_call',
-    'AFTER',
-    'notification',
-  ])
-})
+  await f(wrap(readCall), ['BEFORE', 'AFTER'], diffR)
+  await f([], [], [cp(1)])
 
-test('reliable native call IDs outrank conflicting text anchors', async () => {
-  const a = { ...read, toolCallId: 'a' }
-  const b = { ...read, toolCallId: 'b' }
-  const tool = (step_index: number, id: string) => ({
-    step_index,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [{ id, name: 'read_file', args: { Path: '/example' } }],
-  })
-  const result = (step_index: number) => ({
-    step_index,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'read',
-  })
-  const events = await replay(
-    [
-      tool(0, 'a'),
-      result(1),
-      response(2, 'X'),
-      checkpoint(3),
-      tool(4, 'b'),
-      result(5),
-    ],
-    [text('X'), a, b],
+  const shB = bRead.map((r) => ({ ...r, step_index: Number(r.step_index) + 1 }))
+  eqL(
+    await rp(
+      t,
+      [pln(1, 'BEFORE'), pln(2, 'AFTER'), cp(3), ...shB],
+      wrap(readCall),
+    ),
+    'BEFORE|tool_call|AFTER|notification',
   )
-  assert.deepEqual(labels(events), [
-    'X',
-    'tool_call',
-    'compaction',
-    'tool_call',
+  const idR = [
+    pR(0, 'a', EX),
+    gen(1, 'read'),
+    pln(2, 'X'),
+    cp(3),
+    pR(4, 'b', EX),
+    gen(5, 'read'),
+  ]
+  const byId = await rp(t, idR, [
+    txt('X'),
+    { ...readCall, toolCallId: 'a' },
+    { ...readCall, toolCallId: 'b' },
   ])
-  const tools = timeline(events)
-    .filter(({ item }) => item.type === 'tool_call')
-    .map(({ item }) => item)
-  assert.deepEqual(
-    tools.map((item) => item.type === 'tool_call' && item.callId),
+  eqL(byId, 'X|tool_call|compaction|tool_call')
+  deq(
+    rTools(byId).map((i) => i.callId),
     ['a', 'b'],
   )
-})
 
-test('unknown ACP tool details, errors and identity survive a conflicting Brain terminal result', async () => {
-  const failed = {
-    ...read,
-    title: 'Vendor.Lookup',
+  const fOut = {
+    structuredContent: { valid: false },
+    content: [{ type: 'text', text: 'fail' }],
+  }
+  const fCall = tc(RID, 'Vendor.Lookup', {
     status: 'failed',
-    rawInput: { data: ['example'] },
-    rawOutput: {
-      structuredContent: { valid: false },
-      content: [{ type: 'text', text: 'failure detail' }],
-    },
-  } as const
-  const nativeRows = [
-    response(1, 'BEFORE'),
-    checkpoint(2),
-    {
-      step_index: 3,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [
-        { id: 'read-example', name: failed.title, args: failed.rawInput },
-      ],
-    },
-    {
-      step_index: 4,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'different Brain result',
-    },
-    response(5, 'AFTER'),
-  ]
-  const events = await replay(nativeRows, [
-    text('BEFORE'),
-    failed,
-    text('AFTER'),
-  ])
-  const tools = timeline(events)
-    .filter(({ item }) => item.type === 'tool_call')
-    .map(({ item }) => item)
-  assert.equal(tools.length, 1)
-  const tool = tools[0]
-  assert.ok(tool.type === 'tool_call')
-  assert.deepEqual(tool, {
+    rawInput: { d: ['x'] },
+    rawOutput: fOut,
+  })
+  const uEvs = await rp(
+    t,
+    withB('Vendor.Lookup', { d: ['x'] }, 'diff', true),
+    wrap(fCall),
+  )
+  eqL(uEvs, 'BEFORE|compaction|tool_call|AFTER')
+  const uExp = {
     type: 'tool_call',
-    id: 's:tool:read-example',
-    callId: 'read-example',
+    id: `s:tool:${RID}`,
+    callId: RID,
     name: 'Vendor.Lookup',
     status: 'failed',
-    error: JSON.stringify(failed.rawOutput),
-    detail: {
-      type: 'unknown',
-      input: { data: ['example'] },
-      output: failed.rawOutput,
-    },
-  })
-  assert.deepEqual(labels(events), [
-    'BEFORE',
-    'compaction',
-    'tool_call',
-    'AFTER',
-  ])
-})
-
-test('unlocated checkpoint revisions produce one standard notice per replay construction', async () => {
-  const events = await replay(
-    [
-      { ...checkpoint(1), content: 'summary A' },
-      { ...checkpoint(1), content: 'summary B' },
-    ],
-    [text('unmatched ACP history')],
-  )
-  assert.deepEqual(labels(events), ['unmatched ACP history', 'notification'])
-})
-
-test('loaded child checkpoints keep their own session while root history interleaves', async () => {
-  const spawn = {
-    sessionUpdate: 'tool_call',
-    toolCallId: 'spawn-example',
-    title: 'invoke_subagent',
-    status: 'completed',
-    rawOutput: { conversationId: child },
+    error: JSON.stringify(fOut),
+    detail: { type: 'unknown', input: { d: ['x'] }, output: fOut },
   }
-  const root = [
-    response(1, 'BEFORE'),
-    checkpoint(2),
-    {
-      step_index: 3,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [{ id: 'spawn-example', name: 'invoke_subagent', args: {} }],
-    },
-    {
-      step_index: 4,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: JSON.stringify({ conversationId: child }),
-    },
-    response(5, 'AFTER'),
+  deq(rTools(uEvs), [uExp])
+  const dupCp = [cp(1, { content: 'A' }), cp(1, { content: 'B' })]
+  eqL(await rp(t, dupCp, [txt('u')]), 'u|notification')
+
+  const chR = [
+    pln(1, 'BEFORE'),
+    cp(2),
+    p1i(3, 'sp', 'invoke_subagent', {}),
+    gen(4, JSON.stringify({ conversationId: CHILD })),
+    pln(5, 'AFTER'),
   ]
-  const events = await replay(
-    root,
-    [text('BEFORE'), spawn, text('AFTER')],
-    'replay',
-    [response(0, 'child answer'), checkpoint(1)],
-  )
-  assert.deepEqual(labels(events), [
-    'BEFORE',
-    'compaction',
-    'tool_call',
-    'AFTER',
-  ])
+  const spU = tc('sp', 'invoke_subagent', {
+    rawOutput: { conversationId: CHILD },
+  })
+  const chEvs = await rp(t, chR, wrap(spU), { child: [pln(0, 'ans'), cp(1)] })
+  const sp = rTools(chEvs)[0]
+  assert.ok(sp.detail.type === 'sub_agent')
+  eqL(chEvs, 'BEFORE|compaction|tool_call|AFTER')
   assert.ok(
-    events.some(
-      (event) =>
-        event.type === 'timeline.item' &&
-        event.sessionId === `s:child:${child}` &&
-        event.item.type === 'compaction',
+    eventsOf(chEvs, 'timeline.item', `s:child:${CHILD}`).some(
+      ({ item }) => item.type === 'compaction',
     ),
   )
-  const item = timeline(events).find(
-    ({ item }) => item.type === 'tool_call',
-  )!.item
-  assert.ok(item.type === 'tool_call' && item.detail.type === 'sub_agent')
-  assert.equal(item.detail.childSessionId, `s:child:${child}`)
+  eq(sp.detail.childSessionId, `s:child:${CHILD}`)
 })
 
-test('missing ACP results recover from Brain without losing ACP parameters', async () => {
-  const partial = {
-    ...read,
+test('Brain result recovery, positional provenance guards, and result channel precedence', async (t) => {
+  const noOut = {
+    ...readCall,
     rawInput: { Path: '/acp-path', StartLine: 7 },
     rawOutput: undefined,
   }
-  const events = await replay(rows, [text('BEFORE'), partial, text('AFTER')])
-  const tools = timeline(events)
-    .filter(({ item }) => item.type === 'tool_call')
-    .map(({ item }) => item)
-  assert.equal(
-    tools.length,
-    2,
-    'original ACP snapshot and the missing-result completion both survive',
+  const rec = rTools(await rp(t, base, wrap(noOut)))
+  const d1 = rec[1].detail
+  assert.ok(d1.type === 'read')
+  deq(
+    [rec.length, d1.filePath, d1.offset, d1.content],
+    [2, '/acp-path', 7, 'read'],
   )
-  const recovered = tools.at(-1)!
-  assert.ok(recovered.type === 'tool_call' && recovered.detail.type === 'read')
-  assert.equal(recovered.detail.filePath, '/acp-path')
-  assert.equal(recovered.detail.offset, 7)
-  assert.equal(recovered.detail.content, 'read')
-  assert.equal(recovered.callId, 'read-example')
-})
 
-async function assertPositionalAliasUnverified(
-  nativeRows: object[],
-  acp: object,
-  metadata: readonly { stepIndex: number; callId: string }[] = [],
-) {
-  const events = await replay(nativeRows, [acp], 'replay', undefined, metadata)
-  const items = timeline(events).map(({ item }) => item)
-  assert.equal(items.filter((item) => item.type === 'compaction').length, 0)
-  assert.equal(items.filter((item) => item.type === 'notification').length, 1)
-  const actual = items.find((item) => item.type === 'tool_call')!
-  assert.ok(actual.type === 'tool_call' && actual.detail.type === 'read')
-  assert.equal(actual.detail.content, 'ACP result')
-}
-
-test('a positional alias never gains native provenance from a later raw or metadata ID', async () => {
-  const anonymousTool = (step_index: number) => ({
-    step_index,
-    type: 'PLANNER_RESPONSE',
-    status: 'DONE',
-    tool_calls: [{ name: 'read_file', args: { Path: '/brain' } }],
-  })
-  const namedTool = (step_index: number, id: string) => ({
-    step_index,
-    type: 'PLANNER_RESPONSE',
-    status: 'DONE',
-    tool_calls: [{ id, name: 'read_file', args: { Path: '/brain' } }],
-  })
-  const result = {
-    step_index: 1,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'anonymous result',
-  }
-  const acp = {
-    ...read,
-    toolCallId: 'b',
-    rawInput: { Path: '/acp' },
-    rawOutput: 'ACP result',
-  }
-  await assertPositionalAliasUnverified(
-    [anonymousTool(0), result, checkpoint(2), namedTool(3, 'b')],
-    acp,
-  )
-  await assertPositionalAliasUnverified(
-    [anonymousTool(0), result, checkpoint(2), anonymousTool(3)],
-    acp,
+  await unvPos(t, [pR(0), gen(1, 'anon'), cp(2), pR(3, 'b')])
+  await unvPos(
+    t,
+    [pR(0), gen(1, 'anon'), cp(2), pR(3)],
     [{ stepIndex: 4, callId: 'b' }],
   )
-  const control = await replay(
-    [namedTool(0, 'a'), result, checkpoint(2), namedTool(3, 'b')],
-    [acp],
+  await unvPos(t, [pR(0, 'a'), gen(1, 'a'), cp(2), pR(3, 'b')])
+  const tid = 'tool-0-0'
+  const tidU = [{ ...readCall, toolCallId: tid }]
+  eqL(
+    await rp(t, [pR(0, tid), gen(1, 'r'), cp(2)], tidU),
+    'tool_call|compaction',
   )
-  assert.equal(
-    timeline(control).filter(({ item }) => item.type === 'compaction').length,
-    0,
+  eqL(
+    await rp(t, [pR(0), gen(1, 'r'), cp(2)], tidU, {
+      meta: [{ stepIndex: 1, callId: tid }],
+    }),
+    'tool_call|compaction',
   )
-  assert.equal(
-    timeline(control).filter(({ item }) => item.type === 'notification').length,
-    1,
-  )
-})
 
-test('native provenance survives terminal projection and accepts exact step metadata and native synthetic-looking IDs', async () => {
-  const id = 'tool-0-0'
-  const toolIdEvents = await replay(
-    [
-      {
-        step_index: 0,
-        type: 'PLANNER_RESPONSE',
-        tool_calls: [{ id, name: 'read_file', args: { Path: '/brain' } }],
-      },
-      { step_index: 1, type: 'GENERIC', status: 'DONE', content: 'result' },
-      checkpoint(2),
-    ],
-    [{ ...read, toolCallId: id }],
-    'replay',
-  )
-  assert.deepEqual(labels(toolIdEvents), ['tool_call', 'compaction'])
-
-  const metadataEvents = await replay(
-    [
-      {
-        step_index: 0,
-        type: 'PLANNER_RESPONSE',
-        tool_calls: [{ name: 'read_file', args: { Path: '/brain' } }],
-      },
-      { step_index: 1, type: 'GENERIC', status: 'DONE', content: 'result' },
-      checkpoint(2),
-    ],
-    [{ ...read, toolCallId: id }],
-    'replay',
-    undefined,
-    [{ stepIndex: 1, callId: id }],
-  )
-  assert.deepEqual(labels(metadataEvents), ['tool_call', 'compaction'])
-})
-
-async function assertRunningEmptyContentRecoversBrain(
-  nativeRows: object[],
-  updates: object[],
-) {
-  const events = await replay(nativeRows, updates)
-  const recovered = timeline(events)
-    .map(({ item }) => item)
-    .find(
-      (item) =>
-        item.type === 'tool_call' &&
-        item.status === 'completed' &&
-        item.detail.type === 'read' &&
-        item.detail.content === 'Brain recovered',
-    )
-  assert.ok(recovered?.type === 'tool_call' && recovered.detail.type === 'read')
-  assert.equal(recovered.detail.filePath, '/acp')
-  assert.equal(recovered.detail.offset, 7)
-}
-
-test('running empty content through multiple updates cannot suppress a missing Brain result', async () => {
-  const nativeRows = [
-    response(0, 'BEFORE'),
-    checkpoint(1),
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [{ id: 'b', name: 'read_file', args: { Path: '/brain' } }],
-    },
-    {
-      step_index: 3,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'Brain recovered',
-    },
-    response(4, 'AFTER'),
-  ]
-  const baseStart = {
-    ...read,
-    toolCallId: 'b',
+  const baseIn = {
     status: 'in_progress',
     rawInput: { Path: '/acp', StartLine: 7 },
-    rawOutput: undefined,
   }
-  const complete = {
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'b',
-    status: 'completed',
-  }
-  await assertRunningEmptyContentRecoversBrain(nativeRows, [
-    text('BEFORE'),
-    baseStart,
-    complete,
-    text('AFTER'),
-  ])
-  await assertRunningEmptyContentRecoversBrain(nativeRows, [
-    text('BEFORE'),
-    { ...baseStart, content: [] },
-    { sessionUpdate: 'tool_call_update', toolCallId: 'b', content: [] },
-    complete,
-    text('AFTER'),
-  ])
-})
+  const st0 = tc(RID, 'read_file', { ...baseIn, content: [] })
+  const stN = tc(RID, 'read_file', { ...baseIn, rawOutput: null })
+  const tmp = [{ type: 'content', content: { type: 'text', text: 'tmp' } }]
+  const nul = { rawInput: null, rawOutput: null }
+  const nu = { ...nul, content: [] }
+  const u = (ex: Rec) => tcu(RID, ex)
+  const s = (ex: Rec = {}) => u({ status: 'completed', ...ex })
+  const fl = (rawOutput: string) => u({ status: 'failed', rawOutput })
+  const c = u({ content: [] })
+  const cR = (us: readonly Upd[], ct?: string, o?: RdO) => chkRd(t, us, ct, o)
+  await cR([st0, u({ content: tmp }), c, s()], BR)
+  await cR([st0, u({ rawOutput: 'ACP' }), u(nu), s(nul)], 'ACP')
+  await cR([st0, s({ content: [] })], undefined)
+  await cR([stN, s({ rawOutput: null })], BR)
+  await cR([{ ...stN, status: 'failed' }], BR, {
+    st: 'failed',
+    err: 'Tool failed',
+  })
+  await cR([st0, fl('ACP error')], 'ACP error', {
+    st: 'failed',
+    err: 'ACP error',
+  })
+  await cR([st0, s({ rawOutput: '' })], '')
+  await cR([tc(RID, 'read_file', nul)], BR, { fp: '/brain', off: 9 })
 
-async function assertResultChannelCase(
-  nativeRows: object[],
-  start: object,
-  spec: {
-    middle: readonly object[]
-    final: object
-    expectedStatus: 'completed' | 'failed'
-    expectedContent: string | undefined
-  },
-) {
-  const events = await replay(nativeRows, [
-    text('BEFORE'),
-    start,
-    ...spec.middle,
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'b',
-      status: 'completed',
-      ...spec.final,
-    },
-    text('AFTER'),
-  ])
-  const completed = timeline(events)
-    .map(({ item }) => item)
-    .filter((item) => item.type === 'tool_call' && item.status !== 'running')
-    .at(-1)
-  assert.ok(completed?.type === 'tool_call' && completed.detail.type === 'read')
-  assert.equal(completed.status, spec.expectedStatus)
-  assert.equal(completed.detail.filePath, '/acp')
-  assert.equal(completed.detail.offset, 7)
-  assert.equal(completed.detail.content, spec.expectedContent)
-}
-
-test('result channel replacements track running placeholders independently from explicit terminal values', async () => {
-  const nativeRows = [
-    response(0, 'BEFORE'),
-    checkpoint(1),
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [{ id: 'b', name: 'read_file', args: { Path: '/brain' } }],
-    },
-    {
-      step_index: 3,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'Brain recovered',
-    },
-    response(4, 'AFTER'),
-  ]
-  const update = (fields: object) => ({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'b',
-    ...fields,
-  })
-  const start = {
-    ...read,
-    toolCallId: 'b',
-    status: 'in_progress',
-    rawInput: { Path: '/acp', StartLine: 7 },
-    rawOutput: undefined,
-    content: [],
-  }
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [
-      update({
-        content: [
-          {
-            type: 'content',
-            content: { type: 'text', text: 'temporary progress' },
-          },
-        ],
-      }),
-      update({ content: [] }),
-    ],
-    final: {},
-    expectedStatus: 'completed',
-    expectedContent: 'Brain recovered',
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [
-      update({ rawOutput: 'temporary raw' }),
-      update({ rawOutput: null }),
-    ],
-    final: {},
-    expectedStatus: 'completed',
-    expectedContent: 'temporary raw',
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [update({ rawOutput: 'ACP raw' }), update({ content: [] })],
-    final: {},
-    expectedStatus: 'completed',
-    expectedContent: 'ACP raw',
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [],
-    final: { content: [] },
-    expectedStatus: 'completed',
-    expectedContent: undefined,
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [],
-    final: { rawOutput: null },
-    expectedStatus: 'completed',
-    expectedContent: 'Brain recovered',
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [],
-    final: { status: 'failed', rawOutput: null },
-    expectedStatus: 'failed',
-    expectedContent: 'Brain recovered',
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [],
-    final: { status: 'failed', rawOutput: 'ACP error' },
-    expectedStatus: 'failed',
-    expectedContent: 'ACP error',
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [],
-    final: { rawOutput: '' },
-    expectedStatus: 'completed',
-    expectedContent: '',
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [],
-    final: { rawOutput: 'ACP final' },
-    expectedStatus: 'completed',
-    expectedContent: 'ACP final',
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [],
-    final: { rawOutput: { structuredContent: { valid: true } } },
-    expectedStatus: 'completed',
-    expectedContent: JSON.stringify({ structuredContent: { valid: true } }),
-  })
-  await assertResultChannelCase(nativeRows, start, {
-    middle: [],
-    final: {
-      content: [
-        {
-          type: 'content',
-          content: { type: 'text', text: 'ACP final content' },
-        },
-      ],
-    },
-    expectedStatus: 'completed',
-    expectedContent: 'ACP final content',
-  })
-})
-
-async function assertInitialNullRecovers(spec: {
-  updates: readonly object[]
-  expectedStatus: 'completed' | 'failed'
-  expectedError: string | null
-}) {
-  const events = await replay(rows, [
-    text('BEFORE'),
-    ...spec.updates,
-    text('AFTER'),
-  ])
-  const item = timeline(events)
-    .map(({ item }) => item)
-    .findLast((item) => item.type === 'tool_call')
-  assert.ok(item?.type === 'tool_call' && item.detail.type === 'read')
-  assert.equal(item.callId, read.toolCallId)
-  assert.equal(item.id, `s:tool:${read.toolCallId}`)
-  assert.equal(item.status, spec.expectedStatus)
-  assert.equal(item.error, spec.expectedError)
-  assert.equal(item.detail.filePath, '/acp')
-  assert.equal(item.detail.offset, 7)
-  assert.equal(item.detail.content, 'read')
-  assert.equal(
-    timeline(events).filter(({ item }) => item.type === 'compaction').length,
-    1,
-  )
-}
-
-test('ACP v1 initial null is missing result data and never suppresses history recovery', async (t) => {
-  await t.test('in_progress', () =>
-    assertInitialNullRecovers({
-      updates: [
-        {
-          ...read,
-          status: 'in_progress',
-          rawInput: { Path: '/acp', StartLine: 7 },
-          rawOutput: null,
-        },
-        {
-          sessionUpdate: 'tool_call_update',
-          toolCallId: read.toolCallId,
-          status: 'completed',
-          rawOutput: null,
-        },
-      ],
-      expectedStatus: 'completed',
-      expectedError: null,
-    }),
-  )
-  await t.test('completed', () =>
-    assertInitialNullRecovers({
-      updates: [
-        {
-          ...read,
-          status: 'completed',
-          rawInput: { Path: '/acp', StartLine: 7 },
-          rawOutput: null,
-        },
-      ],
-      expectedStatus: 'completed',
-      expectedError: null,
-    }),
-  )
-  await t.test('failed', () =>
-    assertInitialNullRecovers({
-      updates: [
-        {
-          ...read,
-          status: 'failed',
-          rawInput: { Path: '/acp', StartLine: 7 },
-          rawOutput: null,
-        },
-      ],
-      expectedStatus: 'failed',
-      expectedError: 'Tool failed',
-    }),
-  )
-})
-
-async function assertRunningNullPreservesProvenance(finalFields: object) {
-  const events = await replay(rows, [
-    text('BEFORE'),
-    {
-      ...read,
-      status: 'in_progress',
-      rawInput: { Path: '/acp', StartLine: 7 },
-      rawOutput: 'ACP retained',
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: read.toolCallId,
-      rawInput: null,
-      rawOutput: null,
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: read.toolCallId,
-      status: 'completed',
-      ...finalFields,
-    },
-    text('AFTER'),
-  ])
-  const item = timeline(events)
-    .map(({ item }) => item)
-    .findLast((item) => item.type === 'tool_call')
-  assert.ok(item?.type === 'tool_call' && item.detail.type === 'read')
-  assert.equal(item.status, 'completed')
-  assert.equal(item.detail.content, 'ACP retained')
-  assert.equal(item.detail.filePath, '/acp')
-  assert.equal(item.detail.offset, 7)
-}
-
-test('ACP v1 running null cannot erase raw provenance or native input parameters before completion', async (t) => {
-  await t.test('{}', () => assertRunningNullPreservesProvenance({}))
-  await t.test('{"rawInput":null,"rawOutput":null}', () =>
-    assertRunningNullPreservesProvenance({ rawInput: null, rawOutput: null }),
-  )
-})
-
-async function assertNonNullRawJsonAuthoritative(output: unknown) {
-  const name = 'Vendor.custom'
-  const updates: SessionUpdate[] = [
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: read.toolCallId,
-      title: name,
-      status: 'in_progress',
-      rawInput: { nested: null },
-      rawOutput: 'old',
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: read.toolCallId,
-      rawOutput: output,
-      content: [],
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: read.toolCallId,
-      rawInput: null,
-      rawOutput: null,
-      content: null,
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: read.toolCallId,
-      status: 'completed',
-    },
-  ]
-  const live = new Timeline('live')
-  const liveItem = updates.map((update) => live.update(update)).at(-1)
-  assert.ok(
-    liveItem?.type === 'tool_call' && liveItem.detail.type === 'unknown',
-  )
-  assert.deepEqual(liveItem.detail.input, { nested: null })
-  assert.deepEqual(liveItem.detail.output, output)
-  const nativeRows = withBrainTool(name, { from: 'Brain' })
-  const events = await replay(nativeRows, [
-    text('BEFORE'),
-    ...updates,
-    text('AFTER'),
-  ])
-  const item = timeline(events)
-    .map(({ item }) => item)
-    .findLast((item) => item.type === 'tool_call')
-  assert.ok(item?.type === 'tool_call' && item.detail.type === 'unknown')
-  assert.equal(item.callId, read.toolCallId)
-  assert.equal(item.status, 'completed')
-  assert.deepEqual(item.detail.input, { nested: null })
-  assert.deepEqual(item.detail.output, output)
-}
-
-test('non-null raw JSON remains authoritative through null and independent content updates in live and history', async (t) => {
-  await t.test('false', () => assertNonNullRawJsonAuthoritative(false))
-  await t.test('0', () => assertNonNullRawJsonAuthoritative(0))
-  await t.test('""', () => assertNonNullRawJsonAuthoritative(''))
-  await t.test('[]', () => assertNonNullRawJsonAuthoritative([]))
-  await t.test('{}', () => assertNonNullRawJsonAuthoritative({}))
-  await t.test('{"nested":null}', () =>
-    assertNonNullRawJsonAuthoritative({ nested: null }),
-  )
-})
-
-test('a new full ACP snapshot resets both result channels instead of inheriting old null-retained data', async () => {
-  const name = 'Vendor.custom'
-  const nativeRows = withBrainTool(name, {})
-  const events = await replay(nativeRows, [
-    text('BEFORE'),
-    {
-      ...read,
-      title: name,
-      rawInput: { old: true },
-      rawOutput: 'old raw',
-      content: [
-        { type: 'content', content: { type: 'text', text: 'old content' } },
-      ],
-    },
-    { ...read, title: name, rawInput: null, rawOutput: null },
-    text('AFTER'),
-  ])
-  const item = timeline(events)
-    .map(({ item }) => item)
-    .findLast((item) => item.type === 'tool_call')
-  assert.ok(item?.type === 'tool_call' && item.detail.type === 'unknown')
-  assert.deepEqual(
-    item.detail.input,
-    {},
-    'missing ACP input retains actual Brain args, not the prior ACP snapshot',
-  )
-  assert.equal(item.detail.output, 'read')
-})
-
-test('null-result history recovery remains intact when the next turn cancels after a complete compaction prefix', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-null-history-cancel-'))
-  const dir = join(
-    home,
-    '.gemini/antigravity-cli/brain',
-    native,
-    '.system_generated/logs',
-  )
-  await mkdir(dir, { recursive: true })
-  const path = join(dir, 'transcript_full.jsonl')
-  const encode = (rows: object[]) =>
-    rows.map((row) => JSON.stringify(row) + '\n').join('')
-  await writeFile(path, encode(rows))
-  await writeFile(
-    join(home, 'history-updates.json'),
-    JSON.stringify([
-      text('BEFORE'),
-      { ...read, rawInput: { Path: '/acp', StartLine: 7 }, rawOutput: null },
-      text('AFTER'),
-    ]),
-  )
-  const env = isolatedEnv(home)
-  const events: ProviderEvent[] = []
-  const manager = new SessionManager({
-    launch: {
-      command: process.execPath,
-      args: [
-        fileURLToPath(new URL('./compaction-history-acp.ts', import.meta.url)),
-      ],
-      env,
-    },
-    usage: new AgyUsageSource({ env }),
-    capabilities: ['prompt.message'],
-    emit: (event) => events.push(structuredClone(event)),
-  })
-  t.after(async () => {
-    await manager.close()
-    await rm(home, { recursive: true, force: true })
-  })
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open',
-    sessionId: 's',
-    history: 'replay',
-    persistence: { version: 1, data: { sessionId: native } },
-    config: { cwd: home, env: {}, mcpServers: {}, settings: {}, persist: true },
-  })
-  const restored = timeline(events)
-    .map(({ item }) => item)
-    .findLast((item) => item.type === 'tool_call')
-  assert.ok(restored?.type === 'tool_call' && restored.detail.type === 'read')
-  assert.equal(restored.detail.content, 'read')
-  assert.equal(restored.detail.filePath, '/acp')
-  assert.equal(restored.detail.offset, 7)
-  await writeFile(
-    join(home, 'stage-transcript.jsonl'),
-    encode([
-      ...rows,
-      { step_index: 6, type: 'USER_INPUT', content: 'next' },
-      {
-        step_index: 7,
-        type: 'PLANNER_RESPONSE',
-        input_tokens: 100,
-        output_tokens: 2,
-      },
-      checkpoint(8),
-    ]) + '{"step_index":9',
-  )
-  await manager.handle({
-    type: 'session.prompt',
-    sessionId: 's',
-    prompt: {
-      clientMessageId: 'next',
-      delivery: 'auto',
-      input: {
-        type: 'message',
-        content: [{ type: 'text', text: 'stage-and-cancel' }],
-      },
-    },
-  })
-  const usage = events.findLast((event) => event.type === 'session.usage')
-  assert.ok(usage?.type === 'session.usage')
-  assert.equal(usage.usage.contextWindowUsedTokens, 102)
-  assert.equal(
-    usage.usage.inputTokens,
-    undefined,
-    'context-only cancellation does not create a bill',
-  )
-  const usageCountBeforeFollowup = events.filter(
-    (event) => event.type === 'session.usage',
-  ).length
-  await writeFile(
-    path,
-    encode([
-      ...rows,
-      { step_index: 6, type: 'USER_INPUT', content: 'next' },
-      {
-        step_index: 7,
-        type: 'PLANNER_RESPONSE',
-        input_tokens: 999,
-        output_tokens: 2,
-      },
-      checkpoint(8),
-    ]),
-  )
-  await manager.handle({
-    type: 'session.prompt',
-    sessionId: 's',
-    prompt: {
-      clientMessageId: 'check-boundary-8',
-      delivery: 'auto',
-      input: {
-        type: 'message',
-        content: [{ type: 'text', text: 'cancel-only' }],
-      },
-    },
-  })
-  assert.equal(
-    events.filter((event) => event.type === 'session.usage').length,
-    usageCountBeforeFollowup,
-    'step 8 boundary excludes earlier step 7 after canceled compaction',
-  )
-  assert.deepEqual(terminalTurnStates(events), ['canceled', 'canceled'])
-  assert.deepEqual(
-    timeline(events)
-      .map(({ item }) => item)
-      .findLast((item) => item.type === 'tool_call'),
-    restored,
-  )
-})
-
-async function assertMissingOrNullInputRetainsBrainRead(
-  nativeRows: object[],
-  spec: {
-    input: { rawInput?: null }
-    status: 'completed' | 'failed'
-    expectedError: string | null
-  },
-) {
-  const packet: SessionUpdate = {
-    sessionUpdate: 'tool_call',
-    toolCallId: read.toolCallId,
-    title: 'read_file',
-    status: spec.status,
-    rawOutput: null,
-    ...spec.input,
-  }
-  const events = await replay(nativeRows, [
-    text('BEFORE'),
-    packet,
-    text('AFTER'),
-  ])
-  const item = timeline(events)
-    .map(({ item }) => item)
-    .findLast((item) => item.type === 'tool_call')
-  assert.ok(item?.type === 'tool_call' && item.detail.type === 'read')
-  assert.equal(item.detail.filePath, '/brain')
-  assert.equal(item.detail.offset, 9)
-  assert.equal(item.detail.content, 'Brain recovered')
-  assert.equal(item.callId, read.toolCallId)
-  assert.equal(item.id, `s:tool:${read.toolCallId}`)
-  assert.equal(item.status, spec.status)
-  assert.equal(item.error, spec.expectedError)
-}
-
-test('missing or null ACP input retains real Brain read parameters during result recovery', async (t) => {
-  const nativeRows = withBrainTool(
-    'read_file',
-    { Path: '/brain', StartLine: 9 },
-    'Brain recovered',
-    true,
-  )
-  await t.test('{} completed', () =>
-    assertMissingOrNullInputRetainsBrainRead(nativeRows, {
-      input: {},
-      status: 'completed',
-      expectedError: null,
-    }),
-  )
-  await t.test('{} failed', () =>
-    assertMissingOrNullInputRetainsBrainRead(nativeRows, {
-      input: {},
-      status: 'failed',
-      expectedError: 'Tool failed',
-    }),
-  )
-  await t.test('{"rawInput":null} completed', () =>
-    assertMissingOrNullInputRetainsBrainRead(nativeRows, {
-      input: { rawInput: null },
-      status: 'completed',
-      expectedError: null,
-    }),
-  )
-  await t.test('{"rawInput":null} failed', () =>
-    assertMissingOrNullInputRetainsBrainRead(nativeRows, {
-      input: { rawInput: null },
-      status: 'failed',
-      expectedError: 'Tool failed',
-    }),
-  )
-})
-
-async function assertRecoveredUnknownInput(spec: {
-  packet: { rawInput?: unknown }
-  brain: unknown
-  expected: unknown
-}) {
-  const nativeRows = withBrainTool('Vendor.custom', spec.brain, null, true)
-  const packet: SessionUpdate = {
-    sessionUpdate: 'tool_call',
-    toolCallId: read.toolCallId,
-    title: 'Vendor.custom',
-    status: 'completed',
-    rawOutput: null,
-    ...spec.packet,
-  }
-  const events = await replay(nativeRows, [
-    text('BEFORE'),
-    packet,
-    text('AFTER'),
-  ])
-  const item = timeline(events)
-    .map(({ item }) => item)
-    .findLast((item) => item.type === 'tool_call')
-  assert.ok(item?.type === 'tool_call' && item.detail.type === 'unknown')
-  assert.deepEqual(item.detail.input, spec.expected)
-  assert.equal(
-    item.detail.output,
+  const uk = (ex: Rec) => tc(RID, 'Vendor.custom', ex)
+  const bN = { from: 'Brain', nested: null }
+  await chkUnk(
+    t,
+    [uk({ rawInput: { old: true }, rawOutput: 'old' }), uk(nul)],
+    bN,
     null,
-    'actual Brain JSON null is result data, not an ACP patch',
+    bN,
   )
-  assert.equal(item.status, 'completed')
-}
-
-test('recovered unknown details select actual non-null ACP input, otherwise real Brain JSON including null', async (t) => {
-  const brainInput = { from: 'Brain', nested: null }
-  await t.test('missing ACP', () =>
-    assertRecoveredUnknownInput({
-      packet: {},
-      brain: brainInput,
-      expected: brainInput,
-    }),
-  )
-  await t.test('null ACP', () =>
-    assertRecoveredUnknownInput({
-      packet: { rawInput: null },
-      brain: brainInput,
-      expected: brainInput,
-    }),
-  )
-  await t.test('actual Brain null', () =>
-    assertRecoveredUnknownInput({
-      packet: {},
-      brain: null,
-      expected: null,
-    }),
-  )
-  await t.test('supplied false', () =>
-    assertRecoveredUnknownInput({
-      packet: { rawInput: false },
-      brain: brainInput,
-      expected: false,
-    }),
-  )
-  await t.test('supplied 0', () =>
-    assertRecoveredUnknownInput({
-      packet: { rawInput: 0 },
-      brain: brainInput,
-      expected: 0,
-    }),
-  )
-  await t.test('supplied ""', () =>
-    assertRecoveredUnknownInput({
-      packet: { rawInput: '' },
-      brain: brainInput,
-      expected: '',
-    }),
-  )
-  await t.test('supplied []', () =>
-    assertRecoveredUnknownInput({
-      packet: { rawInput: [] },
-      brain: brainInput,
-      expected: [],
-    }),
-  )
-  await t.test('supplied {}', () =>
-    assertRecoveredUnknownInput({
-      packet: { rawInput: {} },
-      brain: brainInput,
-      expected: {},
-    }),
-  )
-  await t.test('supplied {"nested":null}', () =>
-    assertRecoveredUnknownInput({
-      packet: { rawInput: { nested: null } },
-      brain: brainInput,
-      expected: { nested: null },
-    }),
-  )
-})
-
-async function assertMissingInputNeverReplacesAcpResult(spec: {
-  status: 'completed' | 'failed'
-  output: unknown
-  expectedError: string | null
-}) {
-  const nativeRows = withBrainTool('Vendor.custom', { from: 'Brain' })
-  const packet: SessionUpdate = {
-    sessionUpdate: 'tool_call',
-    toolCallId: read.toolCallId,
-    title: 'Vendor.custom',
-    status: spec.status,
-    rawInput: null,
-    rawOutput: spec.output,
-  }
-  const events = await replay(nativeRows, [
-    text('BEFORE'),
-    packet,
-    text('AFTER'),
-  ])
-  const item = timeline(events)
-    .map(({ item }) => item)
-    .findLast((item) => item.type === 'tool_call')
-  assert.ok(item?.type === 'tool_call' && item.detail.type === 'unknown')
-  assert.equal(item.detail.input, null)
-  assert.equal(item.detail.output, spec.output)
-  assert.equal(item.status, spec.status)
-  assert.equal(item.error, spec.expectedError)
-}
-
-test('missing ACP input never permits recovered Brain detail to replace a supplied ACP result or error', async (t) => {
-  await t.test('completed', () =>
-    assertMissingInputNeverReplacesAcpResult({
-      status: 'completed',
-      output: false,
-      expectedError: null,
-    }),
-  )
-  await t.test('failed', () =>
-    assertMissingInputNeverReplacesAcpResult({
-      status: 'failed',
-      output: 'ACP failure',
-      expectedError: 'ACP failure',
-    }),
-  )
-})
-
-test('real AGY transcript shapes locate checkpoints across anonymous tools, background tasks, wrapped user input, local gaps and forked suffixes', async () => {
-  const userChunk = (value: string) => ({
-    sessionUpdate: 'user_message_chunk',
-    content: { type: 'text', text: value },
-  })
-  const thoughtChunk = (value: string) => ({
-    sessionUpdate: 'agent_thought_chunk',
-    content: { type: 'text', text: value },
-  })
-  const bgTool = {
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-bg',
-    title: 'run_command',
-    status: 'completed',
-    rawInput: { CommandLine: 'npm test', WaitMsBeforeAsync: 500 },
-    rawOutput: 'pass',
-  }
-  const nextTool = {
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-next',
-    title: 'read_file',
-    status: 'completed',
-    rawInput: { StartLine: 1, Path: '/example' },
-    rawOutput: 'ok',
-  }
-  const nativeRows = [
-    {
-      step_index: 10,
-      type: 'USER_INPUT',
-      status: 'DONE',
-      content:
-        '<USER_REQUEST>\nrun suite\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>',
-    },
-    checkpoint(11),
-    {
-      step_index: 12,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      thinking: 'boilerplate thought',
-      tool_calls: [
-        {
-          name: 'default_api:run_command',
-          args: { WaitMsBeforeAsync: 500, CommandLine: 'npm test' },
-        },
-      ],
-    },
-    {
-      step_index: 13,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: 'Tool is running as a background task with task id: task-1',
-    },
-    checkpoint(14),
-    {
-      step_index: 15,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      thinking: 'boilerplate thought',
-      content: 'Waiting for background task.',
-    },
-    {
-      step_index: 16,
-      type: 'SYSTEM_MESSAGE',
-      status: 'DONE',
-      content:
-        '[Message] sender=task-1 content=Task id "task-1" finished with result:\npass\n</SYSTEM_MESSAGE>',
-    },
-    {
-      step_index: 17,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [{ name: ' edit_file', args: { Path: '/invalid' } }],
-    },
-    {
-      step_index: 18,
-      type: 'GENERIC',
-      status: 'INVALID',
-      content: 'Error invalid tool call',
-    },
-    {
-      step_index: 19,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          name: 'default_api:read_file',
-          args: { Path: '/example', StartLine: 1 },
-        },
-      ],
-    },
-    { step_index: 20, type: 'GENERIC', status: 'DONE', content: 'ok' },
-    checkpoint(21),
-  ]
-  const parentPrefixTool = {
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-parent-prefix',
-    title: 'read_file',
-    status: 'completed',
-    rawInput: { Path: '/parent-only' },
-    rawOutput: 'parent',
-  }
-  const events = await replay(
-    nativeRows,
-    [
-      parentPrefixTool,
-      userChunk('run suite'),
-      thoughtChunk('boilerplate thought'),
-      bgTool,
-      thoughtChunk('boilerplate thought'),
-      text('Waiting for background task.'),
-      nextTool,
-    ],
-    'replay',
+  await chkUnk(t, [uk({ rawInput: false, rawOutput: null })], false, null)
+  await chkUnk(t, [uk({ rawInput: null, rawOutput: false })], null, false)
+  await chkUnk(
+    t,
+    [uk({ status: 'failed', rawInput: null, rawOutput: 'ACP fail' })],
+    null,
+    'ACP fail',
     undefined,
-    [{ stepIndex: 13, callId: 'call-bg' }],
+    'failed',
+    'ACP fail',
   )
-  assert.deepEqual(labels(events), [
-    'tool_call',
-    'user_message',
-    'compaction',
-    'reasoning',
-    'tool_call',
-    'compaction',
-    'reasoning',
-    'Waiting for background task.',
-    'tool_call',
-    'tool_call',
-    'compaction',
-  ])
-  assert.equal(
-    timeline(events).filter(({ item }) => item.type === 'notification').length,
+})
+
+test('real AGY transcript shapes, bindAcpTools alignment, mixed batches, checkpoint shifts, and bg/planexecute handoffs', async (t) => {
+  const cmdA = { WaitMsBeforeAsync: 500, CommandLine: 'npm test' }
+  const realRows: Row[] = [
+    uReq(10, 'run suite'),
+    cp(11),
+    p1(12, 'default_api:run_command', cmdA, { thinking: 'bp' }),
+    bgRun(13, 'task-1'),
+    cp(14),
+    pln(15, { thinking: 'bp', content: 'Wait bg.' }),
+    bgFin(16, 'task-1'),
+    p1(17, ' edit_file', { Path: '/inv' }),
+    gen(18, 'Error invalid tool call', 'INVALID'),
+    p1(19, 'default_api:read_file', { Path: EX, StartLine: 1 }),
+    gen(20, 'ok'),
+    cp(21),
+  ]
+  const bgCmd = tc('c-bg', 'run_command', { rawInput: cmdA, rawOutput: 'pass' })
+  const nxtRd = tc('c-next', 'read_file', {
+    rawInput: { StartLine: 1, Path: EX },
+    rawOutput: 'ok',
+  })
+  const realU = [
+    rd('p-pre', '/parent', 'p'),
+    uCh('run suite'),
+    thCh('bp'),
+    bgCmd,
+    thCh('bp'),
+    txt('Wait bg.'),
+    nxtRd,
+  ]
+  const realEvs = await rp(t, realRows, realU, {
+    meta: [{ stepIndex: 13, callId: 'c-bg' }],
+  })
+  const realExp =
+    'tool_call|user_message|compaction|reasoning|tool_call|compaction|reasoning|Wait bg.|tool_call|tool_call|compaction'
+  eqL(realEvs, realExp)
+  eq(
+    byT(
+      tl(realEvs).map((e) => e.item),
+      'notification',
+    ).length,
     0,
   )
-})
 
-test('alignReplayTools aligns exact, post-compaction suffix, and positional tool slices', () => {
-  const row = (step_index: number, path: string) => ({
-    step_index,
-    type: 'PLANNER_RESPONSE',
-    status: 'DONE',
-    tool_calls: [{ name: 'default_api:read_file', args: { Path: path } }],
-  })
-  assert.deepEqual(
-    alignReplayTools([row(0, '/a'), row(2, '/b')], ['c1', 'c2']),
-    ['c1', 'c2'],
-  )
-  assert.deepEqual(
-    alignReplayTools(
-      [row(0, '/a'), row(2, '/b'), row(4, '/c'), row(6, '/d')],
-      ['c1', 'c2'],
-    ),
+  const al = (rows: readonly Row[], ids: readonly string[]) =>
+    bindAcpTools(new BrainNode('s'), rows, ids, undefined, { replay: true })
+  const r2 = [pR(0, undefined, '/a'), pR(2, undefined, '/b')]
+  deq(al(r2, ['c1', 'c2']), ['c1', 'c2'])
+  deq(
+    al([...r2, pR(4, undefined, '/c'), pR(6, undefined, '/d')], ['c1', 'c2']),
     ['c1', 'c2', undefined, undefined],
   )
-  assert.deepEqual(alignReplayTools([row(10, '/b')], ['p1', 'p2']), ['p2'])
-})
+  deq(al([pR(10, undefined, '/b')], ['p1', 'p2']), ['p2'])
 
-async function assertMixedBatchAnchors(
-  backgroundFirst: boolean,
-  backgroundCount: number,
-) {
-  const foreground = { name: 'read_file', args: { Path: '/example' } }
-  const backgrounds = Array.from({ length: backgroundCount }, (_, i) => ({
-    name: 'run_command',
-    args: { CommandLine: `task-${i}`, WaitMsBeforeAsync: 500 },
-  }))
-  const calls = backgroundFirst
-    ? [...backgrounds, foreground]
-    : [foreground, ...backgrounds]
-  const updates = calls.map((tool, i) => ({
-    sessionUpdate: 'tool_call',
-    toolCallId: `call-${i}`,
-    title: tool.name,
-    status: tool.name === 'read_file' ? 'completed' : 'failed',
-    rawInput: tool.args,
-    rawOutput: tool.name === 'read_file' ? 'ok' : 'Tool failed',
-  }))
-  // Include checkpoints before the batch, between response and GENERIC,
-  // and between sibling GENERIC rows to expose premature anchors.
-  const nativeRows = [
-    response(0, 'BEFORE'),
-    checkpoint(1),
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: calls,
-    },
-    checkpoint(3),
-    ...calls.flatMap((tool, i) => [
-      {
-        step_index: 4 + i * 2,
-        type: 'GENERIC',
-        status:
-          tool.name === 'read_file' ? 'DONE' : i % 2 ? 'WAITING' : 'RUNNING',
-        content:
-          tool.name === 'read_file'
-            ? 'ok'
-            : `Tool is running as a background task with task id: task-${i}`,
-      },
-      checkpoint(5 + i * 2),
-    ]),
-    response(4 + calls.length * 2, 'AFTER'),
+  await mixed(t, false, 1)
+  await mixed(t, true, 2)
+  const noCpR = base.filter((r) => r.type !== 'CHECKPOINT')
+  const fU = {
+    ...readCall,
+    status: 'failed' as const,
+    rawOutput: 'ACP failure',
+  }
+  eq(rTools(await rp(t, noCpR, wrap(fU))).at(-1)?.status, 'failed')
+
+  const shC = [
+    { name: 'read_file', args: { Path: '/a' } },
+    { name: 'read_file', args: { Path: '/b' } },
   ]
-  const events = await replay(nativeRows, [
-    text('BEFORE'),
-    ...updates,
-    text('AFTER'),
-  ])
-  assert.deepEqual(labels(events), [
-    'BEFORE',
-    'compaction',
-    'compaction',
-    ...calls.flatMap(() => ['tool_call', 'compaction']),
-    'AFTER',
-  ])
-  const tools = toolCalls(events)
-  assert.deepEqual(
-    tools.map((item) => item.callId),
-    updates.map((tool) => tool.toolCallId),
-  )
-  assert.deepEqual(
-    tools.map((item) => item.status),
-    updates.map((tool) => tool.status),
-  )
-}
-
-test('mixed foreground and background calls anchor at their GENERIC steps', async () => {
-  await assertMixedBatchAnchors(false, 1)
-  await assertMixedBatchAnchors(false, 2)
-  await assertMixedBatchAnchors(true, 1)
-  await assertMixedBatchAnchors(true, 2)
-})
-
-test('no checkpoint preserves ACP terminal result', async () => {
-  const events = await replay(
-    rows.filter((r) => r.type !== 'CHECKPOINT'),
-    [
-      text('BEFORE'),
-      { ...read, status: 'failed', rawOutput: 'ACP failure' },
-      text('AFTER'),
-    ],
-  )
-  assert.equal(toolCalls(events).at(-1)?.status, 'failed')
-})
-
-test('checkpoint shift preserves per-tool metadata identity', async () => {
-  const nativeRows = [
-    {
-      step_index: 0,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [
-        { name: 'read_file', args: { Path: '/a' } },
-        { name: 'read_file', args: { Path: '/b' } },
-      ],
-    },
-    checkpoint(1),
-    { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'A' },
-    { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'B' },
-  ]
-  const updates = ['a', 'b'].map((id) => ({
-    ...read,
-    toolCallId: id,
-    rawInput: { Path: `/${id}` },
-    rawOutput: undefined,
-  }))
-  const events = await replay(nativeRows, updates, 'replay', undefined, [
+  const shM = [
     { stepIndex: 2, callId: 'a' },
     { stepIndex: 3, callId: 'b' },
-  ])
-  const tools = toolCalls(events)
-  const lastA = tools.filter((t) => t.callId === 'a').at(-1)
-  assert.ok(lastA?.detail.type === 'read' && lastA.detail.content === 'A')
-  const lastB = tools.filter((t) => t.callId === 'b').at(-1)
-  assert.ok(lastB?.detail.type === 'read' && lastB.detail.content === 'B')
-})
-
-test('unverified positional tool cannot recover a different ACP call result', async () => {
-  const nativeRows = [
-    {
-      step_index: 0,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [{ name: 'read_file', args: { Path: '/brain-a' } }],
-    },
-    { step_index: 1, type: 'GENERIC', status: 'DONE', content: 'A content' },
-    checkpoint(2),
-    {
-      step_index: 3,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [{ id: 'b', name: 'read_file', args: { Path: '/b' } }],
-    },
   ]
-  const events = await replay(nativeRows, [
-    {
-      ...read,
-      toolCallId: 'b',
-      rawInput: { Path: '/acp' },
-      rawOutput: undefined,
-    },
-  ])
+  const shR = [pC(0, shC), cp(1), gen(2, 'A'), gen(3, 'B')]
+  const sh = rTools(
+    await rp(t, shR, [rd('a', '/a'), rd('b', '/b')], { meta: shM }),
+  )
+  const lA = sh.findLast((x) => x.callId === 'a')?.detail
+  const lB = sh.findLast((x) => x.callId === 'b')?.detail
   assert.ok(
-    !toolCalls(events).some(
-      (t) =>
-        t.callId === 'b' &&
-        t.detail.type === 'read' &&
-        t.detail.content === 'A content',
+    lA?.type === 'read' &&
+      lA.content === 'A' &&
+      lB?.type === 'read' &&
+      lB.content === 'B',
+  )
+  const unvR = [
+    pR(0, undefined, '/ba'),
+    gen(1, 'A content'),
+    cp(2),
+    pR(3, 'b', '/b'),
+  ]
+  const unv = rTools(await rp(t, unvR, [rd('b', '/acp')]))
+  eq(
+    unv.some(
+      (x) =>
+        x.callId === 'b' &&
+        x.detail.type === 'read' &&
+        x.detail.content === 'A content',
     ),
+    false,
   )
-})
 
-async function assertBackgroundRecoveryNoSecondAnchor(
-  extraRows: readonly object[],
-  expectedLabels: readonly string[],
-) {
-  const nativeRows = [
-    {
-      step_index: 0,
-      type: 'PLANNER_RESPONSE',
-      tool_calls: [
-        { id: 'bg', name: 'run_command', args: { CommandLine: 'npm test' } },
-      ],
-    },
-    {
-      step_index: 1,
-      type: 'GENERIC',
-      status: 'RUNNING',
-      content: 'Tool is running as a background task with task id: task-bg',
-    },
-    ...extraRows,
-    response(3, 'WAITING'),
-    {
-      step_index: 4,
-      type: 'SYSTEM_MESSAGE',
-      status: 'DONE',
-      content:
-        '[Message] sender=task-bg content=Task id "task-bg" finished with result:\npass\n</SYSTEM_MESSAGE>',
-    },
-  ]
-  const events = await replay(nativeRows, [
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'bg',
-      title: 'run_command',
-      status: 'completed',
-      rawInput: { CommandLine: 'npm test --acp' },
-      rawOutput: null,
-    },
-    text('WAITING'),
-  ])
-  assert.deepEqual(labels(events), expectedLabels)
-  const recovered = toolCalls(events)[1]
-  assert.ok(recovered.detail.type === 'shell')
-  assert.equal(recovered.detail.command, 'npm test --acp')
-  assert.equal(recovered.detail.output, 'pass')
-}
-
-test('background completion recovers missing results without becoming a second history anchor', async () => {
-  await assertBackgroundRecoveryNoSecondAnchor(
-    [],
-    ['tool_call', 'tool_call', 'WAITING'],
-  )
-  await assertBackgroundRecoveryNoSecondAnchor(
-    [checkpoint(2)],
-    ['tool_call', 'compaction', 'tool_call', 'WAITING'],
-  )
-})
-
-test('Orchestrator contrib planexecute handoffs align across CHECKPOINT history replay and preserve plan cards', async () => {
-  const planMd = '# Plan\n- Inspect\n- Patch\n'
-  const nativeRows = [
-    {
-      step_index: 0,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      content: 'Planning',
-      tool_calls: [
-        {
-          id: 'exit-1',
-          name: 'contrib:exit_plan_mode',
-          args: { plan: planMd },
-        },
-      ],
-    },
-    {
-      step_index: 1,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'Plan mode is off.',
-    },
-    {
-      step_index: 2,
-      type: 'SYSTEM_MESSAGE',
-      status: 'DONE',
-      content:
-        '<SYSTEM_MESSAGE>\nPlan mode is off: this turn runs on the execution model.\n</SYSTEM_MESSAGE>',
-    },
-    checkpoint(3),
-    {
-      step_index: 4,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      content: 'Executing',
-      tool_calls: [
-        {
-          id: 'enter-1',
-          name: 'contrib:enter_plan_mode',
-          args: { reason: 'Ready for review' },
-        },
-      ],
-    },
-    {
-      step_index: 5,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'Plan mode is on.',
-    },
-    {
-      step_index: 6,
-      type: 'SYSTEM_MESSAGE',
-      status: 'DONE',
-      content:
-        '<SYSTEM_MESSAGE>\n[plan review] Plan mode is on: this turn runs on the planning model.\n</SYSTEM_MESSAGE>',
-    },
-    response(7, 'Reviewed'),
-  ]
-  const events = await replay(nativeRows, [
-    text('Planning'),
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'exit-1',
-      title: 'Run contrib:exit_plan_mode',
-      kind: 'other',
-      status: 'completed',
-      rawInput: { plan: planMd },
-      rawOutput: null,
-    },
-    text('Executing'),
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'enter-1',
-      title: 'Run contrib:enter_plan_mode',
-      kind: 'other',
-      status: 'completed',
-      rawInput: { reason: 'Ready for review' },
-      rawOutput: 'Plan mode is on.',
-    },
-    text('Reviewed'),
-  ])
-  assert.deepEqual(labels(events), [
-    'Planning',
-    'tool_call',
-    'tool_call',
-    'compaction',
-    'Executing',
-    'tool_call',
-    'Reviewed',
-  ])
-  const exitItems = toolCalls(events).filter((item) => item.callId === 'exit-1')
-  assert.deepEqual(
-    exitItems.map((item) => item.detail),
-    [
-      { type: 'plan', text: planMd },
-      { type: 'plan', text: planMd },
-    ],
-  )
-  const enterItem = toolCalls(events).findLast(
-    (item) => item.callId === 'enter-1',
-  )
-  assert.ok(enterItem)
-  assert.equal(enterItem.detail.type, 'unknown')
-})
-
-test('Brain USER_INPUT media projects [image] placeholders and deduplicates with ACP replay', () => {
-  const projector = new BrainTranscriptProjector('s')
-  const imageOnly = projector.project({
-    step_index: 0,
-    type: 'USER_INPUT',
-    status: 'DONE',
-    content: '',
-    media: [{ mime_type: 'image/png', uri: '/tmp/a.png' }],
+  const bgU = tc('bg', 'run_command', {
+    rawInput: { CommandLine: 'npm test --acp' },
+    rawOutput: null,
   })
-  assert.deepEqual(imageOnly, [
-    { type: 'user_message', id: 's:step:0', text: '[image]' },
-  ])
+  const chkBg = async (ex: Row[], exp: string) => {
+    const rows = [
+      p1i(0, 'bg', 'run_command', { CommandLine: 'npm test' }),
+      bgRun(1, 'task-bg'),
+      ...ex,
+      pln(3, 'W'),
+      bgFin(4, 'task-bg'),
+    ]
+    const evs = await rp(t, rows, [bgU, txt('W')])
+    const rec = rTools(evs)[1]
+    assert.ok(rec.detail.type === 'shell')
+    eqL(evs, exp)
+    deq([rec.detail.command, rec.detail.output], ['npm test --acp', 'pass'])
+  }
+  await chkBg([], 'tool_call|tool_call|W')
+  await chkBg([cp(2)], 'tool_call|compaction|tool_call|W')
 
-  const textWithMedia = projector.project({
-    step_index: 1,
-    type: 'USER_INPUT',
-    status: 'DONE',
-    content:
-      '<USER_REQUEST>\nexplain\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>',
-    media: [
-      { mime_type: 'image/png', uri: '/tmp/a.png' },
-      { mime_type: 'image/jpeg', uri: '/tmp/b.jpg' },
-    ],
+  const planMd = '# Plan\n- Patch\n'
+  const plRows: Row[] = [
+    p1i(0, 'exit-1', 'contrib:exit_plan_mode', { plan: planMd }, 'Plan'),
+    gen(1, 'Off.'),
+    sysM(2, 'Plan mode is off: this turn runs on the execution model.'),
+    cp(3),
+    p1i(4, 'enter-1', 'contrib:enter_plan_mode', { reason: 'Rev' }, 'Exec'),
+    gen(5, 'On.'),
+    sysM(
+      6,
+      '[plan review] Plan mode is on: this turn runs on the planning model.',
+    ),
+    pln(7, 'Done'),
+  ]
+  const exC = tc('exit-1', 'Run contrib:exit_plan_mode', {
+    kind: 'other',
+    rawInput: { plan: planMd },
+    rawOutput: null,
   })
-  assert.deepEqual(textWithMedia, [
-    {
-      type: 'user_message',
-      id: 's:step:1',
-      text: '<USER_REQUEST>\nexplain\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>\n[image]\n[image]',
-    },
+  const enC = tc('enter-1', 'Run contrib:enter_plan_mode', {
+    kind: 'other',
+    rawInput: { reason: 'Rev' },
+    rawOutput: 'On.',
+  })
+  const plEvs = await rp(t, plRows, [
+    txt('Plan'),
+    exC,
+    txt('Exec'),
+    enC,
+    txt('Done'),
   ])
-
-  const merged = mergeCompactionHistory(
-    [
-      {
-        item: { type: 'user_message', id: 'acp:1', text: '[image]' },
-      },
-      {
-        item: {
-          type: 'user_message',
-          id: 'acp:2',
-          text: 'explain\n[image]\n[image]',
-        },
-      },
-    ],
-    [{ item: imageOnly[0] }, { item: textWithMedia[0] }],
+  eqL(plEvs, 'Plan|tool_call|tool_call|compaction|Exec|tool_call|Done')
+  const pT = rTools(plEvs)
+  const planDet = { type: 'plan', text: planMd }
+  deq(
+    pT.filter((i) => i.callId === 'exit-1').map((i) => i.detail),
+    [planDet, planDet],
   )
-  assert.deepEqual(
+  eq(pT.findLast((i) => i.callId === 'enter-1')?.detail.type, 'unknown')
+})
+
+test('Brain [image] media dedupe and tool_id, step_metadata, verified ACP, and superseded provenance', () => {
+  const pm = new BrainNode('s')
+  const imgA = { mime_type: 'image/png', uri: '/a.png' }
+  const imgB = { mime_type: 'image/jpeg', uri: '/b.jpg' }
+  const imgOnly = pm.project(usr(0, '', { status: 'DONE', media: [imgA] }))
+  deq(imgOnly, [{ type: 'user_message', id: 's:step:0', text: '[image]' }])
+  const txtImg = pm.project(uReq(1, 'explain', { media: [imgA, imgB] }))
+  const acp: PItem[] = [
+    { type: 'user_message', id: 'acp:1', text: '[image]' },
+    { type: 'user_message', id: 'acp:2', text: 'explain\n[image]\n[image]' },
+  ]
+  const merged = merge(
+    acp.map((item) => ({ item })),
+    [{ item: imgOnly[0] }, { item: txtImg[0] }],
+  )
+  deq(
     merged.map((e) => e.item),
-    [
-      { type: 'user_message', id: 'acp:1', text: '[image]' },
-      {
-        type: 'user_message',
-        id: 'acp:2',
-        text: 'explain\n[image]\n[image]',
-      },
-    ],
+    acp,
   )
+
+  chkProv(true, 'native')
+  const metaIb = {
+    messages: [],
+    readIds: new Set<string>(),
+    unconsumedHighPriority: [],
+    consumedNonUserCount: 0,
+    stepCallIds: new Map([[2, 'native']]),
+  }
+  chkProv(false, undefined, undefined, (p) => p.syncMetadata(metaIb, []))
+  chkProv(true, undefined, (p) =>
+    p.bindToolCallIds(['native'], new Set(['native'])),
+  )
+  chkSup(undefined, 'native')
+  chkSup((p) => p.bindToolCallIds(['native'], new Set(['native'])))
 })

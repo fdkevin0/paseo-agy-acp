@@ -1,9 +1,9 @@
 import * as P from '@getpaseo/plugin/server/provider'
-import { formatErrorMessage, record, setBounded, str } from './common.ts'
+import { formatErrorMessage, record, str } from './common.ts'
 import { configState } from './mapping.ts'
 import * as pf from './preflight.ts'
-import * as rt from './runtime.ts'
 import { ReportedRequestError, SessionManager } from './session.ts'
+import * as tr from './transport.ts'
 import { AgyUsageSource } from './usage.ts'
 
 const supported =
@@ -14,10 +14,12 @@ const CANCELED = 'Request canceled'
 const CLOSED = 'Provider connection is closed'
 const NOOP = () => {}
 type Cat = { p: Promise<P.ProviderCatalog>; ac: AbortController; n: number }
+type ProviderOpts = { connectAcp?: typeof tr.connectAcp }
 
 /** Register the direct ACP provider and own every runtime for its connection. */
 export function createProvider(
   usage = new AgyUsageSource(),
+  opts?: ProviderOpts,
 ): P.ProviderRegistration {
   return {
     id: 'agy',
@@ -34,13 +36,14 @@ export function createProvider(
     },
     status: ({ launch }) => pf.providerStatus(launch),
     getCatalogCacheKey: ({ launch }) => pf.resolveCatalogCacheKey(launch),
-    connect: (conn) => connectProvider(conn, usage),
+    connect: (conn) => connectProvider(conn, usage, opts),
   }
 }
 
 async function connectProvider(
   conn: Parameters<P.ProviderRegistration['connect']>[0],
   usage: AgyUsageSource,
+  opts?: ProviderOpts,
 ): Promise<P.ProviderConnection> {
   if (!conn.versions.includes(P.PROVIDER_PROTOCOL_VERSION))
     throw new Error(
@@ -55,17 +58,21 @@ async function connectProvider(
     usage,
     capabilities: caps,
     emit,
+    connectAcp: opts?.connectAcp,
   })
-  const tracker = new rt.TransportTracker()
   const pending = new Set<Promise<unknown>>()
   const catalogs = new Map<string, Cat>()
   const inFlight = new Map<string, AbortController>()
   let closed = false
   const runCtrl = <T>(
     cwd: string,
-    fn: (t: rt.ControlTransport) => Promise<T>,
+    fn: (t: tr.ControlTransport) => Promise<T>,
     signal: AbortSignal,
-  ) => rt.runControlTransport(launch, cwd, fn, { tracker, signal })
+  ) => tr.withAcp(launch, cwd, fn, { signal, connect: opts?.connectAcp })
+  const track = <T>(p: Promise<T>) => {
+    const d = p.catch(NOOP)
+    return (pending.add(d), void d.then(() => pending.delete(d)), p)
+  }
 
   async function probe(
     cwd: string,
@@ -80,9 +87,9 @@ async function connectProvider(
           const res = await t.request(t.rpc.newSession({ cwd, mcpServers: [] }))
           id = res.sessionId
           dir = usage.remember(launch, {}, cwd)
-          if (t.tier?.name) usage.rememberTier(dir, t.tier.name)
+          if (t.tier) usage.rememberTier(dir, t.tier)
           const c = configState({ ...res, models: t.models })
-          await rt.closeDisposableSession(t, id)
+          await tr.closeDisposableSession(t, id)
           return {
             models: c.models,
             modes: c.modes,
@@ -105,8 +112,8 @@ async function connectProvider(
     let e = catalogs.get(cwd)
     if (!e) {
       const ac = new AbortController(),
-        p = probe(cwd, ac.signal)
-      setBounded(catalogs, cwd, (e = { p, ac, n: 0 }), 100)
+        p = track(probe(cwd, ac.signal))
+      catalogs.set(cwd, (e = { p, ac, n: 0 }))
       const clear = () => catalogs.get(cwd)?.p === p && catalogs.delete(cwd)
       void p.then(clear, clear)
     }
@@ -118,7 +125,7 @@ async function connectProvider(
     }
     s.addEventListener('abort', onAbort, { once: true })
     try {
-      return await rt.raceAbort(e.p, s, CANCELED)
+      return await tr.raceAbort(e.p, s, CANCELED)
     } finally {
       s.removeEventListener('abort', onAbort)
       if (!s.aborted) e.n--
@@ -133,8 +140,8 @@ async function connectProvider(
       cwd,
       async (t) => {
         const out = [],
-          seen = new Set<string>()
-        const q = req.query?.toLowerCase(),
+          seen = new Set<string>(),
+          q = req.query?.toLowerCase(),
           limit = req.limit ?? 100
         let cursor: string | undefined
         do {
@@ -145,8 +152,8 @@ async function connectProvider(
             const sid = r.sessionId
             if (q && !`${r.title ?? ''} ${sid}`.toLowerCase().includes(q))
               continue
-            const m = record(r._meta)
-            const desc = str(m.description) || str(m.lastPromptPreview)
+            const m = record(r._meta),
+              desc = str(m.description) || str(m.lastPromptPreview)
             out.push({
               persistence: { version: 1 as const, data: { sessionId: sid } },
               cwd: r.cwd,
@@ -206,17 +213,10 @@ async function connectProvider(
         result: { type: 'failed', error },
       })
   }
-  const track = <T>(p: Promise<T>) => {
-    const d = p.catch(NOOP)
-    return (pending.add(d), void d.then(() => pending.delete(d)), p)
-  }
   return {
     version: P.PROVIDER_PROTOCOL_VERSION,
     capabilities: caps,
-    onEvent(l) {
-      listeners.add(l)
-      return () => void listeners.delete(l)
-    },
+    onEvent: (l) => (listeners.add(l), () => void listeners.delete(l)),
     async send(req) {
       if (closed) throw new Error(CLOSED)
       req = P.ProviderInputSchema.parse(req)
@@ -229,8 +229,8 @@ async function connectProvider(
     async close() {
       closed = true
       for (const ac of inFlight.values()) ac.abort(new Error(CLOSED))
-      await Promise.all([manager.close(), tracker.closeAll()])
-      await Promise.all([...pending])
+      for (const { ac } of catalogs.values()) ac.abort(new Error(CLOSED))
+      await Promise.all([manager.close(), ...pending])
       listeners.clear()
     },
   }

@@ -7,12 +7,12 @@ import { normalizeAskQuestionInput } from './questions.ts'
 
 export const FULL_ACCESS_MODE_ID = 'full-access'
 type ModeVis = Pick<p.ProviderMode, 'icon' | 'colorTier' | 'isUnattended'>
-const MODE_VISUALS: Record<string, ModeVis> = {
-  default: { icon: 'Shield', colorTier: 'safe' },
-  auto: { icon: 'ShieldCheck', colorTier: 'moderate' },
-  'accept-edits': { icon: 'ShieldPlus', colorTier: 'moderate' },
-  plan: { icon: 'ShieldEllipsis', colorTier: 'planning' },
-}
+const MODE_VISUALS = new Map<string, ModeVis>([
+  ['default', { icon: 'Shield', colorTier: 'safe' }],
+  ['auto', { icon: 'ShieldCheck', colorTier: 'moderate' }],
+  ['accept-edits', { icon: 'ShieldPlus', colorTier: 'moderate' }],
+  ['plan', { icon: 'ShieldEllipsis', colorTier: 'planning' }],
+])
 const FULL_MODE: p.ProviderMode = {
   id: FULL_ACCESS_MODE_ID,
   label: 'Full Access',
@@ -215,13 +215,21 @@ export function toolDetail(tool: ToolLike): Detail {
       content: nw ?? c.str(inp.content) ?? diff?.newText,
     }
   const dPath = diff?.path || fp
-  if (diff && (kind === 'edit' || !rawName) && dPath)
+  if (dPath && (kind === 'edit' || (!rawName && diff))) {
+    const jc = (k: string) =>
+      chunks?.map((x) => get(k, c.record(x)) ?? '').join('\n...\n')
+    const NEW = 'Replacement ReplacementContent new_string newString NewString'
     return {
       type: 'edit',
       filePath: dPath,
-      oldString: diffs.map((d) => d.oldText ?? '').join('\n...\n'),
-      newString: diffs.map((d) => d.newText).join('\n...\n'),
+      oldString: diff
+        ? diffs.map((d) => d.oldText ?? '').join('\n...\n')
+        : (get(OLD) ?? jc('TargetContent Target')),
+      newString: diff
+        ? diffs.map((d) => d.newText).join('\n...\n')
+        : (get(NEW) ?? jc('ReplacementContent Replacement')),
     }
+  }
   const q =
     kind === 'search' && get('Query Pattern query pattern SearchDirectory')
   if (q) {
@@ -235,22 +243,13 @@ export function toolDetail(tool: ToolLike): Detail {
       ...(fps?.length && { filePaths: fps }),
     }
   }
-  if (fp && kind === 'edit') {
-    const jc = (k: string) =>
-      chunks?.map((x) => get(k, c.record(x)) ?? '').join('\n...\n')
-    const NEW = 'Replacement ReplacementContent new_string newString NewString'
-    return {
-      type: 'edit',
-      filePath: fp,
-      oldString: get(OLD) ?? jc('TargetContent Target'),
-      newString: get(NEW) ?? jc('ReplacementContent Replacement'),
-    }
-  }
   if (fp && kind === 'read') {
     const { content, startLine: sl, endLine: el } = cleanReadOutput(out)
     const [s, e] = [c.num(inp.StartLine) ?? sl, c.num(inp.EndLine) ?? el]
     const offset =
-      c.pickNum(inp, 'offset', 'StartLine', 'ByteOffset', 'ContentOffset') ?? sl
+      ['offset', 'StartLine', 'ByteOffset', 'ContentOffset']
+        .map((k) => c.num(inp[k]))
+        .find((v) => v !== undefined) ?? sl
     const limit =
       c.num(inp.limit) ??
       (s !== undefined && e !== undefined ? Math.max(1, e - s + 1) : undefined)
@@ -362,7 +361,7 @@ export function configState(res: SessionMetadata): p.ProviderConfigState {
     modes: [
       ...choices(mode)
         .filter((m) => m.id !== FULL_ACCESS_MODE_ID)
-        .map((m) => ({ ...m, ...MODE_VISUALS[m.id] })),
+        .map((m) => ({ ...m, ...MODE_VISUALS.get(m.id) })),
       FULL_MODE,
     ],
     thinkingOptions: curTh,
@@ -466,19 +465,20 @@ export function promptUsage(
   }
 }
 
-const CHUNK_TYPES = {
-  user_message_chunk: 'user_message',
-  agent_message_chunk: 'assistant_message',
-  agent_thought_chunk: 'reasoning',
-} as const
+type MsgType = 'user_message' | 'assistant_message' | 'reasoning'
+const CHUNK_TYPES = new Map<string, MsgType>([
+  ['user_message_chunk', 'user_message'],
+  ['agent_message_chunk', 'assistant_message'],
+  ['agent_thought_chunk', 'reasoning'],
+])
 type ChunkUpd = Extract<
   acp.SessionUpdate,
-  { sessionUpdate: keyof typeof CHUNK_TYPES }
+  {
+    sessionUpdate:
+      'user_message_chunk' | 'agent_message_chunk' | 'agent_thought_chunk'
+  }
 >
-type MsgItem = Extract<
-  p.ProviderTimelineItem,
-  { type: 'user_message' | 'assistant_message' | 'reasoning' }
->
+type MsgItem = Extract<p.ProviderTimelineItem, { type: MsgType }>
 type ToolItem = Extract<p.ProviderTimelineItem, { type: 'tool_call' }>
 type ToolSnap = { acp: acp.ToolCall; hasRes: boolean; bOut?: unknown }
 const withSt = (
@@ -544,9 +544,9 @@ export class Timeline {
     denied?: ReadonlySet<string>,
     cancelFail = false,
   ): p.ProviderTimelineItem | undefined {
-    if (upd.sessionUpdate in CHUNK_TYPES) {
-      const { sessionUpdate: k, content: b } = upd as ChunkUpd
-      const type = CHUNK_TYPES[k]
+    const type = CHUNK_TYPES.get(upd.sessionUpdate)
+    if (type) {
+      const { content: b } = upd as ChunkUpd
       const ch =
         b.type === 'text'
           ? b.text

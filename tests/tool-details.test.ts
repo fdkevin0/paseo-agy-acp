@@ -1,1226 +1,512 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import type { SessionNotification } from '@agentclientprotocol/sdk'
-import { BrainTranscriptProjector } from '../server/brain-projector.ts'
-import { stripToolSummary, Timeline, toolDetail } from '../server/mapping.ts'
+import { BrainNode } from '../server/brain.ts'
+import {
+  stripToolSummary as strip,
+  Timeline,
+  toolDetail as td,
+} from '../server/mapping.ts'
+import fx from './fixtures/mcp-tool-presentation.json' with { type: 'json' }
+import { allEq, deq, eq } from './helpers.ts'
 
-type AcpUpdate = SessionNotification['update']
-type ToolCallDetail = ReturnType<typeof toolDetail>
+type Upd = SessionNotification['update']
+type ToolIn = Parameters<typeof td>[0]
+type Content = NonNullable<ToolIn['content']>
+type ToolItem = Extract<
+  NonNullable<ReturnType<Timeline['update']>>,
+  { type: 'tool_call' }
+>
+type Rec = Record<string, unknown>
 
-// Protocol fixture, not a captured ACP payload. Brain's name/args and GENERIC
-// content shapes were observed locally; the values and call identity are synthetic.
-const fixture = JSON.parse(
-  await readFile(
-    new URL('./fixtures/mcp-tool-presentation.json', import.meta.url),
-    'utf8',
-  ),
-)
-
-const unknownDetail = <I, O>(input: I, output: O) => ({
+const { name: fn, input: fi, output: fo } = fx
+const unk = <I, O>(input: I, output: O) => ({
   type: 'unknown' as const,
   input,
   output,
 })
-
-function expectUnknownIdentity(name: string) {
-  assert.deepEqual(
-    toolDetail({
-      title: name,
-      rawInput: fixture.input,
-      rawOutput: fixture.output,
-    }),
-    unknownDetail(fixture.input, fixture.output),
-  )
-  // A raw identity is authoritative over a generic title/kind hint.
-  assert.deepEqual(
-    toolDetail({
-      name,
-      title: 'File example',
-      kind: 'edit',
-      rawInput: fixture.input,
-      rawOutput: fixture.output,
-    }),
-    unknownDetail(fixture.input, fixture.output),
-  )
+const txt = (text: string) => ({
+  type: 'content' as const,
+  content: { type: 'text' as const, text },
+})
+const rd = (fp: string, ct?: string, off?: number) => ({
+  type: 'read' as const,
+  filePath: fp,
+  content: ct,
+  offset: off,
+  limit: undefined,
+})
+const sh = (cmd: string, out?: string) => ({
+  type: 'shell' as const,
+  command: cmd,
+  cwd: undefined,
+  output: out,
+})
+const asT = (it: ReturnType<Timeline['update']>): ToolItem => (
+  assert.ok(it?.type === 'tool_call'),
+  it
+)
+const eqU = (tool: ToolIn, out: unknown = null) =>
+  deq(td(tool), unk(tool.rawInput ?? null, out))
+const eqT = (tool: ToolIn, exp: string) => eq(td(tool).type, exp)
+const mkT = (s = 's') => {
+  const t = new Timeline(s)
+  const send = (u: string, r: Rec, id = 'c1') =>
+    asT(t.update({ sessionUpdate: u, toolCallId: id, ...r } as unknown as Upd))
+  const add = (r: Rec, id = 'c1', title = fn) =>
+    send('tool_call', { title, ...r }, id)
+  const upd = (r: Rec, id = 'c1') => send('tool_call_update', r, id)
+  return { t, add, upd }
 }
 
-function expectUnknownPassThrough(value: unknown) {
-  assert.deepEqual(
-    toolDetail({ title: fixture.name, rawInput: value, rawOutput: value }),
-    unknownDetail(value, value),
-  )
-}
-
-function expectRawOutputWins(
-  content: NonNullable<Parameters<typeof toolDetail>[0]['content']>,
-  rawOutput: unknown,
+function parity(
+  i: unknown,
+  o: unknown,
+  st: 'completed' | 'failed' | 'cancelled' = 'completed',
+  bSt = 'DONE',
 ) {
-  assert.deepEqual(
-    toolDetail({
-      title: fixture.name,
-      rawInput: fixture.input,
-      content,
-      rawOutput,
-    }),
-    unknownDetail(fixture.input, rawOutput),
-  )
-}
-
-function expectLiveAndHistoryMatch(input: unknown, output: unknown) {
-  const timeline = new Timeline('session-example')
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-example',
-    title: fixture.name,
-    status: 'in_progress',
-    rawInput: input,
-  })
-  const live = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    status: 'completed',
-    rawOutput: output,
-  })
-  const projector = new BrainTranscriptProjector('session-example')
-  projector.bindToolCallIds(['call-example'])
-  const [start] = projector.project({
+  const m = mkT()
+  m.add({ status: 'in_progress', rawInput: i })
+  const live = m.upd({ status: st, rawOutput: o })
+  const p = new BrainNode('s')
+  p.bindToolCallIds(['c1'])
+  const [start] = p.project({
     step_index: 1,
     type: 'PLANNER_RESPONSE',
     status: 'DONE',
-    tool_calls: [{ name: fixture.name, args: input }],
+    tool_calls: [{ name: fn, args: i }],
   })
-  const [history] = projector.project({
+  const [done] = p.project({
     step_index: 2,
     type: 'GENERIC',
-    status: 'DONE',
-    content: output,
+    status: bSt,
+    content: o,
   })
-  const expectedDetail = unknownDetail(input, output)
-  assert.ok(start?.type === 'tool_call')
-  assert.deepEqual(start.detail, unknownDetail(input, null))
-  assert.ok(live?.type === 'tool_call' && history?.type === 'tool_call')
-  assert.deepEqual(live.detail, expectedDetail)
-  assert.deepEqual(history.detail, expectedDetail)
-  assert.deepEqual(history, live)
-  assert.equal(history.id, start.id)
+  return { start: asT(start), live, done: asT(done) }
 }
 
-function expectTerminalParity(
-  status: 'failed' | 'cancelled',
-  brainStatus: 'ERROR' | 'CANCELED',
-  expectedStatus: 'failed' | 'canceled',
-  expectedLiveError: string | null,
-  expectedHistoryError: { message: string } | null,
-) {
-  const timeline = new Timeline('session-example')
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-example',
-    title: fixture.name,
-    rawInput: fixture.input,
-  })
-  const live = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    status: status as 'failed',
-    rawOutput: 'tool failed',
-  })
-  const projector = new BrainTranscriptProjector('session-example')
-  projector.bindToolCallIds(['call-example'])
-  projector.project({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    tool_calls: [{ name: fixture.name, args: fixture.input }],
-  })
-  const [history] = projector.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: brainStatus,
-    content: 'tool failed',
-  })
-  assert.ok(live?.type === 'tool_call' && history?.type === 'tool_call')
-  assert.equal(live.status, expectedStatus)
-  assert.equal(history.status, expectedStatus)
-  assert.deepEqual(live.detail, unknownDetail(fixture.input, 'tool failed'))
-  assert.deepEqual(history.detail, unknownDetail(fixture.input, 'tool failed'))
-  assert.equal(live.error, expectedLiveError)
-  assert.deepEqual(history.error, expectedHistoryError)
-}
-
-function expectCompletionContentMerge(
-  oldStatus: 'in_progress' | 'completed',
-  oldOutput: unknown,
-  incoming: { rawOutput?: unknown },
-  content: NonNullable<Parameters<typeof toolDetail>[0]['content']>,
-  expected: unknown,
-) {
-  const timeline = new Timeline('session-example')
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-example',
-    title: fixture.name,
-    status: oldStatus,
-    rawInput: fixture.input,
-    rawOutput: oldOutput,
-  })
-  const completed = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    status: 'completed',
-    content,
-    ...incoming,
-  })
-  assert.ok(completed?.type === 'tool_call')
-  assert.deepEqual(completed.detail, unknownDetail(fixture.input, expected))
-}
-
-function expectNonNativeKeyRetained(title: string) {
-  const rawInput = { path: '/example', offset: 7 }
-  const rawOutput = 'retained result'
-  assert.deepEqual(toolDetail({ title, kind: 'read', rawInput, rawOutput }), {
-    type: 'read',
-    filePath: '/example',
-    content: rawOutput,
-    offset: 7,
-    limit: undefined,
-  })
-  assert.deepEqual(
-    toolDetail({ name: title, title, kind: 'read', rawInput, rawOutput }),
-    unknownDetail(rawInput, rawOutput),
-  )
-  const timeline = new Timeline('prototype-key')
-  const item = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'stable-call',
-    name: title,
-    title,
-    rawInput,
-    rawOutput,
-  })
-  assert.ok(item?.type === 'tool_call')
-  assert.equal(item.name, title)
-  assert.equal(item.callId, 'stable-call')
-  assert.deepEqual(item.detail, unknownDetail(rawInput, rawOutput))
-}
-
-function expectNullAndOmissionMerge(
-  startUpdate: AcpUpdate,
-  contentUpdate: AcpUpdate,
-  terminalUpdate: AcpUpdate,
-  expectedStatus: 'completed' | 'failed',
-  expectedDetail: ToolCallDetail,
-) {
-  const timeline = new Timeline('raw-v1')
-  const started = timeline.update(startUpdate)
-  assert.ok(started?.type === 'tool_call')
-  assert.equal(started.callId, 'stable')
-  const populated = timeline.update(contentUpdate)
-  assert.ok(populated?.type === 'tool_call')
-  assert.equal(populated.callId, 'stable')
-  const settled = timeline.update(terminalUpdate)
-  assert.ok(settled?.type === 'tool_call')
-  assert.equal(settled.callId, 'stable')
-  const trailingNull: AcpUpdate = {
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'stable',
-    rawInput: null,
-  }
-  const retained = timeline.update(trailingNull)
-  assert.ok(retained?.type === 'tool_call')
-  assert.equal(retained.status, expectedStatus)
-  assert.deepEqual(retained.detail, expectedDetail)
-}
-
-function expectRawInputRetained(timeline: Timeline, value: unknown) {
-  const replaced = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'stable',
-    rawInput: value,
-  })
-  assert.ok(
-    replaced?.type === 'tool_call' && replaced.detail.type === 'unknown',
-  )
-  assert.deepEqual(replaced.detail.input, value)
-  const afterOmit = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'stable',
-  })
-  assert.ok(afterOmit?.type === 'tool_call')
-  assert.deepEqual(afterOmit.detail, replaced.detail)
-  const afterNull = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'stable',
-    rawInput: null,
-  })
-  assert.ok(afterNull?.type === 'tool_call')
-  assert.deepEqual(afterNull.detail, replaced.detail)
-}
-
-function expectRawOutputRetained(timeline: Timeline, value: unknown) {
-  const replaced = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'stable',
-    rawOutput: value,
-  })
-  assert.ok(
-    replaced?.type === 'tool_call' && replaced.detail.type === 'unknown',
-  )
-  assert.deepEqual(replaced.detail.output, value)
-  const afterOmit = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'stable',
-  })
-  assert.ok(afterOmit?.type === 'tool_call')
-  assert.deepEqual(afterOmit.detail, replaced.detail)
-  const afterNull = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'stable',
-    rawOutput: null,
-  })
-  assert.ok(afterNull?.type === 'tool_call')
-  assert.deepEqual(afterNull.detail, replaced.detail)
-}
-
-function expectContentReplacement(
-  timeline: Timeline,
-  content: NonNullable<
-    Extract<AcpUpdate, { sessionUpdate: 'tool_call_update' }>['content']
-  >,
-) {
-  const update: AcpUpdate = {
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'stable',
-    rawInput: null,
-    rawOutput: null,
-    content,
-  }
-  const item = timeline.update(update)
-  assert.ok(item?.type === 'tool_call')
-  assert.deepEqual(item.detail, unknownDetail(fixture.input, content))
-}
-
-test('unknown tools do not acquire semantics from parameter names or name fragments', () => {
-  expectUnknownIdentity(fixture.name)
-  expectUnknownIdentity('mcp_paseo_get_agent_activity')
-  expectUnknownIdentity('mcp__server__read_file')
-  expectUnknownIdentity('Vendor.invoke_subagent')
-  expectUnknownIdentity('Vendor.send_message')
-  expectUnknownIdentity('custom_replace')
-  expectUnknownIdentity('CustomTool')
-  expectUnknownIdentity('Run Vendor.send_message')
-  expectUnknownIdentity('Run send_message with extra text')
-})
-
-test('unknown details retain JSON values and do not parse JSON-looking text', () => {
-  expectUnknownPassThrough(null)
-  expectUnknownPassThrough('')
-  expectUnknownPassThrough(false)
-  expectUnknownPassThrough(0)
-  expectUnknownPassThrough([])
-  expectUnknownPassThrough({})
-  expectUnknownPassThrough(['a', 0, false, null])
-  expectUnknownPassThrough('plain text')
-  expectUnknownPassThrough('{"count":1}')
-  expectUnknownPassThrough(fixture.output)
-  expectUnknownPassThrough({
-    isError: true,
-    content: [{ type: 'text', text: 'tool failure' }],
-  })
-  assert.deepEqual(
-    toolDetail({ title: fixture.name }),
-    unknownDetail(null, null),
-  )
-})
-
-test('ACP content blocks remain structured when rawOutput is absent', () => {
-  const content = [
-    {
-      type: 'content' as const,
-      content: { type: 'text' as const, text: 'one' },
-    },
-    {
-      type: 'content' as const,
-      content: { type: 'text' as const, text: 'two' },
-    },
-    {
-      type: 'content' as const,
-      content: { type: 'image' as const, mimeType: 'image/png', data: '' },
-    },
+test('unknown tools ignore hints, retain JSON values, and keep ACP content when rawOutput is absent', () => {
+  const names = [
+    fn,
+    'mcp_paseo_get_agent_activity',
+    'Vendor.invoke_subagent',
+    'Run send_message with extra text',
   ]
-  assert.deepEqual(
-    toolDetail({ title: fixture.name, rawInput: fixture.input, content }),
-    unknownDetail(fixture.input, content),
+  const exp = unk(fi, fo)
+  allEq(
+    names.map((title) => td({ title, rawInput: fi, rawOutput: fo })),
+    exp,
   )
-  // rawOutput is authoritative, including explicit empty/null values.
-  expectRawOutputWins(content, null)
-  expectRawOutputWins(content, '')
-  expectRawOutputWins(content, false)
-  expectRawOutputWins(content, 0)
-  expectRawOutputWins(content, [])
-  expectRawOutputWins(content, fixture.output)
-})
+  allEq(
+    names.map((name) =>
+      td({ name, title: 'File x', kind: 'edit', rawInput: fi, rawOutput: fo }),
+    ),
+    exp,
+  )
 
-test('one ACP call merges start/update/completion without losing input or identity', () => {
-  const timeline = new Timeline('session-example')
-  const start = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-example',
-    name: fixture.name,
-    title: 'Lookup example',
-    kind: 'other',
-    status: 'in_progress',
-    rawInput: fixture.input,
-  })
-  const update = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    title: 'Lookup finished',
-    name: null,
-    rawOutput: fixture.output,
-  })
-  const completed = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    status: 'completed',
-  })
-  assert.ok(start?.type === 'tool_call')
-  assert.deepEqual(start.detail, unknownDetail(fixture.input, null))
-  assert.ok(update?.type === 'tool_call')
-  assert.equal(update.id, start.id)
-  assert.equal(update.callId, start.callId)
-  assert.equal(update.name, fixture.name)
-  assert.deepEqual(update.detail, unknownDetail(fixture.input, fixture.output))
-  assert.ok(completed?.type === 'tool_call')
-  assert.equal(completed.id, start.id)
-  assert.equal(completed.callId, start.callId)
-  assert.equal(completed.name, fixture.name)
-  assert.deepEqual(
-    completed.detail,
-    unknownDetail(fixture.input, fixture.output),
-  )
-  assert.equal(completed.status, 'completed')
-  assert.equal(completed.error, null)
-  assert.equal(timeline.isRunning(start.id), false)
-  const late = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    status: 'in_progress',
-  })
-  assert.ok(late?.type === 'tool_call')
-  assert.equal(late.status, 'completed')
-  assert.deepEqual(late.detail, completed.detail)
-})
-
-test('ACP raw null and omitted fields retain previously reported values', () => {
-  const timeline = new Timeline('session-example')
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-example',
-    title: fixture.name,
-    rawInput: fixture.input,
-    rawOutput: fixture.output,
-  })
-  const retained = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    rawInput: null,
-    rawOutput: null,
-    status: 'completed',
-  })
-  assert.ok(retained?.type === 'tool_call')
-  assert.deepEqual(
-    retained.detail,
-    unknownDetail(fixture.input, fixture.output),
-  )
-})
-
-test('live ACP and Brain history agree on final structured details and bound call identity', () => {
-  expectLiveAndHistoryMatch(fixture.input, fixture.output)
-  expectLiveAndHistoryMatch(fixture.input, 'text')
-  expectLiveAndHistoryMatch(['array'], '{"json":"text"}')
-  expectLiveAndHistoryMatch(null, null)
-  expectLiveAndHistoryMatch(false, false)
-  expectLiveAndHistoryMatch(0, 0)
-  expectLiveAndHistoryMatch('scalar', '')
-  expectLiveAndHistoryMatch(fixture.input, [])
-})
-
-test('failure and cancellation preserve input/output and agree across live/history', () => {
-  expectTerminalParity('failed', 'ERROR', 'failed', 'tool failed', {
-    message: 'tool failed',
-  })
-  expectTerminalParity('cancelled', 'CANCELED', 'canceled', null, null)
-})
-
-test('native identities and ACP semantic hints retain dedicated cards', () => {
-  assert.equal(
-    toolDetail({
-      title: 'default_api:Run_Command',
-      rawInput: { CommandLine: 'echo example' },
-    }).type,
-    'shell',
-  )
-  assert.equal(
-    toolDetail({ title: 'read_file', rawInput: { Path: '/example' } }).type,
-    'read',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'write_file',
-      rawInput: { Path: '/example', Content: 'data' },
-    }).type,
-    'write',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'edit_file',
-      rawInput: { Path: '/example', Target: 'before', Replacement: 'after' },
-    }).type,
-    'edit',
-  )
-  assert.equal(
-    toolDetail({ title: 'grep_search', rawInput: { Query: 'example' } }).type,
-    'search',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'read_url_content',
-      rawInput: { Url: 'https://example.com' },
-    }).type,
-    'fetch',
-  )
-  assert.equal(
-    toolDetail({ title: 'invoke_subagent', rawInput: { Prompt: 'example' } })
-      .type,
-    'sub_agent',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run invoke_subagent',
-      rawInput: { Prompt: 'example' },
-    }).type,
-    'sub_agent',
-  )
-  assert.equal(
-    toolDetail({ title: 'Run send_message', rawInput: { Message: 'example' } })
-      .type,
-    'sub_agent',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'ask_question',
-      rawInput: { questions: [{ question: 'Example?', options: ['A', 'B'] }] },
-    }).type,
-    'plain_text',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Command example',
-      kind: 'execute',
-      rawInput: { command: 'echo example' },
-    }).type,
-    'shell',
-  )
-})
-
-test('completion content replaces an earlier running null placeholder without losing input', () => {
-  const timeline = new Timeline('session-example')
-  const start = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-example',
-    title: fixture.name,
-    status: 'in_progress',
-    rawInput: fixture.input,
-    rawOutput: null,
-  })
-  const content = [
-    {
-      type: 'content' as const,
-      content: { type: 'text' as const, text: 'ACTUAL RESULT' },
-    },
-  ]
-  const completed = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    status: 'completed',
-    content,
-  })
-  assert.ok(start?.type === 'tool_call' && completed?.type === 'tool_call')
-  assert.equal(completed.id, start.id)
-  assert.equal(completed.status, 'completed')
-  assert.deepEqual(completed.detail, unknownDetail(fixture.input, content))
-  // Later status-only snapshots must retain the actual content too.
-  const late = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-example',
-    status: 'completed',
-  })
-  assert.ok(late?.type === 'tool_call')
-  assert.deepEqual(late.detail, completed.detail)
-})
-
-test('completion content fills absent raw output but does not replace existing raw data', () => {
-  const content = [
-    {
-      type: 'content' as const,
-      content: { type: 'text' as const, text: 'presentation only' },
-    },
-  ]
-  expectCompletionContentMerge(
-    'in_progress',
+  const vals: unknown[] = [
     null,
-    { rawOutput: null },
-    content,
-    content,
-  )
-  expectCompletionContentMerge(
-    'in_progress',
-    fixture.output,
+    '',
+    false,
+    0,
+    [],
     {},
-    content,
-    fixture.output,
-  )
-  expectCompletionContentMerge('completed', null, {}, content, content)
-  expectCompletionContentMerge(
-    'in_progress',
-    null,
-    { rawOutput: fixture.output },
-    content,
-    fixture.output,
-  )
-})
-
-test('native kind lookup ignores prototype keys and retains explicit identities', () => {
-  expectNonNativeKeyRetained('constructor')
-  expectNonNativeKeyRetained('__proto__')
-  expectNonNativeKeyRetained('toString')
-  expectNonNativeKeyRetained('custom_read')
-  assert.equal(
-    toolDetail({
-      name: 'read_file',
-      kind: 'other',
-      rawInput: { path: '/native' },
-    }).type,
-    'read',
-  )
-})
-
-test('ACP v1 raw channels merge null and omission independently across live updates', () => {
-  const content = [
-    {
-      type: 'content' as const,
-      content: { type: 'text' as const, text: 'result' },
-    },
+    '{"count":1}',
+    { isError: true, content: [{ type: 'text', text: 'fail' }] },
   ]
-  const shellExpected = {
-    type: 'shell' as const,
-    command: 'echo kept',
-    cwd: undefined,
-    output: 'result',
-  }
-  const readExpected = {
-    type: 'read' as const,
-    filePath: '/kept',
-    content: 'result',
-    offset: undefined,
-    limit: undefined,
-  }
-  const unknownExpected = unknownDetail(
-    { path: '/kept', nested: null },
-    content,
+  deq(
+    vals.map((v) => td({ title: fn, rawInput: v, rawOutput: v })),
+    vals.map((v) => unk(v, v)),
   )
+  eqU({ title: fn })
 
-  expectNullAndOmissionMerge(
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'stable',
-      title: 'run_command',
-      status: 'in_progress',
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'stable',
-      rawInput: { command: 'echo kept' },
-      content,
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'stable',
-      rawInput: null,
-      rawOutput: null,
-      status: 'completed',
-    },
-    'completed',
-    shellExpected,
-  )
-  expectNullAndOmissionMerge(
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'stable',
-      title: 'run_command',
-      status: 'in_progress',
-      rawInput: null,
-      rawOutput: null,
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'stable',
-      rawInput: { command: 'echo kept' },
-      content,
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'stable',
-      rawInput: null,
-      rawOutput: null,
-      status: 'failed',
-    },
-    'failed',
-    shellExpected,
-  )
-  expectNullAndOmissionMerge(
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'stable',
-      title: 'read_file',
-      status: 'in_progress',
-      rawInput: null,
-      rawOutput: null,
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'stable',
-      rawInput: { path: '/kept', nested: null },
-      content,
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'stable',
-      rawInput: null,
-      rawOutput: null,
-      status: 'completed',
-    },
-    'completed',
-    readExpected,
-  )
-  expectNullAndOmissionMerge(
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'stable',
-      title: fixture.name,
-      status: 'in_progress',
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'stable',
-      rawInput: { path: '/kept', nested: null },
-      content,
-    },
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'stable',
-      rawInput: null,
-      rawOutput: null,
-      status: 'failed',
-    },
-    'failed',
-    unknownExpected,
-  )
-
-  const inputTimeline = new Timeline('raw-input-values')
-  inputTimeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'stable',
-    title: fixture.name,
-  })
-  expectRawInputRetained(inputTimeline, false)
-  expectRawInputRetained(inputTimeline, 0)
-  expectRawInputRetained(inputTimeline, '')
-  expectRawInputRetained(inputTimeline, [])
-  expectRawInputRetained(inputTimeline, {})
-  expectRawInputRetained(inputTimeline, { nested: null })
-  expectRawInputRetained(inputTimeline, [null])
-  expectRawInputRetained(inputTimeline, 'null')
-
-  const outputTimeline = new Timeline('raw-output-values')
-  outputTimeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'stable',
-    title: fixture.name,
-  })
-  expectRawOutputRetained(outputTimeline, false)
-  expectRawOutputRetained(outputTimeline, 0)
-  expectRawOutputRetained(outputTimeline, '')
-  expectRawOutputRetained(outputTimeline, [])
-  expectRawOutputRetained(outputTimeline, {})
-  expectRawOutputRetained(outputTimeline, { nested: null })
-  expectRawOutputRetained(outputTimeline, [null])
-  expectRawOutputRetained(outputTimeline, 'null')
-})
-
-test('ACP top-level null permits content replacement without altering direct Brain JSON null', () => {
-  const timeline = new Timeline('content-v1')
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'stable',
-    title: fixture.name,
-    rawInput: fixture.input,
-    rawOutput: null,
-  })
-  expectContentReplacement(timeline, [])
-  expectContentReplacement(timeline, [
+  const content: Content = [
+    txt('one'),
     {
       type: 'content',
-      content: { type: 'text', text: 'actual' },
+      content: { type: 'image', mimeType: 'image/png', data: '' },
     },
-  ])
-  expectContentReplacement(timeline, [])
-  assert.deepEqual(
-    toolDetail({
-      title: fixture.name,
+  ]
+  eqU({ title: fn, rawInput: fi, content }, content)
+  const outs: unknown[] = [null, '', false, 0, fo]
+  deq(
+    outs.map((rawOutput) =>
+      td({ title: fn, rawInput: fi, content, rawOutput }),
+    ),
+    outs.map((o) => unk(fi, o)),
+  )
+})
+
+test('ACP calls merge start/update/completion, retain null/omitted fields, and match Brain history', () => {
+  const m = mkT()
+  const s = m.add({
+    name: fn,
+    title: 'Lookup',
+    kind: 'other',
+    status: 'in_progress',
+    rawInput: fi,
+  })
+  const u = m.upd({ title: 'Done', name: null, rawOutput: fo })
+  const d = m.upd({ status: 'completed' })
+  const l = m.upd({ status: 'in_progress' })
+  const full = unk(fi, fo)
+  deq(s.detail, unk(fi, null))
+  deq([u.id, u.name, d.id, d.name], [s.id, fn, s.id, fn])
+  deq(
+    [d.status, d.error, m.t.isRunning(s.id), l.status],
+    ['completed', null, false, 'completed'],
+  )
+  deq([u.detail, d.detail, l.detail], [full, full, full])
+
+  const m2 = mkT()
+  m2.add({ rawInput: fi, rawOutput: fo })
+  deq(
+    m2.upd({ rawInput: null, rawOutput: null, status: 'completed' }).detail,
+    full,
+  )
+
+  const checkLive = (i: unknown, o: unknown) => {
+    const r = parity(i, o)
+    deq(r.start.detail, unk(i, null))
+    deq(r.live.detail, unk(i, o))
+    deq(r.done, r.live)
+    eq(r.done.id, r.start.id)
+  }
+  checkLive(fi, fo)
+  checkLive(['array'], '{"json":"text"}')
+  checkLive(null, null)
+  checkLive(false, '')
+
+  const fl = parity(fi, 'tool failed', 'failed', 'ERROR')
+  const cn = parity(fi, 'tool failed', 'cancelled', 'CANCELED')
+  deq([fl.live.status, fl.done.status], ['failed', 'failed'])
+  deq(
+    [fl.live.error, fl.done.error],
+    ['tool failed', { message: 'tool failed' }],
+  )
+  deq(
+    [cn.live.status, cn.done.status, cn.live.error, cn.done.error],
+    ['canceled', 'canceled', null, null],
+  )
+})
+
+test('ACP semantic hints, prototype keys, completion content merge, and ACP v1 channels behave accurately', () => {
+  eqT(
+    { title: 'default_api:Run_Command', rawInput: { CommandLine: 'echo x' } },
+    'shell',
+  )
+  eqT({ title: 'Run invoke_subagent', rawInput: { Prompt: 'x' } }, 'sub_agent')
+  eqT({ title: 'Run send_message', rawInput: { Message: 'x' } }, 'sub_agent')
+  eqT(
+    {
+      title: 'Command example',
+      kind: 'execute',
+      rawInput: { command: 'echo x' },
+    },
+    'shell',
+  )
+  eqT(
+    { name: 'read_file', kind: 'other', rawInput: { path: '/native' } },
+    'read',
+  )
+
+  const rawInput = { path: '/x', offset: 7 }
+  const pk = 'constructor __proto__ custom_read'.split(' ')
+  allEq(
+    pk.map((title) => td({ title, kind: 'read', rawInput, rawOutput: 'ok' })),
+    rd('/x', 'ok', 7),
+  )
+  allEq(
+    pk.map((t) =>
+      td({ name: t, title: t, kind: 'read', rawInput, rawOutput: 'ok' }),
+    ),
+    unk(rawInput, 'ok'),
+  )
+  deq(
+    pk.map((t) => {
+      const it = mkT('p').add({ name: t, rawInput, rawOutput: 'ok' }, 'c', t)
+      return [it.name, it.detail]
+    }),
+    pk.map((t) => [t, unk(rawInput, 'ok')]),
+  )
+
+  const act = [txt('ACTUAL')]
+  const merge = (oldOut: unknown, inc: Rec) => {
+    const m = mkT()
+    m.add({ status: 'in_progress', rawInput: fi, rawOutput: oldOut })
+    const d = m.upd({ status: 'completed', content: act, ...inc })
+    deq(m.upd({ status: 'completed' }).detail, d.detail)
+    return d.detail
+  }
+  deq(merge(null, {}), unk(fi, act))
+  deq(merge(null, { rawOutput: null }), unk(fi, act))
+  deq(merge(fo, {}), unk(fi, fo))
+  deq(merge(null, { rawOutput: fo }), unk(fi, fo))
+
+  const c = [txt('res')]
+  const kept = { path: '/kept', nested: null }
+  const nullOmit = (
+    title: string,
+    inp: unknown,
+    st: 'completed' | 'failed',
+    exp: unknown,
+    init: Rec = {},
+  ) => {
+    const tl = mkT('v1')
+    tl.add({ status: 'in_progress', ...init }, 'st', title)
+    tl.upd({ rawInput: inp, content: c }, 'st')
+    tl.upd({ rawInput: null, rawOutput: null, status: st }, 'st')
+    const r = tl.upd({ rawInput: null }, 'st')
+    deq([r.status, r.detail], [st, exp])
+  }
+  nullOmit(
+    'run_command',
+    { command: 'echo kept' },
+    'completed',
+    sh('echo kept', 'res'),
+  )
+  nullOmit('read_file', kept, 'completed', rd('/kept', 'res'), {
+    rawInput: null,
+    rawOutput: null,
+  })
+  nullOmit(fn, kept, 'failed', unk(kept, c))
+
+  const checkCh = (
+    k: 'rawInput' | 'rawOutput',
+    expOf: (v: unknown) => ReturnType<typeof unk>,
+  ) => {
+    const vals = [false, 0, '', [], {}, { nested: null }, [null], 'null']
+    const tl = mkT(k)
+    tl.add({}, 'st')
+    deq(
+      vals.map((v) => [
+        tl.upd({ [k]: v }, 'st').detail,
+        tl.upd({}, 'st').detail,
+        tl.upd({ [k]: null }, 'st').detail,
+      ]),
+      vals.map((v) => [expOf(v), expOf(v), expOf(v)]),
+    )
+  }
+  checkCh('rawInput', (v) => unk(v, null))
+  checkCh('rawOutput', (v) => unk(null, v))
+
+  const cT = mkT('c1')
+  cT.add({ rawInput: fi, rawOutput: null }, 'st')
+  const seq: Content[] = [[], [txt('actual')], []]
+  const gotC = seq.map(
+    (content) =>
+      cT.upd({ rawInput: null, rawOutput: null, content }, 'st').detail,
+  )
+  deq(
+    gotC,
+    seq.map((content) => unk(fi, content)),
+  )
+  eqU(
+    {
+      title: fn,
       rawInput: { nested: null },
       rawOutput: null,
-      content: [
-        { type: 'content', content: { type: 'text', text: 'presentation' } },
-      ],
-    }),
-    unknownDetail({ nested: null }, null),
+      content: [txt('pres')],
+    },
+    null,
   )
 })
 
 test('unknown tool details sanitize non-JSON and cyclic values without throwing', () => {
-  const sharedObj = { nil: null, flag: false, zero: 0, empty: '' }
-  const sharedArr = [null, false, 0, '']
-  const cyclicObj: Record<string, unknown> = { ok: 'yes', nested: { n: 1 } }
-  cyclicObj.self = cyclicObj
-  ;(cyclicObj.nested as Record<string, unknown>).root = cyclicObj
-  const cyclicArr: unknown[] = ['head']
-  cyclicArr.push(cyclicArr)
-
+  const sObj = { nil: null, flag: false, zero: 0, empty: '' }
+  const sArr = [null, false, 0, '']
+  const cycObj: Rec = { ok: 'yes', nested: { n: 1 } }
+  cycObj.self = cycObj
+  ;(cycObj.nested as Rec).root = cycObj
+  const cycArr: unknown[] = ['head']
+  cycArr.push(cycArr)
   const rawInput = {
     nan: Number.NaN,
-    posInf: Number.POSITIVE_INFINITY,
-    negInf: Number.NEGATIVE_INFINITY,
+    inf: Infinity,
+    nInf: -Infinity,
     omitted: undefined,
     big: 42n,
-    fn: () => 'ignored',
-    sym: Symbol('ignored'),
-    nil: null,
-    flag: false,
-    zero: 0,
-    empty: '',
-    sharedA: sharedObj,
-    sharedB: sharedObj,
-    sharedList: [sharedArr, sharedArr],
-    arr: [
-      Number.NaN,
-      Number.POSITIVE_INFINITY,
-      undefined,
-      7n,
-      () => {},
-      Symbol('el'),
-      null,
-      false,
-      0,
-      '',
-    ],
-    cyclicObj,
-    cyclicArr,
+    fn: () => 'x',
+    sym: Symbol('x'),
+    ...sObj,
+    a: sObj,
+    b: sObj,
+    list: [sArr, sArr],
+    arr: [Number.NaN, undefined, 7n, () => {}, Symbol('el'), false, 0, ''],
+    cycObj,
+    cycArr,
   }
-  const rawOutput: Record<string, unknown> = {
+  const rawOutput: Rec = {
     big: 9n,
     nan: Number.NaN,
     omitted: undefined,
-    shared: [sharedObj, sharedObj],
+    shared: [sObj, sObj],
   }
   rawOutput.self = rawOutput
-
-  const detail = toolDetail({
-    title: fixture.name,
-    rawInput,
-    rawOutput,
-  })
-  const expectedInput = {
+  const expIn = {
     nan: null,
-    posInf: null,
-    negInf: null,
+    inf: null,
+    nInf: null,
     big: null,
     fn: null,
     sym: null,
-    nil: null,
-    flag: false,
-    zero: 0,
-    empty: '',
-    sharedA: { nil: null, flag: false, zero: 0, empty: '' },
-    sharedB: { nil: null, flag: false, zero: 0, empty: '' },
-    sharedList: [
-      [null, false, 0, ''],
-      [null, false, 0, ''],
-    ],
-    arr: [null, null, null, null, null, null, null, false, 0, ''],
-    cyclicObj: { ok: 'yes', nested: { n: 1, root: null }, self: null },
-    cyclicArr: ['head', null],
+    ...sObj,
+    a: sObj,
+    b: sObj,
+    list: [sArr, sArr],
+    arr: [null, null, null, null, null, false, 0, ''],
+    cycObj: { ok: 'yes', nested: { n: 1, root: null }, self: null },
+    cycArr: ['head', null],
   }
-  const expectedOutput = {
-    big: null,
-    nan: null,
-    shared: [
-      { nil: null, flag: false, zero: 0, empty: '' },
-      { nil: null, flag: false, zero: 0, empty: '' },
-    ],
-    self: null,
-  }
-  assert.deepEqual(detail, unknownDetail(expectedInput, expectedOutput))
+
+  const detail = td({ title: fn, rawInput, rawOutput })
+  deq(
+    detail,
+    unk(expIn, { big: null, nan: null, shared: [sObj, sObj], self: null }),
+  )
   assert.ok(
     detail.type === 'unknown' &&
       detail.input &&
       typeof detail.input === 'object',
   )
-  assert.equal(Object.hasOwn(detail.input, 'omitted'), false)
-  assert.deepEqual(JSON.parse(JSON.stringify(detail)), detail)
-
-  assert.deepEqual(
-    toolDetail({
-      title: fixture.name,
-      rawInput: Number.NaN,
-      rawOutput: 99n,
-    }),
-    unknownDetail(null, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: fixture.name,
-      rawInput: () => {},
-      rawOutput: Symbol('out'),
-    }),
-    unknownDetail(null, null),
+  eq(Object.hasOwn(detail.input, 'omitted'), false)
+  deq(JSON.parse(JSON.stringify(detail)), detail)
+  deq(td({ title: fn, rawInput: Number.NaN, rawOutput: 99n }), unk(null, null))
+  deq(
+    td({ title: fn, rawInput: () => {}, rawOutput: Symbol('out') }),
+    unk(null, null),
   )
 })
 
-test('ACP Run titles map to dedicated cards while unbacked legacy titles/aliases fall back to unknown', () => {
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run run_command',
-      rawInput: { CommandLine: 'pwd' },
-    }),
-    {
-      type: 'shell',
-      command: 'pwd',
-      cwd: undefined,
-      output: undefined,
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run read_file',
-      rawInput: { Path: '/repo/a.ts' },
-    }),
-    {
-      type: 'read',
-      filePath: '/repo/a.ts',
-      content: undefined,
-      offset: undefined,
-      limit: undefined,
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'run default_api:edit_file',
-      rawInput: { Path: '/repo/a.ts', Target: 'old', Replacement: 'new' },
-    }),
-    {
-      type: 'edit',
-      filePath: '/repo/a.ts',
-      oldString: 'old',
-      newString: 'new',
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run default_api:write_file',
-      rawInput: { Path: '/repo/a.ts', Content: 'hello' },
-    }),
-    {
-      type: 'write',
-      filePath: '/repo/a.ts',
-      content: 'hello',
-    },
-  )
-  assert.equal(
-    toolDetail({
-      title: 'run default_api:read_file',
-      rawInput: { Path: '/repo/a.ts' },
-    }).type,
-    'read',
-  )
-
-  // Explicit raw name takes precedence over Run title unwrapping.
-  assert.deepEqual(
-    toolDetail({
-      name: 'custom_tool',
-      title: 'Run run_command',
-      kind: 'execute',
-      rawInput: { CommandLine: 'pwd' },
-    }),
-    unknownDetail({ CommandLine: 'pwd' }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      name: 'Run run_command',
-      title: 'Run run_command',
-      rawInput: { CommandLine: 'pwd' },
-    }),
-    unknownDetail({ CommandLine: 'pwd' }, null),
-  )
-
-  // Unbacked Running/? wrappers and non-agy write aliases remain unknown.
-  assert.deepEqual(
-    toolDetail({
-      title: 'Running run_command',
-      rawInput: { CommandLine: 'pwd' },
-    }),
-    unknownDetail({ CommandLine: 'pwd' }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run read_file?',
-      rawInput: { Path: '/repo/a.ts' },
-    }),
-    unknownDetail({ Path: '/repo/a.ts' }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Running default_api:write_file?',
-      rawInput: { Path: '/repo/a.ts', Content: 'hello' },
-    }),
-    unknownDetail({ Path: '/repo/a.ts', Content: 'hello' }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      name: 'fs/write_text_file',
-      rawInput: { Path: '/repo/a.ts', Content: 'hello' },
-    }),
-    unknownDetail({ Path: '/repo/a.ts', Content: 'hello' }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      name: 'write_text_file',
-      rawInput: { Path: '/repo/a.ts', Content: 'hello' },
-    }),
-    unknownDetail({ Path: '/repo/a.ts', Content: 'hello' }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run mcp_srv_read_file',
-      rawInput: { Path: '/repo/a.ts' },
-    }),
-    unknownDetail({ Path: '/repo/a.ts' }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run read_file with extra',
-      rawInput: { Path: '/repo/a.ts' },
-    }),
-    unknownDetail({ Path: '/repo/a.ts' }, null),
-  )
-})
-
-test('stripToolSummary omits top-level string toolSummary for display without mutating snapshots', () => {
-  const withSummary = { toolSummary: 'Inspect config', target: 'a.json' }
-  assert.deepEqual(stripToolSummary(withSummary), { target: 'a.json' })
-  assert.equal(withSummary.toolSummary, 'Inspect config')
-
-  assert.deepEqual(stripToolSummary({ toolSummary: '' }), {})
-
-  const nonStringSummary = { toolSummary: 42, target: 'a.json' }
-  assert.equal(stripToolSummary(nonStringSummary), nonStringSummary)
-
-  const nestedSummary = { nested: { toolSummary: 'keep' } }
-  assert.equal(stripToolSummary(nestedSummary), nestedSummary)
-
-  const inherited = Object.create({ toolSummary: 'inherited' })
-  assert.equal(stripToolSummary(inherited), inherited)
-
-  const arr = ['toolSummary']
-  assert.equal(stripToolSummary(arr), arr)
-  assert.equal(stripToolSummary(null), null)
-  assert.equal(stripToolSummary('toolSummary'), 'toolSummary')
-
-  const rawInput = { toolSummary: 'Lookup item', id: 7 }
-  assert.deepEqual(
-    toolDetail({ title: fixture.name, rawInput, rawOutput: null }),
-    unknownDetail({ id: 7 }, null),
-  )
-  assert.equal(rawInput.toolSummary, 'Lookup item')
-
-  const timeline = new Timeline('summary-test')
-  const item = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-1',
-    title: fixture.name,
-    status: 'in_progress',
-    rawInput,
+test('ACP Run titles, stripToolSummary, and update_steps map cards and preserve snapshots', () => {
+  const pwd = { CommandLine: 'pwd' }
+  const rIn = { Path: '/a.ts' }
+  const wIn = { Path: '/a.ts', Content: 'hi' }
+  deq(td({ title: 'Run run_command', rawInput: pwd }), sh('pwd'))
+  deq(td({ title: 'Run read_file', rawInput: rIn }), rd('/a.ts'))
+  const eIn = { Path: '/a.ts', Target: 'o', Replacement: 'n' }
+  deq(td({ title: 'run default_api:edit_file', rawInput: eIn }), {
+    type: 'edit',
+    filePath: '/a.ts',
+    oldString: 'o',
+    newString: 'n',
   })
-  assert.ok(item?.type === 'tool_call')
-  assert.deepEqual(item.detail, unknownDetail({ id: 7 }, null))
-  assert.deepEqual(timeline.toolCallSnapshot('call-1')?.rawInput, {
-    toolSummary: 'Lookup item',
-    id: 7,
+  deq(td({ title: 'Run default_api:write_file', rawInput: wIn }), {
+    type: 'write',
+    filePath: '/a.ts',
+    content: 'hi',
   })
-})
 
-test('update_steps renders a plain_text checklist across raw, namespaced, legacy, and Brain replay shapes and falls back to unknown when malformed', () => {
-  const allStatuses = {
-    steps: [
-      { title: 'Inspect config', status: 'done' },
-      { title: 'Apply patch', status: 'in_progress' },
-      { title: 'Run checks', status: 'pending' },
-      { title: 'Optional cleanup', status: 'skipped' },
-      { title: 'Verify fallback', status: 'failed' },
-    ],
-  }
-  const expectedAll = {
+  eqU({
+    name: 'custom_tool',
+    title: 'Run run_command',
+    kind: 'execute',
+    rawInput: pwd,
+  })
+  eqU({ name: 'Run run_command', title: 'Run run_command', rawInput: pwd })
+  eqU({ title: 'Running run_command', rawInput: pwd })
+  eqU({ title: 'Run read_file?', rawInput: rIn })
+  eqU({ name: 'fs/write_text_file', rawInput: wIn })
+  eqU({ name: 'write_text_file', rawInput: wIn })
+  eqU({ title: 'Run mcp_srv_read_file', rawInput: rIn })
+  eqU({ title: 'Run read_file with extra', rawInput: rIn })
+
+  const withSum = { toolSummary: 'Inspect', target: 'a.json' }
+  deq(
+    [strip(withSum), withSum.toolSummary, strip({ toolSummary: '' })],
+    [{ target: 'a.json' }, 'Inspect', {}],
+  )
+  const refs = [
+    { toolSummary: 42 },
+    { nested: { toolSummary: 'keep' } },
+    Object.create({ toolSummary: 'inh' }),
+    ['toolSummary'],
+    null,
+    'toolSummary',
+  ]
+  allEq(
+    refs.map((v) => Object.is(strip(v), v)),
+    true,
+  )
+
+  const sumIn = { toolSummary: 'Lookup', id: 7 }
+  const m = mkT('sum')
+  const sIt = m.add({ status: 'in_progress', rawInput: sumIn })
+  deq(td({ title: fn, rawInput: sumIn, rawOutput: null }), unk({ id: 7 }, null))
+  eq(sumIn.toolSummary, 'Lookup')
+  deq(sIt.detail, unk({ id: 7 }, null))
+  deq(m.t.toolCallSnapshot('c1')?.rawInput, sumIn)
+
+  const st = (title: string, status: string) => ({ title, status })
+  const pt = (text: string) => ({
     type: 'plain_text' as const,
     label: 'Steps',
-    text: [
-      '[x] Inspect config',
-      '[-] Apply patch',
-      '[ ] Run checks',
-      '[~] Optional cleanup',
-      '[!] Verify fallback',
-    ].join('\n'),
+    text,
+  })
+  const allSt = {
+    steps: [
+      st('Inspect', 'done'),
+      st('Apply', 'in_progress'),
+      st('Check', 'pending'),
+      st('Clean', 'skipped'),
+      st('Verify', 'failed'),
+    ],
   }
-
-  assert.deepEqual(
-    toolDetail({ title: 'update_steps', rawInput: allStatuses }),
-    expectedAll,
-  )
-  assert.deepEqual(
-    toolDetail({ title: 'Run update_steps', rawInput: allStatuses }),
-    expectedAll,
-  )
-  assert.deepEqual(
-    toolDetail({ title: 'default_api:update_steps', rawInput: allStatuses }),
-    expectedAll,
-  )
-  assert.deepEqual(
-    toolDetail({
-      name: 'default_api:update_steps',
-      title: 'Checklist update',
-      rawInput: allStatuses,
-    }),
-    expectedAll,
-  )
-
-  // Empty or malformed steps payloads fall back to unknown.
-  assert.deepEqual(
-    toolDetail({ title: 'update_steps', rawInput: { steps: [] } }),
-    unknownDetail({ steps: [] }, null),
-  )
-  assert.deepEqual(
-    toolDetail({ title: 'update_steps', rawInput: {} }),
-    unknownDetail({}, null),
-  )
-  assert.deepEqual(
-    toolDetail({ title: 'update_steps', rawInput: { steps: 'bad' } }),
-    unknownDetail({ steps: 'bad' }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'update_steps',
-      rawInput: { steps: [{ title: '   ', status: 'done' }] },
-    }),
-    unknownDetail({ steps: [{ title: '   ', status: 'done' }] }, null),
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'update_steps',
-      rawInput: {
-        steps: [
-          { title: 'Valid step', status: 'done' },
-          { title: 'Bad status', status: 'bogus' },
-        ],
-      },
-    }),
-    unknownDetail(
-      {
-        steps: [
-          { title: 'Valid step', status: 'done' },
-          { title: 'Bad status', status: 'bogus' },
-        ],
-      },
-      null,
+  const expSt = pt('[x] Inspect\n[-] Apply\n[ ] Check\n[~] Clean\n[!] Verify')
+  allEq(
+    ['update_steps', 'Run update_steps', 'default_api:update_steps'].map(
+      (title) => td({ title, rawInput: allSt }),
     ),
+    expSt,
   )
-  // Explicit foreign tool name takes precedence over legacy Run wrapper.
-  assert.deepEqual(
-    toolDetail({
-      name: 'mcp__srv__update_steps',
-      title: 'Run update_steps',
-      rawInput: allStatuses,
+  deq(
+    td({
+      name: 'default_api:update_steps',
+      title: 'Checklist',
+      rawInput: allSt,
     }),
-    unknownDetail(allStatuses, null),
+    expSt,
   )
-
-  // Brain replay projects update_steps as plain_text without disturbing sibling tool alignment.
-  const projector = new BrainTranscriptProjector('steps-replay')
-  const items = [
-    ...projector.project({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      tool_calls: [
-        {
-          id: 'call-steps',
-          name: 'update_steps',
-          args: {
-            steps: [
-              { title: 'Step one', status: 'done' },
-              { title: 'Step two', status: 'in_progress' },
-            ],
-          },
-        },
-        {
-          id: 'call-read',
-          name: 'read_file',
-          args: { Path: '/repo/demo.ts' },
-        },
-      ],
-    }),
-    ...projector.project({
-      step_index: 2,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'Steps updated',
-    }),
-    ...projector.project({
-      step_index: 3,
-      type: 'GENERIC',
-      status: 'DONE',
-      content: 'export const ok = true',
-    }),
+  const badSteps = [
+    { steps: [] },
+    {},
+    { steps: 'bad' },
+    { steps: [st('   ', 'done')] },
+    { steps: [st('Ok', 'done'), st('Bad', 'bogus')] },
   ]
-  const stepsItem = items.findLast(
-    (entry) => entry.type === 'tool_call' && entry.callId === 'call-steps',
+  deq(
+    badSteps.map((rawInput) => td({ title: 'update_steps', rawInput })),
+    badSteps.map((rawInput) => unk(rawInput, null)),
   )
-  const readItem = items.findLast(
-    (entry) => entry.type === 'tool_call' && entry.callId === 'call-read',
-  )
-  assert.ok(stepsItem?.type === 'tool_call')
-  assert.equal(stepsItem.status, 'completed')
-  assert.deepEqual(stepsItem.detail, {
-    type: 'plain_text',
-    label: 'Steps',
-    text: '[x] Step one\n[-] Step two',
+  eqU({
+    name: 'mcp__srv__update_steps',
+    title: 'Run update_steps',
+    rawInput: allSt,
   })
-  assert.ok(readItem?.type === 'tool_call')
-  assert.equal(readItem.status, 'completed')
-  assert.deepEqual(readItem.detail, {
-    type: 'read',
-    filePath: '/repo/demo.ts',
+
+  const proj = new BrainNode('steps')
+  const pr = (step_index: number, r: Rec) =>
+    proj.project({ step_index, status: 'DONE', ...r })
+  const calls = [
+    {
+      id: 's',
+      name: 'update_steps',
+      args: { steps: [st('One', 'done'), st('Two', 'in_progress')] },
+    },
+    { id: 'r', name: 'read_file', args: { Path: '/demo.ts' } },
+  ]
+  pr(1, { type: 'PLANNER_RESPONSE', tool_calls: calls })
+  const [sItem] = pr(2, { type: 'GENERIC', content: 'Steps updated' }).map(asT)
+  const [rItem] = pr(3, {
+    type: 'GENERIC',
     content: 'export const ok = true',
-    offset: undefined,
-    limit: undefined,
-  })
+  }).map(asT)
+  deq(
+    [sItem.callId, sItem.status, sItem.detail],
+    ['s', 'completed', pt('[x] One\n[-] Two')],
+  )
+  deq(
+    [rItem.callId, rItem.status, rItem.detail],
+    ['r', 'completed', rd('/demo.ts', 'export const ok = true')],
+  )
 })

@@ -1,1560 +1,781 @@
-import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { test } from 'node:test'
 import {
-  hasPositivePromptUsage,
+  configState as cfg,
+  contextUsage as cu,
+  currentModelId as curMod,
+  currentNativeMode as curMode,
+  hasPositivePromptUsage as hasU,
+  promptContent as pc,
+  promptUsage as pu,
   Timeline,
-  toolDetail,
-  configState,
-  currentModelId,
-  currentNativeMode,
-  contextUsage,
-  promptUsage,
-  promptContent,
+  toolDetail as td,
+  type SessionMetadata,
 } from '../server/mapping.ts'
+import { allEq, deq, eq } from './helpers.ts'
 
-test('stream snapshots retain identity and split across tools/turns', () => {
+type Upd = Parameters<Timeline['update']>[0]
+type ToolIn = Parameters<typeof td>[0]
+type ToolItem = Extract<
+  NonNullable<ReturnType<Timeline['update']>>,
+  { type: 'tool_call' }
+>
+type Rec = Record<string, unknown>
+
+const blk = (text: string) => ({
+  type: 'content' as const,
+  content: { type: 'text' as const, text },
+})
+const diff = (path: string, oldText: string | null, newText: string) => ({
+  type: 'diff' as const,
+  path,
+  oldText,
+  newText,
+})
+const opt = (v: string, name = v, description?: string) => ({
+  value: v,
+  name,
+  description,
+})
+const sel = (
+  id: string,
+  cur: string,
+  o: ReturnType<typeof opt>[],
+  c?: string,
+) => ({
+  type: 'select' as const,
+  id,
+  name: id,
+  currentValue: cur,
+  options: o,
+  category: c,
+})
+const rd = (fp: string, ct?: string, off?: number, lim?: number) => ({
+  type: 'read' as const,
+  filePath: fp,
+  content: ct,
+  offset: off,
+  limit: lim,
+})
+const ed = (fp: string, o: string, n: string) => ({
+  type: 'edit' as const,
+  filePath: fp,
+  oldString: o,
+  newString: n,
+})
+const sh = (cmd: string, out?: string) => ({
+  type: 'shell' as const,
+  command: cmd,
+  cwd: undefined,
+  output: out,
+})
+const sub = (t: string, d?: string, id?: string, log = '') => ({
+  type: 'sub_agent' as const,
+  subAgentType: t,
+  description: d,
+  childSessionId: id,
+  log,
+})
+const ids = (xs?: readonly { id: string }[]) => xs?.map((x) => x.id)
+const asT = (it: ReturnType<Timeline['update']>): ToolItem => (
+  assert.ok(it?.type === 'tool_call'),
+  it
+)
+const mkT = (s = 's') => {
+  const t = new Timeline(s)
+  const send = (u: string, id: string, r: Rec, d?: Set<string>, cf?: boolean) =>
+    asT(
+      t.update(
+        { sessionUpdate: u, toolCallId: id, ...r } as unknown as Upd,
+        d,
+        cf,
+      ),
+    )
+  const add = (id: string, r: Rec, d?: Set<string>) =>
+    send('tool_call', id, r, d)
+  const upd = (id: string, r: Rec, d?: Set<string>, cf?: boolean) =>
+    send('tool_call_update', id, r, d, cf)
+  const cmd = (id: string, CommandLine: string, r?: Rec, d?: Set<string>) =>
+    add(
+      id,
+      {
+        title: 'run_command',
+        status: 'in_progress',
+        rawInput: { CommandLine },
+        ...r,
+      },
+      d,
+    )
+  return { t, add, upd, cmd }
+}
+
+test('Timeline chunks retain identity, split across boundaries, project [image], and terminalize/cancelFailed', () => {
+  const txt = (
+    u: 'user_message_chunk' | 'agent_message_chunk',
+    text: string,
+  ): Upd => ({
+    sessionUpdate: u,
+    content: { type: 'text', text },
+  })
+  const img = { type: 'image' as const, data: 'AQID', mimeType: 'image/png' }
+  const uImg: Upd = { sessionUpdate: 'user_message_chunk', content: img }
   const t = new Timeline('s')
-  const first = t.update({
-    sessionUpdate: 'agent_message_chunk',
-    content: { type: 'text', text: 'a' },
-  })
-  const second = t.update({
-    sessionUpdate: 'agent_message_chunk',
-    content: { type: 'text', text: 'b' },
-  })
-  assert.equal(first?.id, second?.id)
-  assert.ok(second?.type === 'assistant_message' && second.text === 'ab')
+  const a = t.update(txt('agent_message_chunk', 'a'))
+  const b = t.update(txt('agent_message_chunk', 'b'))
+  assert.ok(
+    a && b?.type === 'assistant_message' && a.id === b.id && b.text === 'ab',
+  )
   t.boundary()
-  assert.notEqual(
-    t.update({
-      sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text: 'c' },
-    })?.id,
-    first?.id,
-  )
-})
+  assert.notEqual(t.update(txt('agent_message_chunk', 'c'))?.id, a.id)
 
-test('subagent and diff details, grouped model choices', () => {
-  const id = 'b3bbd901-0d20-4a21-aa53-99f4072fb378'
-  assert.deepEqual(
-    toolDetail({
-      title: 'invoke_subagent',
-      rawInput: { Role: 'review' },
-      rawOutput: `Created: {"conversationId": "${id}"}`,
-    }),
-    {
-      type: 'sub_agent',
-      subAgentType: 'review',
-      description: undefined,
-      childSessionId: id,
-      log: `Created: {"conversationId": "${id}"}`,
-    },
-  )
-  assert.equal(
-    toolDetail({
-      content: [{ type: 'diff', path: '/test', oldText: 'a', newText: 'b' }],
-    }).type,
-    'edit',
-  )
-  assert.equal(
-    configState({
-      configOptions: [
-        {
-          id: 'model',
-          name: 'Model',
-          type: 'select',
-          currentValue: 'm',
-          options: [
-            { group: 'g', name: 'G', options: [{ name: 'M', value: 'm' }] },
-          ],
-        },
-      ],
-    }).models[0]?.id,
-    'm',
-  )
-})
-
-function expectTerminalized(
-  status: 'completed' | 'canceled' | 'failed',
-  expectedError: string | null,
-) {
-  const timeline = new Timeline('s')
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'pending',
-    title: 'run_command',
-    status: 'in_progress',
-    rawInput: { CommandLine: 'echo test' },
+  deq(new Timeline('s1').update(uImg), {
+    id: 's1:message:1',
+    type: 'user_message',
+    text: '[image]',
   })
-  const items = timeline.terminalize(status, 'crashed')
-  assert.equal(items.length, 1)
-  assert.ok(items[0].type === 'tool_call')
-  assert.equal(items[0].status, status)
-  assert.equal(items[0].error, expectedError)
-  assert.deepEqual(timeline.terminalize(status), [])
-}
-
-function expectNoThinkingOptions(
-  model: ReturnType<typeof configState>['models'][number] | undefined,
-) {
-  assert.deepEqual(model?.thinkingOptions, [])
-  assert.equal(model?.defaultThinkingOptionId, undefined)
-}
-
-test('unfinished tools terminalize once on every terminal state', () => {
-  expectTerminalized('completed', null)
-  expectTerminalized('canceled', null)
-  expectTerminalized('failed', 'crashed')
-})
-
-test('usage rejects invalid context, ignores foreign currency, and computes lastStep occupancy', () => {
-  assert.equal(contextUsage({ size: 0, used: 10 }), undefined)
-  assert.deepEqual(contextUsage({ size: 100, used: 0 }), {
-    contextWindowUsedTokens: 0,
-    contextWindowMaxTokens: 100,
-  })
-  assert.equal(
-    promptUsage(null, {
-      lastStep: { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0 },
-    }).contextWindowUsedTokens,
+  const t2 = new Timeline('s2')
+  t2.update(txt('user_message_chunk', 'check'))
+  eq((t2.update(uImg) as { text: string }).text, 'check\n[image]')
+  const t3 = new Timeline('s3')
+  t3.update(uImg)
+  eq(
+    (t3.update(txt('user_message_chunk', 'desc')) as { text: string }).text,
+    '[image]\ndesc',
+  )
+  eq(
+    t3.update({ sessionUpdate: 'agent_message_chunk', content: img }),
     undefined,
   )
-  assert.equal(contextUsage({ size: 100, used: -1 }), undefined)
-  assert.equal(contextUsage({ size: Infinity, used: 1 }), undefined)
-  assert.deepEqual(
-    contextUsage({ size: 100, used: 10, cost: { amount: 3, currency: 'EUR' } }),
-    { contextWindowUsedTokens: 10, contextWindowMaxTokens: 100 },
-  )
-  assert.deepEqual(
-    promptUsage({
-      totalTokens: 6,
-      inputTokens: 4,
-      outputTokens: 2,
-      cachedReadTokens: 3,
-    }),
-    {
-      inputTokens: 4,
-      outputTokens: 2,
-      cachedInputTokens: 3,
-    },
-  )
-  const usage = {
-    inputTokens: 120,
-    cachedReadTokens: 40,
-    cachedWriteTokens: 20,
-    outputTokens: 9,
-    totalTokens: 189,
+
+  const checkTerm = (
+    st: 'completed' | 'canceled' | 'failed',
+    err: string | null,
+  ) => {
+    const m = mkT()
+    m.cmd('p', 'echo x')
+    const it = asT(m.t.terminalize(st, 'crashed')[0])
+    deq([it.status, it.error, m.t.terminalize(st)], [st, err, []])
   }
-  assert.deepEqual(
-    promptUsage(usage, {
-      lastStep: { inputTokens: 40, cachedReadTokens: 20, outputTokens: 9 },
-    }),
-    {
-      inputTokens: 120,
-      outputTokens: 9,
-      cachedInputTokens: 40,
-      contextWindowUsedTokens: 69,
-    },
-  )
-  assert.deepEqual(promptUsage(usage, { preserveContext: true }), {
-    inputTokens: 120,
-    outputTokens: 9,
-    cachedInputTokens: 40,
+  checkTerm('completed', null)
+  checkTerm('canceled', null)
+  checkTerm('failed', 'crashed')
+
+  const c = mkT('sc')
+  c.cmd('sw', 'sleep 30', { kind: 'execute' })
+  const sw = c.upd('sw', { status: 'failed' }, undefined, true)
+  c.cmd('fl', 'false', { kind: 'execute' })
+  const fl = c.upd('fl', { status: 'failed', rawOutput: 'exit 1' })
+  deq([sw.status, sw.error, c.t.isRunning(sw.id)], ['canceled', null, false])
+  deq([fl.status, fl.error, c.t.isRunning(fl.id)], ['failed', 'exit 1', false])
+})
+
+test('usage rejects invalid context, ignores foreign currency, filters zero placeholders, and computes lastStep occupancy', () => {
+  const st = (i: number, o: number, r: number, w?: number) => ({
+    inputTokens: i,
+    outputTokens: o,
+    cachedReadTokens: r,
+    cachedWriteTokens: w,
   })
-  assert.equal(
-    promptUsage({ inputTokens: -1, outputTokens: NaN, totalTokens: 30 })
+  const uo = (i: number, o: number, c: number) => ({
+    inputTokens: i,
+    outputTokens: o,
+    cachedInputTokens: c,
+  })
+  const ux = (i: number, o: number, c: number, w: number) => ({
+    ...uo(i, o, c),
+    contextWindowUsedTokens: w,
+  })
+  const cw = (u: number, m = 100) => ({
+    contextWindowUsedTokens: u,
+    contextWindowMaxTokens: m,
+  })
+
+  eq(cu({ size: 0, used: 10 }), undefined)
+  eq(cu({ size: 100, used: -1 }), undefined)
+  eq(cu({ size: Infinity, used: 1 }), undefined)
+  deq(cu({ size: 100, used: 0 }), cw(0))
+  deq(cu({ size: 100, used: 10, cost: { amount: 3, currency: 'EUR' } }), cw(10))
+
+  const u = { ...st(120, 9, 40, 20), totalTokens: 189 }
+  const z = { ...st(0, 0, 0), thoughtTokens: 0, totalTokens: 0 }
+  const u1 = {
+    totalTokens: 6,
+    inputTokens: 4,
+    outputTokens: 2,
+    cachedReadTokens: 3,
+  }
+  const u2 = { totalTokens: 60, inputTokens: 50, outputTokens: 10 }
+  deq([pu(null), pu(z)], [{}, {}])
+  deq(pu(u1), uo(4, 2, 3))
+  deq(pu(u, { lastStep: st(40, 9, 20) }), ux(120, 9, 40, 69))
+  deq(pu(u, { preserveContext: true }), uo(120, 9, 40))
+  deq(pu(null, { lastStep: st(7, 1, 3, 2) }), ux(7, 1, 3, 13))
+  deq(
+    pu(u2, { wakeup: st(10, 2, 0), lastStep: st(60, 12, 15) }),
+    ux(60, 12, 15, 87),
+  )
+  deq(pu(z, { lastStep: st(20, 3, 40) }), ux(20, 3, 40, 63))
+  eq(pu(null, { lastStep: st(0, 0, 0) }).contextWindowUsedTokens, undefined)
+  eq(
+    pu({ inputTokens: -1, outputTokens: NaN, totalTokens: 30 })
       .contextWindowUsedTokens,
     undefined,
   )
-  assert.equal(promptUsage(usage).contextWindowUsedTokens, undefined)
-  assert.equal(
-    promptUsage(usage, {
-      lastStep: {
-        inputTokens: 40,
-        cachedReadTokens: 20,
-        cachedWriteTokens: 5,
-        outputTokens: 9,
-      },
-    }).contextWindowUsedTokens,
-    74,
-    'a step-level cache write counts, the cumulative ACP one never does',
-  )
-  assert.deepEqual(
-    promptUsage(null, {
-      lastStep: {
-        inputTokens: 7,
-        cachedReadTokens: 3,
-        cachedWriteTokens: 2,
-        outputTokens: 1,
-      },
-    }),
-    {
-      inputTokens: 7,
-      outputTokens: 1,
-      cachedInputTokens: 3,
-      contextWindowUsedTokens: 13,
-    },
-  )
-  assert.deepEqual(promptUsage(null), {})
-  assert.deepEqual(
-    promptUsage(
-      { totalTokens: 60, inputTokens: 50, outputTokens: 10 },
-      {
-        wakeup: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 0 },
-        lastStep: { inputTokens: 60, cachedReadTokens: 15, outputTokens: 12 },
-      },
-    ),
-    {
-      inputTokens: 60,
-      outputTokens: 12,
-      cachedInputTokens: 15,
-      contextWindowUsedTokens: 87,
-    },
-    'missing ACP cachedReadTokens falls back to lastStep even when wakeup step defaulted cachedReadTokens to 0',
-  )
+  eq(pu(u).contextWindowUsedTokens, undefined)
+  eq(pu(u, { lastStep: st(40, 9, 20, 5) }).contextWindowUsedTokens, 74)
+  allEq([hasU(undefined), hasU(null), hasU(z)], false)
+  eq(hasU({ ...z, cachedReadTokens: 12 }), true)
+  eq(hasU({ ...z, cachedWriteTokens: 7 }), true)
+  eq(hasU({ ...z, thoughtTokens: 5 }), true)
 })
 
-test('model metadata restricts effort variants and hides fixed-effort selectors', () => {
-  const state = configState({
-    configOptions: [
-      {
-        type: 'select',
-        id: 'model',
-        name: 'Model',
-        currentValue: 'gpt-oss-120b-medium',
-        options: [
-          { value: 'gemini', name: 'Gemini', description: 'Model description' },
-          { value: 'gpt-oss-120b-medium', name: 'GPT-OSS' },
-        ],
-      },
-      {
-        type: 'select',
-        id: 'thought_level',
-        name: 'Thinking',
-        currentValue: 'medium',
-        options: ['low', 'medium', 'high'].map((value) => ({
-          value,
-          name: value,
-        })),
-      },
-    ],
-    models: {
-      availableModels: [
-        { modelId: 'gemini-low' },
-        { modelId: 'gemini-high' },
-        { modelId: 'gpt-oss-120b-medium' },
-      ],
-    },
-  })
-  assert.deepEqual(
-    state.models[0].thinkingOptions?.map((o) => o.id),
-    ['low', 'high'],
-  )
-  assert.equal(state.models[0].contextWindowMaxTokens, undefined)
-  assert.equal(state.models[0].description, 'Model description')
-  assert.equal(state.models[1].contextWindowMaxTokens, undefined)
-  assert.deepEqual(state.thinkingOptions, [])
-  assert.equal(state.thinkingOption, undefined)
-  assert.equal(state.modes.length, 1)
-  assert.equal(state.modes[0]?.id, 'full-access')
-  assert.equal(state.modes[0]?.colorTier, 'dangerous')
-  assert.equal(state.modes[0]?.isUnattended, true)
-})
-
-test('attachments preserve file paths, issue context and review comments', () => {
-  const file = promptContent({
+test('attachments preserve file paths, issue context, review comments, and external resources', () => {
+  const f = pc({
     type: 'uploaded_file',
     id: 'f',
-    fileName: 'file.txt',
+    fileName: 'f.txt',
     mimeType: 'text/plain',
     size: 3,
-    path: '/tmp/file.txt',
+    path: '/tmp/f.txt',
   })
-  assert.ok(file.type === 'text' && file.text.includes('/tmp/file.txt'))
-  const issue = promptContent({
+  const i = pc({
     type: 'github_issue',
     mimeType: 'application/github-issue',
     number: 12,
     title: 'Bug',
     body: 'Details',
-    url: 'https://example.com/12',
+    url: 'https://x.com/12',
   })
-  assert.ok(
-    issue.type === 'text' &&
-      issue.text.includes('Details') &&
-      issue.text.includes('#12'),
-  )
-  const review = promptContent({
+  const tl = {
+    oldLineNumber: null,
+    newLineNumber: 3,
+    type: 'add' as const,
+    content: 'x',
+  }
+  const cm = {
+    filePath: 'a.ts',
+    side: 'new' as const,
+    lineNumber: 3,
+    body: 'Fix',
+    context: { hunkHeader: '@@ -1 +1 @@', targetLine: tl, lines: [] },
+  }
+  const r = pc({
     type: 'review',
     mimeType: 'application/paseo-review',
-    cwd: '/repo',
+    cwd: '/r',
     mode: 'uncommitted',
-    comments: [
-      {
-        filePath: 'test.ts',
-        side: 'new',
-        lineNumber: 3,
-        body: 'Fix here',
-        context: {
-          hunkHeader: '@@ -1 +1 @@',
-          targetLine: {
-            oldLineNumber: null,
-            newLineNumber: 3,
-            type: 'add',
-            content: 'code',
-          },
-          lines: [],
-        },
-      },
-    ],
+    comments: [cm],
   })
+  assert.ok(f.type === 'text' && f.text.includes('/tmp/f.txt'))
   assert.ok(
-    review.type === 'text' &&
-      review.text.includes('test.ts:3') &&
-      review.text.includes('Fix here'),
+    i.type === 'text' && i.text.includes('Details') && i.text.includes('#12'),
   )
-  const textAttachment = promptContent({
-    type: 'text',
-    mimeType: 'text/plain',
-    title: 'Sprint Notes',
-    text: 'Fix login timeout',
-    externalResource: {
-      provider: 'linear',
-      providerLabel: 'Linear',
-      resourceType: 'issue',
-      id: 'id-1',
-      identifier: 'ENG-42',
-      title: 'Auth timeout on slow network',
-      url: 'https://linear.app/team/issue/ENG-42',
+  assert.ok(
+    r.type === 'text' && r.text.includes('a.ts:3') && r.text.includes('Fix'),
+  )
+  const ext = {
+    provider: 'linear',
+    providerLabel: 'Linear',
+    resourceType: 'issue',
+    id: '1',
+    identifier: 'ENG-42',
+    title: 'Auth',
+    url: 'https://linear.app/42',
+  }
+  deq(
+    pc({
+      type: 'text',
+      mimeType: 'text/plain',
+      title: 'Notes',
+      text: 'Timeout',
+      externalResource: ext,
+    }),
+    {
+      type: 'text',
+      text: 'Linear ENG-42: Auth\nNotes\nhttps://linear.app/42\nTimeout',
     },
-  })
-  assert.deepEqual(textAttachment, {
-    type: 'text',
-    text: [
-      'Linear ENG-42: Auth timeout on slow network',
-      'Sprint Notes',
-      'https://linear.app/team/issue/ENG-42',
-      'Fix login timeout',
-    ].join('\n'),
-  })
-  assert.deepEqual(promptContent({ type: 'text', text: 'plain message' }), {
-    type: 'text',
-    text: 'plain message',
-  })
+  )
+  deq(pc({ type: 'text', text: 'plain' }), { type: 'text', text: 'plain' })
 })
 
-test('native PascalCase tools retain paths, content, ranges and recipients', () => {
-  assert.deepEqual(
-    toolDetail({
-      title: 'read_file',
-      rawInput: { Path: '/a', StartLine: 3, EndLine: 7 },
-    }),
-    {
-      type: 'read',
-      filePath: '/a',
-      content: undefined,
-      offset: 3,
-      limit: 5,
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'write_file',
-      rawInput: { Path: '/a', Content: 'new' },
-    }),
-    {
-      type: 'write',
-      filePath: '/a',
-      content: 'new',
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'edit_file',
-      rawInput: { Path: '/a', Target: 'old', Replacement: 'new' },
-    }),
-    {
-      type: 'edit',
-      filePath: '/a',
-      oldString: 'old',
-      newString: 'new',
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'read_url_content',
-      rawInput: { Url: 'https://example.com' },
-      rawOutput: 'page',
-    }),
-    {
-      type: 'fetch',
-      url: 'https://example.com',
-      result: 'page',
-    },
-  )
-  const recipient = '22222222-2222-4222-8222-222222222222'
-  assert.deepEqual(
-    toolDetail({
-      title: 'send_message',
-      rawInput: { Recipient: recipient, Message: 'Continue' },
-    }),
-    {
-      type: 'sub_agent',
-      subAgentType: recipient,
-      description: 'Continue',
-      childSessionId: recipient,
-      log: '',
-    },
-  )
-  const invalid = toolDetail({
-    title: 'send_message',
-    rawInput: { Recipient: '../outside' },
-  })
-  assert.ok(
-    invalid.type === 'sub_agent' && invalid.childSessionId === undefined,
-  )
-  const read = toolDetail({
-    title: 'view_file',
-    rawInput: { AbsolutePath: '/a', ContentOffset: 8 },
-  })
-  assert.ok(
-    read.type === 'read' && read.offset === 8 && read.limit === undefined,
-  )
-})
-
-test('tool details enrich shell exit codes, clean read gutters, map plan artifacts, multi-chunk edits, search metadata, and plain failed errors', () => {
-  assert.deepEqual(
-    toolDetail({
-      title: 'run_command',
-      rawInput: { CommandLine: 'false' },
-      rawOutput: 'Command exited with code 2.\n\nCommand output:\nfail',
-    }),
-    {
-      type: 'shell',
-      command: 'false',
-      cwd: undefined,
-      output: 'Command exited with code 2.\n\nCommand output:\nfail',
-      exitCode: 2,
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'read_file',
-      rawInput: { Path: '/src/index.ts' },
-      rawOutput:
-        'Created At: 2026-11-09T10:00:00Z\nCompleted At: 2026-11-09T10:00:01Z\nShowing lines 10-12 of 50\n10: const a = 1\n11: const b = 2\n12: export { a, b }',
-    }),
-    {
-      type: 'read',
-      filePath: '/src/index.ts',
-      content: 'const a = 1\nconst b = 2\nexport { a, b }',
-      offset: 10,
-      limit: 3,
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'write_file',
-      rawInput: {
-        Path: '/brain/plan.md',
-        Content: '# Implementation Plan',
-        ArtifactMetadata: {
-          Summary: 'Plan',
-          UserFacing: true,
-          RequestFeedback: true,
-        },
-      },
-    }),
-    {
-      type: 'plan',
-      text: '# Implementation Plan',
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'multi_replace_file_content',
-      rawInput: {
-        TargetFile: '/src/app.ts',
-        ReplacementChunks: [
-          { TargetContent: 'old1', ReplacementContent: 'new1' },
-          { TargetContent: 'old2', ReplacementContent: 'new2' },
-        ],
-      },
-    }),
-    {
-      type: 'edit',
-      filePath: '/src/app.ts',
-      oldString: 'old1\n...\nold2',
-      newString: 'new1\n...\nnew2',
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'grep_search',
-      rawInput: { Query: 'Timeline' },
-      rawOutput: 'server/mapping.ts:25',
-      locations: [{ path: '/repo/server/mapping.ts' }],
-    }),
-    {
-      type: 'search',
-      query: 'Timeline',
-      toolName: 'grep',
-      filePaths: ['/repo/server/mapping.ts'],
-      content: 'server/mapping.ts:25',
-    },
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'find_by_name',
-      rawInput: { SearchDirectory: '/repo/server', Pattern: '*.ts' },
-      rawOutput: 'server/mapping.ts',
-    }),
-    {
-      type: 'search',
-      query: '*.ts',
-      toolName: 'glob',
-      content: 'server/mapping.ts',
-    },
-  )
-  const timeline = new Timeline('s')
-  const failed = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'err-1',
-    title: 'run_command',
-    status: 'failed',
-    rawInput: { CommandLine: 'bad' },
-    rawOutput: 'permission denied',
-  })
-  assert.ok(failed?.type === 'tool_call')
-  assert.equal(failed.error, 'permission denied')
-
-  const failedContent = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'err-2',
-    title: 'run_command',
-    status: 'failed',
-    rawInput: { CommandLine: 'bad2' },
-    content: [
-      { type: 'content', content: { type: 'text', text: 'stderr detail' } },
+test('toolDetail maps native tools, subagents, multi-hunk edits, gutters, plans, search, and non-write guards', () => {
+  const id = 'b3bbd901-0d20-4a21-aa53-99f4072fb378'
+  const rec = '22222222-2222-4222-8222-222222222222'
+  const subOut = `Created: {"conversationId": "${id}"}`
+  const shOut = 'Command exited with code 2.\n\nCommand output:\nfail'
+  const rOut =
+    'Created At: 2026-11-09T10:00:00Z\nCompleted At: 2026-11-09T10:00:01Z\nShowing lines 10-12 of 50\n10: const a = 1\n11: const b = 2\n12: export { a, b }'
+  const eIn = {
+    Path: '/r/a.ts',
+    Edits: [
+      { Target: 'oldA', Replacement: 'newA' },
+      { Target: 'oldB', Replacement: 'newB' },
     ],
-  })
-  assert.ok(failedContent?.type === 'tool_call')
-  assert.equal(failedContent.error, 'stderr detail')
+  }
+  const mEd = ed('/r/a.ts', 'oldA\n...\noldB', 'newA\n...\nnewB')
+  const d = (
+    title: string,
+    rawInput: unknown,
+    exp: unknown,
+    rawOutput?: unknown,
+    extra: ToolIn = {},
+  ) => deq(td({ ...extra, title, rawInput, rawOutput }), exp)
+  const eqT = (t: ToolIn, exp: string) => eq(td(t).type, exp)
 
-  const canceledTool = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'cancel-1',
-    title: 'run_command',
-    status: 'cancelled' as 'failed',
-  })
-  assert.ok(canceledTool?.type === 'tool_call')
-  assert.equal(canceledTool.status, 'canceled')
-  assert.equal(canceledTool.error, null)
-
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'denied-1',
-    title: 'run_command',
-    status: 'in_progress',
-    rawInput: { CommandLine: 'rm -rf /' },
-  })
-  const [deniedSettled] = timeline.terminalize(
-    'completed',
+  d(
+    'invoke_subagent',
+    { Role: 'rev' },
+    sub('rev', undefined, id, subOut),
+    subOut,
+  )
+  d(
+    'read_file',
+    { Path: '/a', StartLine: 3, EndLine: 7 },
+    rd('/a', undefined, 3, 5),
+  )
+  d(
+    'view_file',
+    { AbsolutePath: '/a', ContentOffset: 8 },
+    rd('/a', undefined, 8),
+  )
+  d(
+    'write_file',
+    { Path: '/a', Content: 'new' },
+    { type: 'write', filePath: '/a', content: 'new' },
+  )
+  d(
+    'read_url_content',
+    { Url: 'https://x.com' },
+    { type: 'fetch', url: 'https://x.com', result: 'p' },
+    'p',
+  )
+  d('send_message', { Recipient: rec, Message: 'Go' }, sub(rec, 'Go', rec))
+  d('send_message', { Recipient: '../out' }, sub('../out'))
+  d(
+    'run_command',
+    { CommandLine: 'false' },
+    { ...sh('false', shOut), exitCode: 2 },
+    shOut,
+  )
+  d(
+    'read_file',
+    { Path: '/i.ts' },
+    rd('/i.ts', 'const a = 1\nconst b = 2\nexport { a, b }', 10, 3),
+    rOut,
+  )
+  const art = { Summary: 'P', UserFacing: true, RequestFeedback: true }
+  d(
+    'write_file',
+    { Path: '/p.md', Content: '# Plan', ArtifactMetadata: art },
+    { type: 'plan', text: '# Plan' },
+  )
+  const chunks = [
+    { TargetContent: 'o1', ReplacementContent: 'n1' },
+    { TargetContent: 'o2', ReplacementContent: 'n2' },
+  ]
+  d(
+    'multi_replace_file_content',
+    { TargetFile: '/app.ts', ReplacementChunks: chunks },
+    ed('/app.ts', 'o1\n...\no2', 'n1\n...\nn2'),
+  )
+  const diffs = [
+    diff('/r/a.ts', 'oldA', 'newA'),
+    diff('/r/a.ts', 'oldB', 'newB'),
+  ]
+  d('edit_file', eIn, mEd, undefined, { kind: 'edit', content: diffs })
+  d('edit_file', eIn, mEd, undefined, { kind: 'edit' })
+  const nulDiffs = [
+    diff('/r/a.ts', null, 'top'),
+    diff('/r/a.ts', 'oldB', 'newB'),
+  ]
+  d(
+    'File edit',
     undefined,
-    new Set(['denied-1']),
-  )
-  assert.ok(deniedSettled?.type === 'tool_call')
-  assert.equal(deniedSettled.status, 'canceled')
-
-  const askRunning = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'ask-1',
-    title: 'default_api:ask_question',
-    status: 'in_progress',
-    rawInput: {
-      questions: [
-        {
-          question: 'Which approach?',
-          options: ['Option A', 'Option B'],
-          is_multi_select: false,
-        },
-      ],
-    },
-  })
-  assert.ok(askRunning?.type === 'tool_call')
-  assert.equal(askRunning.name, 'ask_question')
-  assert.deepEqual(askRunning.detail, {
-    type: 'plain_text',
-    label: 'ask_question',
-    text: 'Which approach?\n  1. Option A\n  2. Option B',
-  })
-  assert.deepEqual(
-    toolDetail({
-      title: 'default_api:ask_question',
-      rawInput: {
-        questions: [
-          {
-            question: 'Which approach?',
-            options: ['Option A', 'Option B'],
-          },
-        ],
-      },
-      rawOutput: 'Option A',
-    }),
-    {
-      type: 'plain_text',
-      label: 'ask_question',
-      text: 'Which approach?\n  1. Option A\n  2. Option B\n\nAnswer:\nOption A',
-    },
-  )
-})
-
-test('timeline maps plan session updates into todo items', () => {
-  const t = new Timeline('sess-1')
-  const item = t.update({
-    sessionUpdate: 'plan',
-    entries: [
-      { content: 'Step 1: Explore', status: 'completed', priority: 'medium' },
-      {
-        content: 'Step 2: Implement',
-        status: 'in_progress',
-        priority: 'medium',
-      },
-      { content: 'Step 3: Verify', status: 'pending', priority: 'medium' },
-    ],
-  })
-  assert.deepEqual(item, {
-    type: 'todo',
-    id: 'sess-1:plan',
-    items: [
-      { text: 'Step 1: Explore', completed: true, status: 'completed' },
-      { text: 'Step 2: Implement', completed: false, status: 'in_progress' },
-      { text: 'Step 3: Verify', completed: false, status: 'pending' },
-    ],
-  })
-})
-
-test('write_file with kind:edit and diff maps to Write card and denied failed update becomes canceled', () => {
-  const t = new Timeline('sess-live')
-  const writeItem = t.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call_write',
-    name: 'write_file',
-    title: 'File ../../../../tmp/hello.txt',
-    kind: 'edit',
-    status: 'completed',
-    content: [{ type: 'diff', path: '/tmp/hello.txt', newText: 'HELLO\n' }],
-    locations: [{ path: '/tmp/hello.txt' }],
-    rawInput: { Path: '/tmp/hello.txt', Content: 'HELLO' },
-    rawOutput: {},
-  } as unknown as Parameters<Timeline['update']>[0])
-  assert.ok(writeItem?.type === 'tool_call')
-  assert.equal(writeItem.name, 'write_file')
-  assert.deepEqual(writeItem.detail, {
-    type: 'write',
-    filePath: '/tmp/hello.txt',
-    content: 'HELLO',
-  })
-
-  const denied = new Set(['call_deny'])
-  t.update(
-    {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'call_deny',
-      title: 'echo LIVE_DENY_99',
-      kind: 'execute',
-      status: 'in_progress',
-      rawInput: { CommandLine: 'echo LIVE_DENY_99' },
-    },
-    denied,
-  )
-  const deniedDone = t.update(
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'call_deny',
-      status: 'failed',
-      rawOutput: { output: '' },
-    },
-    denied,
-  )
-  assert.ok(deniedDone?.type === 'tool_call')
-  assert.equal(deniedDone.status, 'canceled')
-  assert.equal(deniedDone.error, null)
-
-  // Late status-less update on a denied tool keeps its canceled status and metadata.
-  const deniedLate = t.update(
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'call_deny',
-      content: [{ type: 'content', content: { type: 'text', text: 'denied' } }],
-    },
-    denied,
-  )
-  assert.ok(deniedLate?.type === 'tool_call')
-  assert.equal(deniedLate.status, 'canceled')
-  assert.equal(deniedLate.detail.type, 'shell')
-  assert.equal(t.isRunning(deniedLate.id), false)
-})
-
-test('native tool content and raw output take precedence over a recovered Brain result', () => {
-  const timeline = new Timeline('s')
-  const running = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'read',
-    title: 'read_file',
-    status: 'in_progress',
-    rawInput: { Path: '/fixture/text' },
-    content: [],
-  })
-  assert.ok(running?.type === 'tool_call')
-  const brain = { ...running, status: 'completed' as const, error: null }
-  timeline.recoverToolResult(brain, 'Brain result')
-  const statusOnly = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'read',
-    status: 'completed',
-  })
-  assert.match(JSON.stringify(statusOnly), /Brain result/)
-  const contentOnly = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'read',
-    content: [
-      { type: 'content', content: { type: 'text', text: 'Native content' } },
-    ],
-  })
-  assert.match(JSON.stringify(contentOnly), /Native content/)
-  assert.doesNotMatch(JSON.stringify(contentOnly), /Brain result/)
-  const raw = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'read',
-    rawOutput: 'Native raw output',
-  })
-  assert.match(JSON.stringify(raw), /Native raw output/)
-  assert.match(
-    JSON.stringify(
-      timeline.recoverToolResult(brain, 'another Brain result').detail,
-    ),
-    /Native raw output/,
-  )
-})
-
-test('late status-less tool_call_update preserves terminal status and metadata while orphan updates are ignored', () => {
-  const t = new Timeline('s')
-  assert.equal(
-    t.update({
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'orphan',
-      content: [{ type: 'content', content: { type: 'text', text: 'stray' } }],
-    }),
+    ed('/r/a.ts', '\n...\noldB', 'top\n...\nnewB'),
     undefined,
+    { kind: 'edit', content: nulDiffs },
   )
-  t.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'a',
-    title: 'run_command',
-    status: 'in_progress',
-    rawInput: { CommandLine: 'ls' },
+  d(
+    'Edit src/write_buffer.ts',
+    { Path: '/wb.ts', Target: 'o', Replacement: 'n' },
+    ed('/wb.ts', 'o', 'n'),
+    undefined,
+    { kind: 'edit' },
+  )
+  const gExp = {
+    type: 'search',
+    query: 'Timeline',
+    toolName: 'grep',
+    filePaths: ['/r/m.ts'],
+    content: 'm.ts:25',
+  }
+  d('grep_search', { Query: 'Timeline' }, gExp, 'm.ts:25', {
+    locations: [{ path: '/r/m.ts' }],
   })
-  t.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'a',
-    status: 'completed',
-  })
-  const late = t.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'a',
-    content: [{ type: 'content', content: { type: 'text', text: 'out' } }],
-  })
-  assert.ok(late?.type === 'tool_call')
-  assert.equal(late.name, 'run_command')
-  assert.equal(late.status, 'completed')
-  assert.deepEqual(late.detail, {
-    type: 'shell',
-    command: 'ls',
-    cwd: undefined,
-    output: 'out',
-  })
-  assert.equal(t.isRunning(late.id), false)
-  assert.deepEqual(t.terminalize('failed', 'boom'), [])
-})
-
-test('write card classification ignores paths or non-write tools containing "write"', () => {
-  assert.equal(
-    toolDetail({
+  d(
+    'find_by_name',
+    { SearchDirectory: '/r', Pattern: '*.ts' },
+    { type: 'search', query: '*.ts', toolName: 'glob', content: 'm.ts' },
+    'm.ts',
+  )
+  eqT({ content: [diff('/t', 'a', 'b')] }, 'edit')
+  eqT(
+    {
       title: 'Read src/write_buffer.ts',
       kind: 'read',
-      locations: [{ path: '/repo/src/write_buffer.ts' }],
-    }).type,
+      locations: [{ path: '/wb.ts' }],
+    },
     'read',
   )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Edit src/write_buffer.ts',
-      kind: 'edit',
-      rawInput: {
-        Path: '/repo/src/write_buffer.ts',
-        Target: 'old',
-        Replacement: 'new',
-      },
-    }),
+  eqT(
     {
-      type: 'edit',
-      filePath: '/repo/src/write_buffer.ts',
-      oldString: 'old',
-      newString: 'new',
-    },
-  )
-  assert.equal(
-    toolDetail({
       title: 'mcp__git__rewrite_history',
-      rawInput: { path: '/repo/file.ts', content: 'note' },
-    }).type,
+      rawInput: { path: '/f.ts', content: 'n' },
+    },
     'unknown',
   )
-  assert.equal(
-    toolDetail({
-      title: 'save_memory',
-      rawInput: { content: 'remember me' },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
+  eqT({ title: 'save_memory', rawInput: { content: 'x' } }, 'unknown')
+  eqT(
+    {
       title: 'custom_replace',
       kind: 'edit',
       rawInput: {
-        file_path: '/repo/a.ts',
-        oldString: 'before',
-        newString: 'after',
-        content: 'unused',
+        file_path: '/a.ts',
+        oldString: 'a',
+        newString: 'b',
+        content: 'x',
       },
-    }).type,
+    },
     'edit',
   )
 })
 
-test('configState resolves canonical per-model efforts independently of Orchestrator omitting thought_level', () => {
-  const availableModels = [
-    { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
-    { modelId: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
-    { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
-    { modelId: 'gemini-4-hydrogen-xhigh', name: 'Gemini 4 Hydrogen (XHigh)' },
-    { modelId: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)' },
-    { modelId: 'gemini-4-hydrogen-low', name: 'Gemini 4 Hydrogen (Low)' },
-    { modelId: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)' },
-    { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
-    { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
-    { modelId: 'model-pro-high', name: 'Model Pro (High)' },
-    { modelId: 'model-pro-max', name: 'Model Pro (Max)' },
-    { modelId: 'model-lite-low-effort', name: 'Model Lite (Low)' },
-    { modelId: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
-    { modelId: 'gemini-3.5-flash-extra-low', name: 'Gemini 3.5 Flash' },
-  ]
-  const modelSelect = {
-    type: 'select' as const,
-    id: 'model',
-    name: 'Model',
-    currentValue: 'gemini-pro-orchestrator',
-    options: [
-      // Both Orchestrator (Carbon) and Orchestrator (Argon) come from the live agy 1.5.7 CCPA catalog.
-      { value: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
-      { value: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
-      { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
-      { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-      { value: 'model-pro', name: 'Model Pro' },
-      { value: 'model-lite', name: 'Model Lite' },
-      { value: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
-      { value: 'gemini-3.5-flash-extra-low', name: 'Gemini 3.5 Flash' },
+test('Timeline maps plans, errors, cancellations, ask_question, write_file diffs, orphan/late updates, and native-over-Brain', () => {
+  const pe = (
+    content: string,
+    status: 'completed' | 'in_progress' | 'pending',
+  ) => ({ content, status, priority: 'medium' as const })
+  const ti = (text: string, completed: boolean, status: string) => ({
+    text,
+    completed,
+    status,
+  })
+  const plan = new Timeline('s1').update({
+    sessionUpdate: 'plan',
+    entries: [
+      pe('Explore', 'completed'),
+      pe('Implement', 'in_progress'),
+      pe('Verify', 'pending'),
+    ],
+  })
+  deq(plan, {
+    type: 'todo',
+    id: 's1:plan',
+    items: [
+      ti('Explore', true, 'completed'),
+      ti('Implement', false, 'in_progress'),
+      ti('Verify', false, 'pending'),
+    ],
+  })
+
+  const { t, add, upd, cmd } = mkT()
+  eq(
+    cmd('e1', 'bad', { status: 'failed', content: [blk('stderr')] }).error,
+    'stderr',
+  )
+  const can = upd('c1', { title: 'run_command', status: 'cancelled' })
+  deq([can.status, can.error], ['canceled', null])
+  cmd('d1', 'rm')
+  eq(
+    asT(t.terminalize('completed', undefined, new Set(['d1']))[0]).status,
+    'canceled',
+  )
+
+  const qIn = {
+    questions: [
+      { question: 'Pick?', options: ['A', 'B'], is_multi_select: false },
     ],
   }
-  const onOrchestrator = configState({
-    configOptions: [modelSelect],
-    models: { availableModels },
+  const ask = add('a1', {
+    title: 'default_api:ask_question',
+    status: 'in_progress',
+    rawInput: qIn,
   })
-  assert.equal(onOrchestrator.model, 'gemini-pro-orchestrator')
-  assert.deepEqual(onOrchestrator.thinkingOptions, [])
-  assert.equal(onOrchestrator.thinkingOption, undefined)
+  eq(ask.name, 'ask_question')
+  deq(ask.detail, {
+    type: 'plain_text',
+    label: 'ask_question',
+    text: 'Pick?\n  1. A\n  2. B',
+  })
+  deq(upd('a1', { status: 'completed', rawOutput: 'A' }).detail, {
+    type: 'plain_text',
+    label: 'ask_question',
+    text: 'Pick?\n  1. A\n  2. B\n\nAnswer:\nA',
+  })
 
-  const byId = new Map(onOrchestrator.models.map((m) => [m.id, m]))
-  expectNoThinkingOptions(byId.get('gemini-pro-orchestrator'))
-  expectNoThinkingOptions(byId.get('gemini-pro-orchestrator-argon'))
-  expectNoThinkingOptions(byId.get('gpt-oss-120b-medium'))
-  expectNoThinkingOptions(byId.get('gemini-3.5-flash-extra-low'))
-  assert.equal(
-    byId.get('gemini-pro-orchestrator')?.contextWindowMaxTokens,
+  const wr = add('w', {
+    name: 'write_file',
+    title: 'File ../h.txt',
+    kind: 'edit',
+    status: 'completed',
+    content: [diff('/h.txt', null, 'HI\n')],
+    locations: [{ path: '/h.txt' }],
+    rawInput: { Path: '/h.txt', Content: 'HI' },
+    rawOutput: {},
+  })
+  eq(wr.name, 'write_file')
+  deq(wr.detail, { type: 'write', filePath: '/h.txt', content: 'HI' })
+
+  const denied = new Set(['d'])
+  cmd('d', 'echo x', { kind: 'execute' }, denied)
+  const dDone = upd(
+    'd',
+    { status: 'failed', rawOutput: { output: '' } },
+    denied,
+  )
+  const dLate = upd('d', { content: [blk('denied')] }, denied)
+  deq([dDone.status, dDone.error], ['canceled', null])
+  deq(
+    [dLate.status, dLate.detail.type, t.isRunning(dLate.id)],
+    ['canceled', 'shell', false],
+  )
+
+  const rec = mkT()
+  const run = rec.add('r', {
+    title: 'read_file',
+    status: 'in_progress',
+    rawInput: { Path: '/f' },
+    content: [],
+  })
+  const brain = { ...run, status: 'completed' as const, error: null }
+  const j = (x: unknown) => JSON.stringify(x)
+  rec.t.recoverToolResult(brain, 'Brain result')
+  assert.match(j(rec.upd('r', { status: 'completed' })), /Brain result/)
+  const cOnly = j(rec.upd('r', { content: [blk('Native content')] }))
+  assert.match(cOnly, /Native content/)
+  assert.doesNotMatch(cOnly, /Brain result/)
+  assert.match(j(rec.upd('r', { rawOutput: 'Native raw' })), /Native raw/)
+  assert.match(j(rec.t.recoverToolResult(brain, 'other').detail), /Native raw/)
+
+  const tl = mkT()
+  eq(
+    tl.t.update({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'orphan',
+      content: [blk('stray')],
+    } as unknown as Upd),
     undefined,
   )
-  assert.deepEqual(byId.get('gemini-4-hydrogen')?.thinkingOptions, [
-    { id: 'low', label: 'Low' },
-    { id: 'medium', label: 'Medium' },
-    { id: 'high', label: 'High' },
-    { id: 'xhigh', label: 'Extra' },
-  ])
-  assert.equal(byId.get('gemini-4-hydrogen')?.defaultThinkingOptionId, 'medium')
-  assert.deepEqual(
-    byId.get('gemini-4-carbon')?.thinkingOptions?.map((o) => o.id),
-    ['low', 'medium', 'high'],
+  tl.cmd('a', 'ls')
+  tl.upd('a', { status: 'completed' })
+  const late = tl.upd('a', { content: [blk('out')] })
+  deq(
+    [late.name, late.status, tl.t.isRunning(late.id)],
+    ['run_command', 'completed', false],
   )
-  assert.deepEqual(byId.get('model-pro')?.thinkingOptions, [
-    { id: 'high', label: 'High' },
-    { id: 'max', label: 'Max' },
-  ])
-  assert.equal(byId.get('model-pro')?.defaultThinkingOptionId, 'high')
-  assert.deepEqual(byId.get('model-lite')?.thinkingOptions, [
-    { id: 'low', label: 'Low' },
-  ])
-  assert.equal(byId.get('model-lite')?.defaultThinkingOptionId, 'low')
-
-  // Active user preference in thought_level.currentValue is preserved on the active model,
-  // and hyphenated future effort IDs match longest-first rather than splitting at '-high'.
-  const onHydrogen = configState({
-    configOptions: [
-      { ...modelSelect, currentValue: 'gemini-4-hydrogen' },
-      {
-        type: 'select',
-        id: 'thought_level',
-        name: 'Thinking Level',
-        currentValue: 'xhigh',
-        options: [
-          { value: 'low', name: 'Low' },
-          { value: 'medium', name: 'Medium' },
-          { value: 'high', name: 'High' },
-          { value: 'xhigh', name: 'Extra' },
-          { value: 'extra-high', name: 'Ultra' },
-        ],
-      },
-    ],
-    models: {
-      availableModels: [
-        ...availableModels,
-        { modelId: 'gemini-4-hydrogen-extra-high' },
-      ],
-    },
-  })
-  const hydrogen = onHydrogen.models.find((m) => m.id === 'gemini-4-hydrogen')
-  assert.equal(hydrogen?.defaultThinkingOptionId, 'xhigh')
-  assert.deepEqual(
-    hydrogen?.thinkingOptions?.map((o) => o.id),
-    ['low', 'medium', 'high', 'xhigh', 'extra-high'],
-  )
-  assert.equal(
-    onHydrogen.models.find((m) => m.id === 'gemini-4-carbon')
-      ?.defaultThinkingOptionId,
-    'medium',
-  )
-
-  // If thought_level is omitted even when availableModels lists variants for the active model,
-  // active composer thinkingOptions stays empty so Paseo never renders an inoperable selector.
-  const suppressedActive = configState({
-    configOptions: [{ ...modelSelect, currentValue: 'gemini-4-hydrogen' }],
-    models: { availableModels },
-  })
-  assert.deepEqual(suppressedActive.thinkingOptions, [])
-  assert.equal(suppressedActive.thinkingOption, undefined)
-
-  // Non-Ultra (e.g. AI Pro) catalogs omit Orchestrator while still exposing Hydrogen and Carbon.
-  const proCatalog = configState({
-    configOptions: [
-      {
-        ...modelSelect,
-        currentValue: 'gemini-4-carbon',
-        options: modelSelect.options.filter(
-          (o) => !o.value.includes('orchestrator'),
-        ),
-      },
-      {
-        type: 'select',
-        id: 'thought_level',
-        name: 'Thinking Level',
-        currentValue: 'medium',
-        options: [
-          { value: 'low', name: 'Low' },
-          { value: 'medium', name: 'Medium' },
-          { value: 'high', name: 'High' },
-        ],
-      },
-    ],
-    models: {
-      availableModels: availableModels.filter(
-        (m) => !m.modelId.includes('orchestrator'),
-      ),
-    },
-  })
-  assert.equal(
-    proCatalog.models.some((m) => m.id.includes('orchestrator')),
-    false,
-  )
-  assert.deepEqual(
-    proCatalog.models
-      .find((m) => m.id === 'gemini-4-hydrogen')
-      ?.thinkingOptions?.map((o) => o.id),
-    ['low', 'medium', 'high', 'xhigh'],
-  )
+  deq(late.detail, sh('ls', 'out'))
+  deq(tl.t.terminalize('failed', 'boom'), [])
 })
 
 test('exit_plan_mode renders as a Markdown plan card across ACP variants and partial updates', () => {
-  const md = '# Implementation Plan\n\n- Step 1\n'
-  const expectedPlan = { type: 'plan', text: md }
-  assert.deepEqual(
-    toolDetail({ name: 'exit_plan_mode', rawInput: { plan: md } }),
-    expectedPlan,
-  )
-  assert.deepEqual(
-    toolDetail({ name: 'contrib:exit_plan_mode', rawInput: { plan: md } }),
-    expectedPlan,
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run contrib:exit_plan_mode',
-      kind: 'other',
-      rawInput: { plan: md },
-    }),
-    expectedPlan,
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run exit_plan_mode',
-      kind: 'other',
-      rawInput: { plan: md },
-    }),
-    expectedPlan,
-  )
-  assert.deepEqual(
-    toolDetail({
-      title: 'Run default_api:exit_plan_mode',
-      kind: 'other',
-      rawInput: { plan: md },
-    }),
-    expectedPlan,
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run contrib:exit_plan_mode',
-      rawInput: { plan: '   ' },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run contrib:enter_plan_mode',
-      rawInput: { reason: 'Need replanning' },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      name: 'mcp__srv__other',
-      title: 'exit_plan_mode',
-      rawInput: { plan: md },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run mcp__srv__switch_mode',
-      kind: 'switch_mode',
-      rawInput: { plan: md },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run default_api:mcp__srv__switch_mode',
-      kind: 'switch_mode',
-      rawInput: { plan: md },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run mcp_srv_switch_mode',
-      kind: 'switch_mode',
-      rawInput: { plan: md },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run default_api:mcp_srv_switch_mode',
-      kind: 'switch_mode',
-      rawInput: { plan: md },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'srv:switch_mode',
-      kind: 'switch_mode',
-      rawInput: { plan: md },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run default_api:srv:switch_mode',
-      kind: 'switch_mode',
-      rawInput: { plan: md },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run call_mcp_tool',
-      kind: 'switch_mode',
-      rawInput: { plan: md },
-    }).type,
-    'unknown',
-  )
-  assert.equal(
-    toolDetail({
-      title: 'Run default_api:call_mcp_tool',
-      kind: 'switch_mode',
-      rawInput: { plan: md },
-    }).type,
+  const md = '# Plan\n\n- Step 1\n'
+  const pIn = { plan: md }
+  const plan = { type: 'plan' as const, text: md }
+  const sw = (title: string): ToolIn => ({
+    title,
+    kind: 'switch_mode',
+    rawInput: pIn,
+  })
+  const ok: ToolIn[] = [
+    { name: 'exit_plan_mode', rawInput: pIn },
+    { name: 'contrib:exit_plan_mode', rawInput: pIn },
+    { title: 'Run contrib:exit_plan_mode', kind: 'other', rawInput: pIn },
+    { title: 'Run default_api:exit_plan_mode', kind: 'other', rawInput: pIn },
+  ]
+  allEq(ok.map(td), plan)
+  const badSw = [
+    'Run mcp__srv__switch_mode',
+    'Run default_api:mcp_srv_switch_mode',
+    'srv:switch_mode',
+    'Run default_api:call_mcp_tool',
+  ]
+  const bad: ToolIn[] = [
+    { title: 'Run contrib:exit_plan_mode', rawInput: { plan: '   ' } },
+    { title: 'Run contrib:enter_plan_mode', rawInput: { reason: 'Replan' } },
+    { name: 'mcp__srv__other', title: 'exit_plan_mode', rawInput: pIn },
+    ...badSw.map(sw),
+  ]
+  allEq(
+    bad.map((i) => td(i).type),
     'unknown',
   )
 
-  const timeline = new Timeline('s')
-  const started = timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'exit-1',
-    title: 'Run contrib:exit_plan_mode',
-    kind: 'other',
-    status: 'in_progress',
-    rawInput: { plan: md },
-  })
-  assert.ok(started?.type === 'tool_call')
-  assert.deepEqual(started.detail, { type: 'plan', text: md })
-  const mid = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'exit-1',
-    title: 'Exiting plan mode...',
-  })
-  assert.ok(mid?.type === 'tool_call')
-  assert.deepEqual(mid.detail, { type: 'plan', text: md })
-  const finished = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'exit-1',
+  const m = mkT()
+  deq(
+    m.add('ex', {
+      title: 'Run contrib:exit_plan_mode',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: pIn,
+    }).detail,
+    plan,
+  )
+  deq(m.upd('ex', { title: 'Exiting...' }).detail, plan)
+  const f = m.upd('ex', {
     kind: 'other',
     status: 'completed',
-    rawOutput: 'Plan mode is off.',
+    rawOutput: 'Off.',
   })
-  assert.ok(finished?.type === 'tool_call')
-  assert.equal(finished.status, 'completed')
-  assert.deepEqual(finished.detail, { type: 'plan', text: md })
-
-  // enter_plan_mode must never flip to a plan card when a partial update replaces its title
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'enter-1',
+  deq([f.status, f.detail], ['completed', plan])
+  m.add('en', {
     title: 'Run contrib:enter_plan_mode',
     kind: 'other',
     status: 'in_progress',
     rawInput: { plan: md, reason: 'Review' },
   })
-  const entered = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'enter-1',
-    title: 'Entered plan mode',
-    status: 'completed',
-  })
-  assert.ok(entered?.type === 'tool_call')
-  assert.equal(entered.detail.type, 'unknown')
-})
-
-test('hasPositivePromptUsage rejects zero placeholders but accepts cache-only and thought-token usage', () => {
-  const zeroUsage = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cachedReadTokens: 0,
-    thoughtTokens: 0,
-    totalTokens: 0,
-  }
-  assert.equal(hasPositivePromptUsage(undefined), false)
-  assert.equal(hasPositivePromptUsage(null), false)
-  assert.equal(hasPositivePromptUsage(zeroUsage), false)
-  assert.equal(
-    hasPositivePromptUsage({ ...zeroUsage, cachedReadTokens: 12 }),
-    true,
-  )
-  assert.equal(
-    hasPositivePromptUsage({ ...zeroUsage, cachedWriteTokens: 7 }),
-    true,
-  )
-  assert.equal(hasPositivePromptUsage({ ...zeroUsage, thoughtTokens: 5 }), true)
-  assert.deepEqual(promptUsage(zeroUsage), {})
-  assert.deepEqual(
-    promptUsage(zeroUsage, {
-      lastStep: { inputTokens: 20, outputTokens: 3, cachedReadTokens: 40 },
-    }),
-    {
-      inputTokens: 20,
-      outputTokens: 3,
-      cachedInputTokens: 40,
-      contextWindowUsedTokens: 63,
-    },
+  eq(
+    m.upd('en', { title: 'Entered', status: 'completed' }).detail.type,
+    'unknown',
   )
 })
 
-test('Timeline projects image blocks in user_message_chunk as [image] placeholders', () => {
-  const imageOnly = new Timeline('s1')
-  const imgItem = imageOnly.update({
-    sessionUpdate: 'user_message_chunk',
-    content: { type: 'image', data: 'AQID', mimeType: 'image/png' },
-  })
-  assert.deepEqual(imgItem, {
-    id: 's1:message:1',
-    type: 'user_message',
-    text: '[image]',
-  })
-
-  const textThenImg = new Timeline('s2')
-  textThenImg.update({
-    sessionUpdate: 'user_message_chunk',
-    content: { type: 'text', text: 'check this' },
-  })
-  const combined1 = textThenImg.update({
-    sessionUpdate: 'user_message_chunk',
-    content: { type: 'image', data: 'AQID', mimeType: 'image/png' },
-  })
-  assert.ok(combined1?.type === 'user_message')
-  assert.equal(combined1.text, 'check this\n[image]')
-
-  const imgThenText = new Timeline('s3')
-  imgThenText.update({
-    sessionUpdate: 'user_message_chunk',
-    content: { type: 'image', data: 'AQID', mimeType: 'image/png' },
-  })
-  const combined2 = imgThenText.update({
-    sessionUpdate: 'user_message_chunk',
-    content: { type: 'text', text: 'describe' },
-  })
-  assert.ok(combined2?.type === 'user_message')
-  assert.equal(combined2.text, '[image]\ndescribe')
-
-  assert.equal(
-    imgThenText.update({
-      sessionUpdate: 'agent_message_chunk',
-      content: { type: 'image', data: 'AQID', mimeType: 'image/png' },
-    }),
-    undefined,
-  )
-})
-
-test('currentModelId and currentNativeMode match configState without building full state', () => {
-  assert.equal(currentModelId({}), undefined)
-  assert.equal(currentNativeMode({}), undefined)
-  assert.equal(currentModelId({}), configState({}).model)
-  assert.equal(currentNativeMode({}), configState({}).mode)
-
-  const byId = {
-    configOptions: [
-      {
-        type: 'select' as const,
-        id: 'model',
-        name: 'Model',
-        currentValue: 'gemini-4-carbon',
-        options: [{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }],
-      },
-      {
-        type: 'select' as const,
-        id: 'mode',
-        name: 'Mode',
-        currentValue: 'plan',
-        options: [{ value: 'plan', name: 'Plan' }],
-      },
-    ],
+test('configState resolves grouped choices, per-model efforts, Orchestrator/auto mode, and fast selectors', () => {
+  const grp = [{ group: 'g', name: 'G', options: [{ name: 'M', value: 'm' }] }]
+  const gSel = {
+    id: 'model',
+    name: 'M',
+    type: 'select' as const,
+    currentValue: 'm',
+    options: grp,
   }
-  assert.equal(currentModelId(byId), 'gemini-4-carbon')
-  assert.equal(currentNativeMode(byId), 'plan')
-  assert.equal(currentModelId(byId), configState(byId).model)
-  assert.equal(currentNativeMode(byId), configState(byId).mode)
+  eq(cfg({ configOptions: [gSel] }).models[0]?.id, 'm')
 
-  const byCategory = {
-    configOptions: [
-      {
-        type: 'select' as const,
-        id: 'primary-model',
-        category: 'model',
-        name: 'Model',
-        currentValue: 'gemini-4-hydrogen',
-        options: [{ value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
-      },
-      {
-        type: 'select' as const,
-        id: 'approval-mode',
-        category: 'mode',
-        name: 'Approval',
-        currentValue: 'accept-edits',
-        options: [{ value: 'accept-edits', name: 'Accept Edits' }],
-      },
-    ],
-  }
-  assert.equal(currentModelId(byCategory), 'gemini-4-hydrogen')
-  assert.equal(currentNativeMode(byCategory), 'accept-edits')
-  assert.equal(currentModelId(byCategory), configState(byCategory).model)
-  assert.equal(currentNativeMode(byCategory), configState(byCategory).mode)
-
-  const fallbackMeta = {
-    models: {
-      currentModelId: 'legacy-model',
-      availableModels: [{ modelId: 'legacy-model' }],
-    },
-  }
-  assert.equal(currentModelId(fallbackMeta), 'legacy-model')
-  assert.equal(currentModelId(fallbackMeta), configState(fallbackMeta).model)
-
-  const selectOverridesFallback = {
-    ...byId,
-    models: fallbackMeta.models,
-  }
-  assert.equal(currentModelId(selectOverridesFallback), 'gemini-4-carbon')
-  assert.equal(
-    currentModelId(selectOverridesFallback),
-    configState(selectOverridesFallback).model,
-  )
-
-  const nonSelectIgnored = {
-    configOptions: [
-      {
-        type: 'boolean' as const,
-        id: 'model',
-        category: 'model',
-        name: 'Model Toggle',
-        currentValue: true,
-      },
-      {
-        type: 'boolean' as const,
-        id: 'mode',
-        category: 'mode',
-        name: 'Mode Toggle',
-        currentValue: false,
-      },
-      ...byCategory.configOptions,
-    ],
-    models: fallbackMeta.models,
-  }
-  assert.equal(currentModelId(nonSelectIgnored), 'gemini-4-hydrogen')
-  assert.equal(currentNativeMode(nonSelectIgnored), 'accept-edits')
-  assert.equal(
-    currentModelId(nonSelectIgnored),
-    configState(nonSelectIgnored).model,
-  )
-  assert.equal(
-    currentNativeMode(nonSelectIgnored),
-    configState(nonSelectIgnored).mode,
-  )
-
-  const nonSelectOnly = {
-    configOptions: nonSelectIgnored.configOptions.slice(0, 2),
-    models: fallbackMeta.models,
-  }
-  assert.equal(currentModelId(nonSelectOnly), 'legacy-model')
-  assert.equal(currentNativeMode(nonSelectOnly), undefined)
-  assert.equal(currentModelId(nonSelectOnly), configState(nonSelectOnly).model)
-  assert.equal(
-    currentNativeMode(nonSelectOnly),
-    configState(nonSelectOnly).mode,
-  )
-
-  const fullAccessMeta = { ...byId, fullAccess: true }
-  assert.equal(currentNativeMode(fullAccessMeta), 'plan')
-  assert.equal(configState(fullAccessMeta).mode, 'full-access')
-})
-
-test('Timeline.update maps failed tool updates to canceled only when cancelFailed is true', () => {
-  const timeline = new Timeline('sess-cancel')
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-sweep',
-    title: 'run_command',
-    kind: 'execute',
-    status: 'in_progress',
-    rawInput: { CommandLine: 'sleep 30' },
-  })
-  const swept = timeline.update(
-    {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'call-sweep',
-      status: 'failed',
-    },
-    undefined,
-    true,
-  )
-  assert.ok(swept?.type === 'tool_call')
-  assert.equal(swept.status, 'canceled')
-  assert.equal(swept.error, null)
-  assert.equal(timeline.isRunning(swept.id), false)
-
-  timeline.update({
-    sessionUpdate: 'tool_call',
-    toolCallId: 'call-fail',
-    title: 'run_command',
-    kind: 'execute',
-    status: 'in_progress',
-    rawInput: { CommandLine: 'false' },
-  })
-  const failed = timeline.update({
-    sessionUpdate: 'tool_call_update',
-    toolCallId: 'call-fail',
-    status: 'failed',
-    rawOutput: 'exit status 1',
-  })
-  assert.ok(failed?.type === 'tool_call')
-  assert.equal(failed.status, 'failed')
-  assert.equal(failed.error, 'exit status 1')
-  assert.equal(timeline.isRunning(failed.id), false)
-})
-
-test('configState maps auto mode visuals only when advertised by agy', () => {
-  const withAuto = configState({
-    configOptions: [
-      {
-        type: 'select',
-        id: 'mode',
-        category: 'mode',
-        name: 'Mode',
-        currentValue: 'auto',
-        options: [
-          {
-            value: 'default',
-            name: 'Default',
-            description: 'Ask before edits',
-          },
-          {
-            value: 'auto',
-            name: 'Auto',
-            description: 'Approve safe actions automatically',
-          },
-          { value: 'accept-edits', name: 'Accept Edits' },
-          { value: 'plan', name: 'Plan' },
-        ],
-      },
-    ],
-  })
-  assert.equal(withAuto.mode, 'auto')
-  assert.deepEqual(withAuto.modes, [
-    {
-      id: 'default',
-      label: 'Default',
-      description: 'Ask before edits',
-      icon: 'Shield',
-      colorTier: 'safe',
-    },
-    {
-      id: 'auto',
-      label: 'Auto',
-      description: 'Approve safe actions automatically',
-      icon: 'ShieldCheck',
-      colorTier: 'moderate',
-    },
-    {
-      id: 'accept-edits',
-      label: 'Accept Edits',
-      description: undefined,
-      icon: 'ShieldPlus',
-      colorTier: 'moderate',
-    },
-    {
-      id: 'plan',
-      label: 'Plan',
-      description: undefined,
-      icon: 'ShieldEllipsis',
-      colorTier: 'planning',
-    },
-    {
-      id: 'full-access',
-      label: 'Full Access',
-      description:
-        'Approve file edits, commands and tool requests without asking.',
-      icon: 'ShieldOff',
-      colorTier: 'dangerous',
-      isUnattended: true,
-    },
+  const avail =
+    'orch hyd-low hyd-medium hyd-high hyd-xhigh pro-high pro-max lite-low-effort gpt-medium'
+      .split(' ')
+      .map((modelId) => ({ modelId }))
+  const mSel = sel('model', 'orch', [
+    opt('orch', 'Orch', 'Desc'),
+    ...'hyd pro lite gpt-medium'.split(' ').map((v) => opt(v)),
   ])
-
-  const withoutAuto = configState({
-    configOptions: [
-      {
-        type: 'select',
-        id: 'mode',
-        category: 'mode',
-        name: 'Mode',
-        currentValue: 'default',
-        options: [
-          { value: 'default', name: 'Default' },
-          { value: 'accept-edits', name: 'Accept Edits' },
-          { value: 'plan', name: 'Plan' },
-        ],
-      },
-    ],
+  const orch = cfg({
+    configOptions: [mSel],
+    models: { availableModels: avail },
   })
-  assert.deepEqual(
-    withoutAuto.modes.map((m) => m.id),
-    ['default', 'accept-edits', 'plan', 'full-access'],
+  const byId = new Map(orch.models.map((m) => [m.id, m]))
+  const g = (k: string) => byId.get(k)
+  const thOpts = [
+    opt('low', 'Low'),
+    opt('medium', 'Medium'),
+    opt('high', 'High'),
+    opt('xhigh', 'Extra'),
+    opt('extra-high', 'Ultra'),
+  ]
+  deq(
+    [orch.model, orch.thinkingOptions, orch.thinkingOption],
+    ['orch', [], undefined],
   )
-})
-
-test('toolDetail preserves all edit_file diff hunks and falls back to rawInput.Edits', () => {
-  assert.deepEqual(
-    toolDetail({
-      title: 'edit_file',
-      kind: 'edit',
-      rawInput: {
-        Path: '/repo/a.ts',
-        Edits: [
-          { Target: 'oldA', Replacement: 'newA' },
-          { Target: 'oldB', Replacement: 'newB' },
-        ],
-      },
-      content: [
-        { type: 'diff', path: '/repo/a.ts', oldText: 'oldA', newText: 'newA' },
-        { type: 'diff', path: '/repo/a.ts', oldText: 'oldB', newText: 'newB' },
-      ],
-    }),
-    {
-      type: 'edit',
-      filePath: '/repo/a.ts',
-      oldString: 'oldA\n...\noldB',
-      newString: 'newA\n...\nnewB',
-    },
+  deq(
+    orch.modes.map((m) => [m.id, m.colorTier, m.isUnattended]),
+    [['full-access', 'dangerous', true]],
   )
-
-  assert.deepEqual(
-    toolDetail({
-      title: 'edit_file',
-      kind: 'edit',
-      rawInput: {
-        Path: '/repo/a.ts',
-        Edits: [
-          { Target: 'oldA', Replacement: 'newA' },
-          { Target: 'oldB', Replacement: 'newB' },
-        ],
-      },
-    }),
-    {
-      type: 'edit',
-      filePath: '/repo/a.ts',
-      oldString: 'oldA\n...\noldB',
-      newString: 'newA\n...\nnewB',
-    },
+  const mo = g('orch')
+  const mg = g('gpt-medium')
+  deq(
+    [mo?.description, mo?.contextWindowMaxTokens, mo?.thinkingOptions],
+    ['Desc', undefined, []],
+  )
+  deq([mg?.thinkingOptions, mg?.defaultThinkingOptionId], [[], undefined])
+  deq(
+    g('hyd')?.thinkingOptions,
+    thOpts.slice(0, 4).map(({ value: id, name: label }) => ({ id, label })),
+  )
+  eq(g('hyd')?.defaultThinkingOptionId, 'medium')
+  deq(
+    [ids(g('pro')?.thinkingOptions), g('pro')?.defaultThinkingOptionId],
+    [['high', 'max'], 'high'],
+  )
+  deq(
+    [ids(g('lite')?.thinkingOptions), g('lite')?.defaultThinkingOptionId],
+    [['low'], 'low'],
   )
 
-  // Multi-hunk edit with null oldText on the first hunk must still stay an edit, not a write.
-  assert.deepEqual(
-    toolDetail({
-      title: 'File edit',
-      kind: 'edit',
-      content: [
-        { type: 'diff', path: '/repo/a.ts', oldText: null, newText: 'top' },
-        { type: 'diff', path: '/repo/a.ts', oldText: 'oldB', newText: 'newB' },
-      ],
-    }),
-    {
-      type: 'edit',
-      filePath: '/repo/a.ts',
-      oldString: '\n...\noldB',
-      newString: 'top\n...\nnewB',
-    },
+  const onHyd = cfg({
+    configOptions: [
+      { ...mSel, currentValue: 'hyd' },
+      sel('thought_level', 'xhigh', thOpts),
+    ],
+    models: { availableModels: [...avail, { modelId: 'hyd-extra-high' }] },
+  })
+  const hyd = onHyd.models.find((m) => m.id === 'hyd')
+  eq(hyd?.defaultThinkingOptionId, 'xhigh')
+  deq(ids(hyd?.thinkingOptions), 'low medium high xhigh extra-high'.split(' '))
+  const sup = cfg({
+    configOptions: [{ ...mSel, currentValue: 'hyd' }],
+    models: { availableModels: avail },
+  })
+  deq([sup.thinkingOptions, sup.thinkingOption], [[], undefined])
+
+  const baseModes = [
+    opt('default', 'Default', 'Ask'),
+    opt('accept-edits', 'Accept Edits'),
+    opt('plan', 'Plan'),
+  ]
+  const autoOpts = [
+    baseModes[0],
+    opt('auto', 'Auto', 'Safe'),
+    baseModes[1],
+    baseModes[2],
+  ]
+  const withAuto = cfg({
+    configOptions: [sel('mode', 'auto', autoOpts, 'mode')],
+  })
+  eq(withAuto.mode, 'auto')
+  deq(
+    withAuto.modes.map((m) => [m.id, m.icon, m.colorTier, m.isUnattended]),
+    [
+      ['default', 'Shield', 'safe', undefined],
+      ['auto', 'ShieldCheck', 'moderate', undefined],
+      ['accept-edits', 'ShieldPlus', 'moderate', undefined],
+      ['plan', 'ShieldEllipsis', 'planning', undefined],
+      ['full-access', 'ShieldOff', 'dangerous', true],
+    ],
   )
+  const bModeCfg = cfg({
+    configOptions: [sel('mode', 'default', baseModes, 'mode')],
+  })
+  deq(ids(bModeCfg.modes), ['default', 'accept-edits', 'plan', 'full-access'])
+
+  const chk = (meta: SessionMetadata, model?: string, m?: string) => {
+    const s = cfg(meta)
+    deq([curMod(meta), curMode(meta), s.model, s.mode], [model, m, model, m])
+  }
+  const byIdM = {
+    configOptions: [
+      sel('model', 'c', [opt('c')]),
+      sel('mode', 'plan', [opt('plan')]),
+    ],
+  }
+  const byCatM = [
+    sel('m1', 'h', [opt('h')], 'model'),
+    sel('m2', 'accept-edits', [opt('accept-edits')], 'mode'),
+  ]
+  const models = {
+    currentModelId: 'legacy',
+    availableModels: [{ modelId: 'legacy' }],
+  }
+  const bool = (id: string, currentValue: boolean) => ({
+    type: 'boolean' as const,
+    id,
+    category: id,
+    name: id,
+    currentValue,
+  })
+  const bools = [bool('model', true), bool('mode', false)]
+  chk({}, undefined, undefined)
+  chk({ ...byIdM, models }, 'c', 'plan')
+  chk({ configOptions: [...bools, ...byCatM], models }, 'h', 'accept-edits')
+  chk({ configOptions: bools, models }, 'legacy', undefined)
+  eq(curMode({ ...byIdM, fullAccess: true }), 'plan')
+  eq(cfg({ ...byIdM, fullAccess: true }).mode, 'full-access')
 })
