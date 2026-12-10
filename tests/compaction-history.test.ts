@@ -581,6 +581,10 @@ test('real AGY transcript shapes, bindAcpTools alignment, mixed batches, checkpo
     ['c1', 'c2', undefined, undefined],
   )
   deq(al([pR(10, undefined, '/b')], ['p1', 'p2']), ['p2'])
+  deq(
+    al([pR(0, undefined, '/a'), pR(2, undefined, '/b')], ['c1', 'c2', 'c3']),
+    ['c1', 'c2'],
+  )
   const bad = (s: number) => gen(s, 'Error invalid tool call', 'INVALID')
   deq(al([pR(0, undefined, '/a'), bad(1), pR(2, undefined, '/b')], ['c1']), [
     undefined,
