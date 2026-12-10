@@ -10,7 +10,7 @@ The plugin coordinates three local `agy` planes:
 2. **Brain directory (`<appDataDir>/brain/<nativeId>/.system_generated/`):** JSONL transcript (`logs/transcript_full.jsonl`), inbox (`messages/*.json`, `read.json`), and subagents (`subagents/*.json`) for post-RPC Reactive Wakeup, background settlement, result/child recovery, and per-step token snapshots.
 3. **Conversation SQLite DB (`<appDataDir>/conversations/<nativeId>.db`):** Read-only source for server compaction windows (`gen_metadata`) and hidden upstream API errors (`steps` `step_type = 17` / `refusal`).
 
-All filesystem and SQLite paths enforce realpath containment (`isContainedIn`, `resolveBrainPath`) with `lstat` checks rejecting symlink leaves and symlinked `appDataDir` roots (`BrainEscapeError`). Brain inbox scans reject escapes but skip entries that are not regular files, so a stray `*.json` directory or FIFO cannot abort the whole read.
+All filesystem and SQLite paths enforce realpath containment (`isContainedIn`, `resolveBrainPath`) with `lstat` checks rejecting symlink leaves and symlinked `appDataDir` roots (`BrainEscapeError`). Brain directory scans (`messages/`, `subagents/`) reject escapes but skip entries that are not regular files, so a stray `*.json` directory or FIFO cannot abort the whole read.
 
 ## Identity model
 

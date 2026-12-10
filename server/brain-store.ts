@@ -202,11 +202,11 @@ const resolveBrainPath = async (root: string, id: string, sub: string) =>
   realUnder(await realpath(root), id, '.system_generated', sub)
 
 /**
- * Directory scans see agy-managed, externally writable entries, so they must
- * only reject escapes and skip anything that is not a message file: a stray
- * `*.json` directory or FIFO must not abort the whole inbox read.
- * `safeLstat` keeps the stricter leaf-is-a-regular-file contract for the
- * conversation DB, where that type check is part of the data contract.
+ * Directory scans (`messages/`, `subagents/`) see agy-managed, externally
+ * writable entries, so they must only reject escapes and skip anything that is
+ * not a regular file: a stray `*.json` directory or FIFO must not abort the
+ * whole scan. `safeLstat` keeps the stricter leaf-is-a-regular-file contract
+ * for the conversation DB, where that type check is part of the data contract.
  */
 async function readBrainEntry(p: string): Promise<boolean> {
   const st = await lstat(p)
