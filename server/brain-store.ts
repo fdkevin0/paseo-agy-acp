@@ -201,6 +201,19 @@ async function realUnder(base: string, ...parts: string[]) {
 const resolveBrainPath = async (root: string, id: string, sub: string) =>
   realUnder(await realpath(root), id, '.system_generated', sub)
 
+/**
+ * Directory scans see agy-managed, externally writable entries, so they must
+ * only reject escapes and skip anything that is not a message file: a stray
+ * `*.json` directory or FIFO must not abort the whole inbox read.
+ * `safeLstat` keeps the stricter leaf-is-a-regular-file contract for the
+ * conversation DB, where that type check is part of the data contract.
+ */
+async function readBrainEntry(p: string): Promise<boolean> {
+  const st = await lstat(p)
+  if (st.isSymbolicLink()) throw new BrainEscapeError()
+  return st.isFile()
+}
+
 async function readBrainDir(root: string, id: string, sub: string) {
   if (!c.sessionIdPattern.test(id)) return []
   try {
@@ -212,8 +225,8 @@ async function readBrainDir(root: string, id: string, sub: string) {
         .map(async (name) => {
           try {
             const p = join(dir, name)
-            await safeLstat(p, false)
-            out.push([name, c.record(JSON.parse(await readFile(p, 'utf8')))])
+            if (await readBrainEntry(p))
+              out.push([name, c.record(JSON.parse(await readFile(p, 'utf8')))])
           } catch (e) {
             if (e instanceof BrainEscapeError) throw e
           }

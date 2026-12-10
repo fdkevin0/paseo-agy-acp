@@ -667,6 +667,10 @@ export function bindAcpTools(
     }
   }
   const all = [...acpIds],
+    // ACP ids only exist for calls the agent actually issued, so an INVALID
+    // slot never consumed one: size the replay tail window by valid slots, not
+    // total slots, or every row after the first INVALID slot shifts by one.
+    // `firstStep > 0` keeps step-0 spawn prompts from shifting the window.
     valid = slots.filter((s) => !s[1]).length,
     acp =
       o.replay && valid < all.length && (firstStep ?? 0) > 0

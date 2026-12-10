@@ -602,6 +602,8 @@ test('resolveChildTurnState and readTurnBoundaryBefore correlate turns, recover 
   deq(await f.bound(C, 2), { boundary: -1, ready: true })
   await f.del(C, P, 0, 'sp', { id: 'ic', name: 'invoke_subagent' })
   deq(await f.bound(C, 2), { boundary: 1, ready: true })
+  await fs.mkdir(join(mDir, 'junk.json'))
+  deq(await f.bound(C, 2), { boundary: 1, ready: true })
 
   const [rp, rw, bad, esc] = ids(4)
   const rp0 = [usr(0, 't1'), done(1), usr(2, 't2')]

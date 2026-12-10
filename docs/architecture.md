@@ -10,7 +10,7 @@ The plugin coordinates three local `agy` planes:
 2. **Brain directory (`<appDataDir>/brain/<nativeId>/.system_generated/`):** JSONL transcript (`logs/transcript_full.jsonl`), inbox (`messages/*.json`, `read.json`), and subagents (`subagents/*.json`) for post-RPC Reactive Wakeup, background settlement, result/child recovery, and per-step token snapshots.
 3. **Conversation SQLite DB (`<appDataDir>/conversations/<nativeId>.db`):** Read-only source for server compaction windows (`gen_metadata`) and hidden upstream API errors (`steps` `step_type = 17` / `refusal`).
 
-All filesystem and SQLite paths enforce realpath containment (`isContainedIn`, `resolveBrainPath`) with `lstat` checks rejecting symlink leaves and symlinked `appDataDir` roots (`BrainEscapeError`).
+All filesystem and SQLite paths enforce realpath containment (`isContainedIn`, `resolveBrainPath`) with `lstat` checks rejecting symlink leaves and symlinked `appDataDir` roots (`BrainEscapeError`). Brain inbox scans reject escapes but skip entries that are not regular files, so a stray `*.json` directory or FIFO cannot abort the whole read.
 
 ## Identity model
 
@@ -71,7 +71,7 @@ All filesystem and SQLite paths enforce realpath containment (`isContainedIn`, `
 
 ## History replay alignment and SQLite inspection
 
-- **Replay (`server/history.ts`):** Preserves ACP snapshots and order. Tools carry verified identity provenance (`tool_id` | `step_metadata` | `acp_input`); shared `bindAcpTools` skips `GENERIC` `INVALID` rows and aligns forked suffixes. `mergeCompactionHistory` inserts checkpoints only into gaps proved by verified tool IDs or unique normalized text; unlocated checkpoints emit one timestamp-less info notice. Supplied ACP outputs/errors take precedence over Brain recovery.
+- **Replay (`server/history.ts`):** Preserves ACP snapshots and order. Tools carry verified identity provenance (`tool_id` | `step_metadata` | `acp_input`); shared `bindAcpTools` skips `GENERIC` `INVALID` rows and aligns forked suffixes, sizing the replay tail window by valid (non-`INVALID`) slots because an `INVALID` call never consumed an ACP id. `mergeCompactionHistory` inserts checkpoints only into gaps proved by verified tool IDs or unique normalized text; unlocated checkpoints emit one timestamp-less info notice. Supplied ACP outputs/errors take precedence over Brain recovery.
 - **SQLite (`server/brain-store.ts`):** Enforces realpath containment, rejects symlinks on `conversations/`, `<id>.db`, `-wal`, and `-shm`, verifies `(dev, ino)` parity, and opens read-only with a 50 ms busy timeout (fail-closed on missing tables/corruption).
   - `readConversationCompactionWindow`: Scans `gen_metadata` by `idx DESC` above monotonic `genIdx`, breaking immediately on `maxTokens` while continuing past `estimatedTokens`-only rows so newer estimates pair with the active model's window without leaking older estimates across model switches.
   - `readConversationStepError` / `classifyStepError`: Diffs `steps` against `captureConversationStepBaseline` both while `settleBrainTurn` waits on unsettled turns (throttled every 1 s and before stalls) and post-settle to classify hidden `step_type = 17` / `refusal` errors (`QUOTA_EXHAUSTED` with reset times / retry delays, `INVALID_THINKING_SIGNATURE`, structured `agy` API errors), decoding protobuf `short_error` (`[24, 3, 2]`, tolerating `substr` container truncation) so retry warnings are not misclassified as terminal failures.
