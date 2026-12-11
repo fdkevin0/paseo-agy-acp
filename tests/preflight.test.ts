@@ -1,53 +1,88 @@
-import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  mkdtemp,
+  access,
+  chmod,
   mkdir,
-  writeFile,
   readFile,
   rename,
-  chmod,
-  access,
-  symlink,
   rm,
+  symlink,
+  writeFile,
 } from 'node:fs/promises'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { test } from 'node:test'
 import { mergeEnv } from '../server/common.ts'
 import {
-  binaryFingerprint,
-  catalogCacheKey,
+  DATA_DIR_FLAG_RE,
   dataDirectory,
   inspectInstallation,
   providerStatus,
   removeSessionArtifacts,
-  resolveCatalogCacheKey,
+  resolveCatalogCacheKey as cacheKey,
   resolveSpawnCwd,
 } from '../server/preflight.ts'
+import { deq, eq, tmpDir } from './helpers.ts'
 
+const neq = (a: unknown, b: unknown) => assert.notEqual(a, b)
 const id = '11111111-1111-4111-8111-111111111111'
+type Launch = ReturnType<typeof mkL>
 
-test('catalog key is environment-order independent and includes launch differences', () => {
-  const launch = { command: 'agy', args: ['acp'], env: { A: 'a', B: 'b' } }
-  assert.equal(
-    catalogCacheKey(launch),
-    catalogCacheKey({ ...launch, env: { B: 'b', A: 'a' } }),
+const mkL = (
+  command: string,
+  env: Record<string, string> = {},
+  args = ['acp'],
+) => ({ command, args, env })
+
+async function wrBin(path: string, script: string) {
+  await writeFile(`${path}.next`, script, { mode: 0o755 })
+  await rename(`${path}.next`, path)
+}
+
+async function assertUnavail(launch: Launch, re: RegExp) {
+  const st = await providerStatus(launch)
+  eq(st.available, false)
+  assert.match(st.diagnostic ?? '', re)
+}
+
+async function assertInval(
+  bin: string,
+  launch: Launch,
+  mut: () => Promise<unknown>,
+  re: RegExp,
+) {
+  await wrBin(bin, '#!/bin/sh\necho "1.5.16"\n')
+  eq((await providerStatus(launch)).available, true)
+  await mut()
+  await assertUnavail(launch, re)
+}
+
+async function keyChanges(
+  launch: Launch,
+  mut: () => Promise<unknown>,
+  plat?: NodeJS.Platform,
+) {
+  const before = await cacheKey(launch, plat)
+  await mut()
+  const after = await cacheKey(launch, plat)
+  neq(after, before)
+  return { before, after }
+}
+
+const rejectCwd = (cwd: string, l: Launch, allowMissingCwd = false) =>
+  assert.rejects(
+    resolveSpawnCwd(cwd, l, { allowMissingCwd }),
+    /Working directory does not exist/,
   )
-  assert.notEqual(
-    catalogCacheKey(launch),
-    catalogCacheKey({ ...launch, args: ['acp', '--sandbox'] }),
-  )
-  assert.notEqual(
-    catalogCacheKey(launch),
-    catalogCacheKey({ ...launch, env: { A: 'changed', B: 'b' } }),
-  )
-  assert.notEqual(
-    catalogCacheKey(launch, '1.5.16'),
-    catalogCacheKey(launch, '1.5.17'),
-  )
-  assert.equal(
+
+test('catalog key is environment-order independent and includes launch differences', async () => {
+  const l = mkL('/nonexistent/agy-key-test', { A: 'a', B: 'b' })
+  const base = await cacheKey(l)
+  eq(base, await cacheKey({ ...l, env: { B: 'b', A: 'a' } }))
+  neq(base, await cacheKey({ ...l, args: ['acp', '--sandbox'] }))
+  neq(base, await cacheKey({ ...l, env: { A: 'changed', B: 'b' } }))
+  eq(
     dataDirectory({
-      ...launch,
+      ...l,
       args: [
         'acp',
         '--gemini-dir=/tmp/test-gemini',
@@ -57,655 +92,317 @@ test('catalog key is environment-order independent and includes launch differenc
     }),
     '/tmp/test-gemini/custom',
   )
-})
-
-test('catalog cleanup removes only its closed session and refuses symlinks', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-cleanup-'))
-  try {
-    const data = join(root, 'app')
-    await mkdir(join(data, 'conversations'), { recursive: true })
-    await mkdir(join(data, 'brain', id), { recursive: true })
-    await writeFile(join(data, 'conversations', `${id}.db`), 'temporary')
-    await writeFile(join(data, 'conversations', 'keep.db'), 'keep')
-    await removeSessionArtifacts(data, id)
-    await assert.rejects(access(join(data, 'brain', id)))
-    await assert.rejects(access(join(data, 'conversations', `${id}.db`)))
-    assert.equal(
-      await readFile(join(data, 'conversations', 'keep.db'), 'utf8'),
-      'keep',
-    )
-    await assert.rejects(removeSessionArtifacts(data, '../escape'), /Unsafe/)
-    await symlink(
-      join(data, 'conversations', 'keep.db'),
-      join(data, 'conversations', `${id}.db`),
-    )
-    await assert.rejects(removeSessionArtifacts(data, id), /symlink/)
-    await rm(join(data, 'conversations', `${id}.db`))
-    const outside = join(root, 'outside')
-    await mkdir(outside)
-    await writeFile(join(outside, `${id}.db`), 'outside')
-    await rm(join(data, 'conversations'), { recursive: true })
-    await symlink(outside, join(data, 'conversations'))
-    await removeSessionArtifacts(data, id)
-    assert.equal(await readFile(join(outside, `${id}.db`), 'utf8'), 'outside')
-
-    // Symlinked appData root itself must never be traversed into external directories.
-    const externalApp = join(root, 'external-app')
-    await mkdir(join(externalApp, 'conversations'), { recursive: true })
-    await writeFile(
-      join(externalApp, 'conversations', `${id}.db`),
-      'keep-external',
-    )
-    const linkedApp = join(root, 'linked-app')
-    await symlink(externalApp, linkedApp)
-    await removeSessionArtifacts(linkedApp, id)
-    assert.equal(
-      await readFile(join(externalApp, 'conversations', `${id}.db`), 'utf8'),
-      'keep-external',
-    )
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('status reports missing executable clearly', async () => {
-  const status = await providerStatus({
-    command: '/nonexistent/agy-test',
-    args: [],
-    env: {},
-  })
-  assert.equal(status.available, false)
-  assert.match(status.diagnostic ?? '', /Cannot run agy/)
-})
-
-test('providerStatus accepts version >= 1.5.16, coalesces concurrent probes, caches unchanged binaries, and invalidates on removal', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-version-ok-'))
-  const fakeBin = join(tmp, 'fake-agy')
-  const log = join(tmp, 'calls')
-  const launch = { command: fakeBin, args: [], env: {} }
-  await writeFile(
-    fakeBin,
-    `#!/bin/sh\necho call >> "${log}"\necho "agy 1.5.16"\n`,
-    { mode: 0o755 },
+  eq(
+    dataDirectory({
+      ...l,
+      args: [
+        'acp',
+        '--gemini-dir=/tmp/test-gemini',
+        '--app-data_dir',
+        'bad1',
+        '--app_data-dir=bad2',
+      ],
+    }),
+    '/tmp/test-gemini/antigravity-cli',
   )
-  try {
-    const [first, second] = await Promise.all([
-      providerStatus(launch),
-      providerStatus(launch),
-    ])
-    assert.equal(first.available, true)
-    assert.equal(first.diagnostic, undefined)
-    assert.equal(second.available, true)
-    assert.equal(await readFile(log, 'utf8'), 'call\n')
-
-    const cachedStatus = await providerStatus(launch)
-    assert.equal(cachedStatus.available, true)
-    assert.equal(await readFile(log, 'utf8'), 'call\n')
-
-    await rm(fakeBin)
-
-    const removed = await providerStatus(launch)
-    assert.equal(removed.available, false)
-    assert.match(removed.diagnostic ?? '', /Cannot run agy/)
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
+  eq(DATA_DIR_FLAG_RE.test('--app-data-dir'), true)
+  eq(DATA_DIR_FLAG_RE.test('--app_data_dir'), true)
+  eq(DATA_DIR_FLAG_RE.test('--app-data_dir'), false)
+  eq(DATA_DIR_FLAG_RE.test('--app_data-dir'), false)
 })
 
-test('providerStatus rejects version < 1.5.16', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-version-old-'))
-  const fakeBin = join(tmp, 'fake-agy-old')
-  await writeFile(fakeBin, '#!/bin/sh\necho "agy 1.5.15"\n', { mode: 0o755 })
-  try {
-    const status = await providerStatus({
-      command: fakeBin,
-      args: [],
-      env: {},
-    })
-    assert.equal(status.available, false)
-    assert.match(status.diagnostic ?? '', /too old; requires >=1\.5\.16/)
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
+test('catalog cleanup removes only its closed session and refuses symlinks', async (t) => {
+  const root = await tmpDir(t, 'agy-cleanup-')
+  const [data, conv] = [join(root, 'app'), join(root, 'app', 'conversations')]
+  await mkdir(conv, { recursive: true })
+  await mkdir(join(data, 'brain', id), { recursive: true })
+  await writeFile(join(conv, `${id}.db`), 'tmp')
+  await writeFile(join(conv, 'keep.db'), 'keep')
+
+  await removeSessionArtifacts(data, id)
+  await assert.rejects(access(join(data, 'brain', id)))
+  await assert.rejects(access(join(conv, `${id}.db`)))
+  eq(await readFile(join(conv, 'keep.db'), 'utf8'), 'keep')
+  await assert.rejects(removeSessionArtifacts(data, '../escape'), /Unsafe/)
+
+  await symlink(join(conv, 'keep.db'), join(conv, `${id}.db`))
+  await assert.rejects(removeSessionArtifacts(data, id), /symlink/)
+  await rm(join(conv, `${id}.db`))
+
+  const outside = join(root, 'outside')
+  await mkdir(outside)
+  await writeFile(join(outside, `${id}.db`), 'outside')
+  await rm(conv, { recursive: true })
+  await symlink(outside, conv)
+  await removeSessionArtifacts(data, id)
+  eq(await readFile(join(outside, `${id}.db`), 'utf8'), 'outside')
+
+  const ext = join(root, 'ext-app')
+  await mkdir(join(ext, 'conversations'), { recursive: true })
+  await writeFile(join(ext, 'conversations', `${id}.db`), 'keep-ext')
+  await symlink(ext, join(root, 'linked-app'))
+  await removeSessionArtifacts(join(root, 'linked-app'), id)
+  eq(await readFile(join(ext, 'conversations', `${id}.db`), 'utf8'), 'keep-ext')
 })
 
-test('providerStatus reports diagnostic when version cannot be parsed', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-version-unparseable-'))
-  const fakeBin = join(tmp, 'fake-agy-bad')
-  await writeFile(fakeBin, '#!/bin/sh\necho "hello world"\n', { mode: 0o755 })
-  try {
-    const status = await providerStatus({
-      command: fakeBin,
-      args: [],
-      env: {},
-    })
-    assert.equal(status.available, false)
-    assert.match(status.diagnostic ?? '', /Could not determine agy version/)
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
+test('providerStatus validates version, coalesces/caches probes, and invalidates immediately on changes', async (t) => {
+  await assertUnavail(mkL('/nonexistent/agy-test', {}, []), /Cannot run agy/)
+
+  const tmp = await tmpDir(t, 'agy-version-')
+  const [bin, log] = [join(tmp, 'fake-agy'), join(tmp, 'calls')]
+  const l = mkL(bin, {}, [])
+  await wrBin(bin, `#!/bin/sh\necho call >> "${log}"\necho "agy 1.5.16"\n`)
+
+  const [first, second] = await Promise.all([
+    providerStatus(l),
+    providerStatus(l),
+  ])
+  deq(first, { available: true })
+  eq(second.available, true)
+  eq(await readFile(log, 'utf8'), 'call\n')
+  eq((await providerStatus(l)).available, true)
+  eq(await readFile(log, 'utf8'), 'call\n')
+
+  await rm(bin)
+  await assertUnavail(l, /Cannot run agy/)
+  await assertInval(
+    bin,
+    l,
+    () => wrBin(bin, '#!/bin/sh\necho "agy 1.5.15"\n'),
+    /too old; requires >=1\.5\.16/,
+  )
+  await assertInval(
+    bin,
+    l,
+    () => wrBin(bin, '#!/bin/sh\necho "agy 1.5.16-rc.1" >&2\n'),
+    /too old; requires >=1\.5\.16/,
+  )
+  await assertInval(
+    bin,
+    l,
+    () => wrBin(bin, '#!/bin/sh\necho "hello world"\n'),
+    /Could not determine agy version/,
+  )
+  await assertInval(
+    bin,
+    l,
+    () => wrBin(bin, '#!/bin/sh\nexit 1\n'),
+    /Cannot run agy/,
+  )
+  await assertInval(bin, l, () => chmod(bin, 0o644), /Cannot run agy/)
+
+  const dd = dataDirectory(
+    mkL('agy', { HOME: '/tmp/home-test' }, ['acp', '--gemini-dir', '--stdio']),
+    {},
+    '/tmp',
+  )
+  eq(dd, '/tmp/home-test/.gemini/antigravity-cli')
 })
 
-test('providerStatus rejects 1.5.16 pre-release builds and dataDirectory ignores flag-like missing values', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-version-pre-'))
-  const fakeBin = join(tmp, 'fake-agy-pre')
-  await writeFile(fakeBin, '#!/bin/sh\necho "agy 1.5.16-rc.1" >&2\n', {
-    mode: 0o755,
-  })
-  try {
-    const status = await providerStatus({
-      command: fakeBin,
-      args: [],
-      env: {},
-    })
-    assert.equal(status.available, false)
-    assert.match(status.diagnostic ?? '', /too old; requires >=1\.5\.16/)
-    assert.equal(
-      dataDirectory(
-        {
-          command: 'agy',
-          args: ['acp', '--gemini-dir', '--stdio'],
-          env: { HOME: '/tmp/home-test' },
-        },
-        {},
-        '/tmp',
-      ),
-      '/tmp/home-test/.gemini/antigravity-cli',
-    )
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
-})
-
-async function writeExecutable(path: string, script: string): Promise<void> {
-  const staged = `${path}.next`
-  await writeFile(staged, script, { mode: 0o755 })
-  await rename(staged, path)
-}
-
-test('resolveCatalogCacheKey fingerprints the executable without spawning it and tracks upgrades via path or symlink', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-catalog-key-'))
-  const log = join(tmp, 'spawns')
-  const v1 = join(tmp, 'agy-1.5.16')
-  const v2 = join(tmp, 'agy-1.5.17')
-  const binDir = join(tmp, 'bin')
-  const dirShadow = join(tmp, 'shadow')
+test('resolveCatalogCacheKey fingerprints executables without spawning and tracks symlink, atomic replacement, PATH, and chmod changes', async (t) => {
+  const tmp = await tmpDir(t, 'agy-catalog-key-')
+  const [log, v1, v2, binDir, shadow] = [
+    join(tmp, 'spawns'),
+    join(tmp, 'v1'),
+    join(tmp, 'v2'),
+    join(tmp, 'bin'),
+    join(tmp, 'shadow'),
+  ]
   const linked = join(binDir, 'agy')
-  try {
-    await mkdir(binDir)
-    await mkdir(join(dirShadow, 'agy'), { recursive: true })
-    await writeExecutable(v1, `#!/bin/sh\necho ran >> "${log}"\necho 1.5.16\n`)
-    await writeExecutable(v2, `#!/bin/sh\necho ran >> "${log}"\necho 1.5.17\n`)
-    await symlink(v1, linked)
+  await mkdir(binDir)
+  await mkdir(join(shadow, 'agy'), { recursive: true })
+  await wrBin(v1, `#!/bin/sh\necho ran >> "${log}"\necho 1.5.16\n`)
+  await wrBin(v2, `#!/bin/sh\necho ran >> "${log}"\necho 1.5.17\n`)
+  await symlink(v1, linked)
 
-    const launch = { command: linked, args: ['acp'], env: {} }
-    const key1 = await resolveCatalogCacheKey(launch)
-    assert.notEqual(key1, catalogCacheKey(launch))
-    await assert.rejects(access(log))
+  const l = mkL(linked)
+  const k1 = await cacheKey(l)
+  assert.match(k1, /^[a-f0-9]{64}$/)
+  await assert.rejects(access(log))
 
-    // Repointing a Homebrew-style symlink changes the fingerprint immediately.
-    await rm(linked)
-    await symlink(v2, linked)
-    const key2 = await resolveCatalogCacheKey(launch)
-    assert.notEqual(key2, key1)
-    assert.notEqual(key2, catalogCacheKey(launch))
+  const { after: k2 } = await keyChanges(
+    l,
+    async () => (await rm(linked), await symlink(v2, linked)),
+  )
+  const { after: k3 } = await keyChanges(l, () =>
+    wrBin(v2, `#!/bin/sh\necho ran >> "${log}"\necho 1.5.18\n`),
+  )
+  await assert.rejects(access(log))
 
-    // Replacing the target binary atomically changes the fingerprint immediately.
-    await writeExecutable(v2, `#!/bin/sh\necho ran >> "${log}"\necho 1.5.18\n`)
-    const key3 = await resolveCatalogCacheKey(launch)
-    assert.notEqual(key3, key2)
-    await assert.rejects(access(log))
+  const pL = mkL('agy', {
+    PATH: `${shadow}:${binDir}`,
+    HOME: join(tmp, 'empty-home'),
+  })
+  const { after: pk2 } = await keyChanges(pL, () =>
+    wrBin(v2, `#!/bin/sh\necho ran >> "${log}"\necho 1.5.19\n`),
+  )
 
-    // Bare command lookup resolves through launch.env.PATH and skips directories.
-    const pathLaunch = {
-      command: 'agy',
-      args: ['acp'],
-      env: { PATH: `${dirShadow}:${binDir}` },
-    }
-    const pathKey1 = await resolveCatalogCacheKey(pathLaunch)
-    assert.notEqual(pathKey1, catalogCacheKey(pathLaunch))
-    await writeExecutable(v2, `#!/bin/sh\necho ran >> "${log}"\necho 1.5.19\n`)
-    assert.notEqual(await resolveCatalogCacheKey(pathLaunch), pathKey1)
+  await chmod(v2, 0o644)
+  const uxKey = await cacheKey(l)
+  neq(uxKey, k1)
+  neq(uxKey, k2)
+  neq(uxKey, k3)
+  await rm(linked)
+  eq(await cacheKey(l), uxKey)
 
-    // Missing or non-executable binaries fall back to the base cache key.
-    await chmod(v2, 0o644)
-    assert.equal(await resolveCatalogCacheKey(launch), catalogCacheKey(launch))
-
-    const fallbackLaunch = {
-      command: '/nonexistent/agy-catalog-key',
-      args: ['acp'],
-      env: {},
-    }
-    assert.equal(
-      await resolveCatalogCacheKey(fallbackLaunch),
-      catalogCacheKey(fallbackLaunch),
-    )
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
+  const uxPath = await cacheKey(pL)
+  neq(uxPath, pk2)
+  await rm(v2)
+  eq(await cacheKey(pL), uxPath)
 })
 
-test('providerStatus invalidates cached availability immediately on binary downgrade, corruption, chmod, or removal', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-status-invalidate-'))
-  const fakeBin = join(tmp, 'fake-agy')
-  const launch = { command: fakeBin, args: ['acp'], env: {} }
-  try {
-    await writeExecutable(fakeBin, '#!/bin/sh\necho "1.5.16"\n')
-    assert.equal((await providerStatus(launch)).available, true)
-
-    await writeExecutable(fakeBin, '#!/bin/sh\necho "1.5.15"\n')
-    const downgraded = await providerStatus(launch)
-    assert.equal(downgraded.available, false)
-    assert.match(downgraded.diagnostic ?? '', /too old; requires >=1\.5\.16/)
-
-    await writeExecutable(fakeBin, '#!/bin/sh\necho "1.5.16"\n')
-    assert.equal((await providerStatus(launch)).available, true)
-    await writeExecutable(fakeBin, '#!/bin/sh\necho "unparseable"\n')
-    const unparseable = await providerStatus(launch)
-    assert.equal(unparseable.available, false)
-    assert.match(
-      unparseable.diagnostic ?? '',
-      /Could not determine agy version/,
-    )
-
-    await writeExecutable(fakeBin, '#!/bin/sh\necho "1.5.16"\n')
-    assert.equal((await providerStatus(launch)).available, true)
-    await writeExecutable(fakeBin, '#!/bin/sh\nexit 1\n')
-    assert.equal((await providerStatus(launch)).available, false)
-
-    await writeExecutable(fakeBin, '#!/bin/sh\necho "1.5.16"\n')
-    assert.equal((await providerStatus(launch)).available, true)
-    await chmod(fakeBin, 0o644)
-    assert.equal((await providerStatus(launch)).available, false)
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
-})
-
-test('resolveSpawnCwd falls back only when allowed and launch paths are cwd-independent', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-spawn-cwd-'))
-  const existing = join(tmp, 'workspace')
-  const missing = join(tmp, 'deleted-worktree')
+test('resolveSpawnCwd falls back only when allowed and launch paths are cwd-independent', async (t) => {
+  const tmp = await tmpDir(t, 'agy-spawn-cwd-')
+  const [existing, missing] = [join(tmp, 'workspace'), join(tmp, 'deleted')]
   await mkdir(existing)
-  try {
-    assert.equal(
-      await resolveSpawnCwd(
-        existing,
-        {
-          command: './agy',
-          args: ['acp', '--gemini-dir', './custom'],
-          env: { HOME: tmp },
-        },
-        { allowMissingCwd: true },
-      ),
-      existing,
-    )
-    assert.equal(
-      await resolveSpawnCwd(
-        missing,
-        {
-          command: 'agy',
-          args: ['acp'],
-          env: { HOME: tmp },
-        },
-        { allowMissingCwd: true },
-      ),
-      tmp,
-    )
-    await assert.rejects(
-      resolveSpawnCwd(missing, {
-        command: 'agy',
-        args: ['acp'],
-        env: { HOME: tmp },
-      }),
-      /Working directory does not exist/,
-    )
-    await assert.rejects(
-      resolveSpawnCwd(
-        missing,
-        {
-          command: './agy',
-          args: ['acp'],
-          env: { HOME: tmp },
-        },
-        { allowMissingCwd: true },
-      ),
-      /Working directory does not exist/,
-    )
-    await assert.rejects(
-      resolveSpawnCwd(
-        missing,
-        {
-          command: 'agy',
-          args: ['acp', '--gemini-dir', './custom'],
-          env: { HOME: tmp },
-        },
-        { allowMissingCwd: true },
-      ),
-      /Working directory does not exist/,
-    )
-    await assert.rejects(
-      resolveSpawnCwd(
-        missing,
-        {
-          command: 'agy',
-          args: ['acp'],
-          env: { HOME: join(tmp, 'missing-home') },
-        },
-        { allowMissingCwd: true },
-      ),
-      /Working directory does not exist/,
-    )
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
+  const rel = mkL('./agy', { HOME: tmp }, ['acp', '--gemini-dir', './custom'])
+  eq(await resolveSpawnCwd(existing, rel, { allowMissingCwd: true }), existing)
+  eq(
+    await resolveSpawnCwd(missing, mkL('agy', { HOME: tmp }), {
+      allowMissingCwd: true,
+    }),
+    tmp,
+  )
+  await rejectCwd(missing, mkL('agy', { HOME: tmp }))
+  await rejectCwd(missing, mkL('./agy', { HOME: tmp }), true)
+  await rejectCwd(
+    missing,
+    mkL('agy', { HOME: tmp }, ['acp', '--gemini-dir', './custom']),
+    true,
+  )
+  await rejectCwd(
+    missing,
+    mkL('agy', { HOME: join(tmp, 'missing-home') }),
+    true,
+  )
 })
 
-test('resolveCatalogCacheKey handles case-insensitive Path, quoted entries, Windows PATHEXT, and default install fallbacks', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-cross-platform-key-'))
-  try {
-    // POSIX: case-insensitive Path key and quoted directory with spaces.
-    const quotedBin = join(tmp, 'my bin')
-    await mkdir(quotedBin, { recursive: true })
-    const posixAgy = join(quotedBin, 'agy')
-    await writeExecutable(posixAgy, '#!/bin/sh\necho 1.5.16\n')
-    const quotedLaunch = {
-      command: 'agy',
-      args: ['acp'],
-      env: { Path: `"${quotedBin}"`, HOME: join(tmp, 'empty-home') },
-    }
-    const quotedKey1 = await resolveCatalogCacheKey(quotedLaunch, {
-      platform: 'linux',
-      fallbackHome: join(tmp, 'empty-home'),
-    })
-    assert.notEqual(quotedKey1, catalogCacheKey(quotedLaunch))
-    await writeExecutable(posixAgy, '#!/bin/sh\necho 1.5.17\n')
-    assert.notEqual(
-      await resolveCatalogCacheKey(quotedLaunch, {
-        platform: 'linux',
-        fallbackHome: join(tmp, 'empty-home'),
-      }),
-      quotedKey1,
-    )
+test('resolveCatalogCacheKey handles case-insensitive Path, quoted entries, Windows PATHEXT, and default install fallbacks', async (t) => {
+  const tmp = await tmpDir(t, 'agy-xplat-key-')
+  const qBin = join(tmp, 'my bin')
+  await mkdir(qBin, { recursive: true })
+  const pAgy = join(qBin, 'agy')
+  await wrBin(pAgy, '#!/bin/sh\necho 1.5.16\n')
+  await keyChanges(
+    mkL('agy', { Path: `"${qBin}"`, HOME: join(tmp, 'eh') }),
+    () => wrBin(pAgy, '#!/bin/sh\necho 1.5.17\n'),
+    'linux',
+  )
 
-    // POSIX default install fallback (~/.local/bin/agy) when PATH misses for bare 'agy'.
-    const posixHome = join(tmp, 'posix-home')
-    const posixDefaultBin = join(posixHome, '.local', 'bin')
-    await mkdir(posixDefaultBin, { recursive: true })
-    const posixDefaultAgy = join(posixDefaultBin, 'agy')
-    await writeExecutable(posixDefaultAgy, '#!/bin/sh\necho 1.5.16\n')
-    const posixFallbackLaunch = {
-      command: 'agy',
-      args: ['acp'],
-      env: { PATH: join(tmp, 'missing-dir'), HOME: posixHome },
-    }
-    const posixFallbackKey1 = await resolveCatalogCacheKey(
-      posixFallbackLaunch,
-      { platform: 'linux', fallbackHome: join(tmp, 'unused-home') },
-    )
-    assert.notEqual(posixFallbackKey1, catalogCacheKey(posixFallbackLaunch))
-    await writeExecutable(posixDefaultAgy, '#!/bin/sh\necho 1.5.18\n')
-    assert.notEqual(
-      await resolveCatalogCacheKey(posixFallbackLaunch, {
-        platform: 'linux',
-        fallbackHome: join(tmp, 'unused-home'),
-      }),
-      posixFallbackKey1,
-    )
+  const pHome = join(tmp, 'posix-home')
+  const pDef = join(pHome, '.local', 'bin', 'agy')
+  await mkdir(join(pHome, '.local', 'bin'), { recursive: true })
+  const pEnv = { PATH: join(tmp, 'miss'), HOME: pHome }
+  const [pFb, pCust] = [mkL('agy', pEnv), mkL('custom-agy', pEnv)]
+  const cBefore = await cacheKey(pCust, 'linux')
+  const { before: pMiss } = await keyChanges(
+    pFb,
+    () => wrBin(pDef, '#!/bin/sh\necho 1.5.16\n'),
+    'linux',
+  )
+  await keyChanges(pFb, () => wrBin(pDef, '#!/bin/sh\necho 1.5.18\n'), 'linux')
+  eq(await cacheKey(pCust, 'linux'), cBefore)
+  await chmod(pDef, 0o644)
+  eq(await cacheKey(pFb, 'linux'), pMiss)
 
-    // Non-default bare commands never fall back to ~/.local/bin/agy.
-    const customCmdLaunch = {
-      command: 'custom-agy',
-      args: ['acp'],
-      env: { PATH: join(tmp, 'missing-dir'), HOME: posixHome },
-    }
-    assert.equal(
-      await resolveCatalogCacheKey(customCmdLaunch, {
-        platform: 'linux',
-        fallbackHome: posixHome,
-      }),
-      catalogCacheKey(customCmdLaunch),
-    )
+  const [wSh, wBin] = [join(tmp, 'w-shadow'), join(tmp, 'win bin')]
+  await mkdir(join(wSh, 'agy.exe'), { recursive: true })
+  await mkdir(wBin, { recursive: true })
+  const wExe = join(wBin, 'agy.exe')
+  const wPath = mkL('agy', {
+    Path: `${wSh}; "${wBin}" ; ""`,
+    PathExt: '.COM;.EXE;.BAT;.CMD',
+    USERPROFILE: join(tmp, 'weh'),
+  })
+  await keyChanges(
+    wPath,
+    () => writeFile(wExe, 'MZ-v1', { mode: 0o644 }),
+    'win32',
+  )
+  await keyChanges(
+    wPath,
+    () => writeFile(wExe, 'MZ-v2-longer', { mode: 0o644 }),
+    'win32',
+  )
 
-    // Non-executable POSIX default install is ignored on POSIX.
-    await chmod(posixDefaultAgy, 0o644)
-    assert.equal(
-      await resolveCatalogCacheKey(posixFallbackLaunch, {
-        platform: 'linux',
-        fallbackHome: posixHome,
-      }),
-      catalogCacheKey(posixFallbackLaunch),
-    )
-
-    // Windows: case-insensitive Path, semicolon delimiter, quoted dir, .exe via PATHEXT,
-    // skips directory shadows, and uses stat().isFile() instead of POSIX X_OK.
-    const winShadow = join(tmp, 'win-shadow')
-    const winBin = join(tmp, 'win bin')
-    await mkdir(join(winShadow, 'agy.exe'), { recursive: true })
-    await mkdir(winBin, { recursive: true })
-    const winExe = join(winBin, 'agy.exe')
-    await writeFile(winExe, 'MZ-v1', { mode: 0o644 })
-    const winPathLaunch = {
-      command: 'agy',
-      args: ['acp'],
-      env: {
-        Path: `${winShadow}; "${winBin}" ; ""`,
-        PathExt: '.COM;.EXE;.BAT;.CMD',
-        USERPROFILE: join(tmp, 'win-empty-home'),
-      },
-    }
-    const winKey1 = await resolveCatalogCacheKey(winPathLaunch, {
-      platform: 'win32',
-      fallbackHome: join(tmp, 'win-empty-home'),
-    })
-    assert.notEqual(winKey1, catalogCacheKey(winPathLaunch))
-    await writeFile(winExe, 'MZ-v2-longer', { mode: 0o644 })
-    assert.notEqual(
-      await resolveCatalogCacheKey(winPathLaunch, {
-        platform: 'win32',
-        fallbackHome: join(tmp, 'win-empty-home'),
-      }),
-      winKey1,
-    )
-
-    // Windows default install fallback: %LOCALAPPDATA%\agy\bin\agy.exe.
-    const winLocalAppData = join(tmp, 'win-local-appdata')
-    await mkdir(join(winLocalAppData, 'agy', 'bin'), { recursive: true })
-    const winLocalExe = join(winLocalAppData, 'agy', 'bin', 'agy.exe')
-    await writeFile(winLocalExe, 'MZ-local-1', { mode: 0o644 })
-    const winLocalLaunch = {
-      command: 'agy',
-      args: ['acp'],
-      env: {
-        Path: join(tmp, 'missing-win-dir'),
-        LocalAppData: winLocalAppData,
-        USERPROFILE: join(tmp, 'win-empty-home'),
-      },
-    }
-    const winLocalKey1 = await resolveCatalogCacheKey(winLocalLaunch, {
-      platform: 'win32',
-      fallbackHome: join(tmp, 'win-empty-home'),
-    })
-    assert.notEqual(winLocalKey1, catalogCacheKey(winLocalLaunch))
-    await writeFile(winLocalExe, 'MZ-local-2-updated', { mode: 0o644 })
-    assert.notEqual(
-      await resolveCatalogCacheKey(winLocalLaunch, {
-        platform: 'win32',
-        fallbackHome: join(tmp, 'win-empty-home'),
-      }),
-      winLocalKey1,
-    )
-
-    // Windows secondary default install fallback: ~/AppData/Local/agy/bin/agy.exe.
-    const winProfile = join(tmp, 'win-profile')
-    await mkdir(join(winProfile, 'AppData', 'Local', 'agy', 'bin'), {
-      recursive: true,
-    })
-    const winProfileExe = join(
-      winProfile,
-      'AppData',
-      'Local',
-      'agy',
-      'bin',
-      'agy.exe',
-    )
-    await writeFile(winProfileExe, 'MZ-profile-1', { mode: 0o644 })
-    const winProfileLaunch = {
-      command: 'agy',
-      args: ['acp'],
-      env: {
-        Path: join(tmp, 'missing-win-dir'),
-        USERPROFILE: winProfile,
-      },
-    }
-    assert.notEqual(
-      await resolveCatalogCacheKey(winProfileLaunch, {
-        platform: 'win32',
-        fallbackHome: join(tmp, 'win-empty-home'),
-      }),
-      catalogCacheKey(winProfileLaunch),
-    )
-
-    // Windows default install fallback also applies when launch.command is bare 'agy.exe'.
-    const winExeFallbackLaunch = {
-      command: 'agy.exe',
-      args: ['acp'],
-      env: {
-        Path: join(tmp, 'missing-win-dir'),
-        LOCALAPPDATA: winLocalAppData,
-        USERPROFILE: join(tmp, 'win-empty-home'),
-      },
-    }
-    assert.notEqual(
-      await resolveCatalogCacheKey(winExeFallbackLaunch, {
-        platform: 'win32',
-        fallbackHome: join(tmp, 'win-empty-home'),
-      }),
-      catalogCacheKey(winExeFallbackLaunch),
-    )
-
-    // Windows non-default bare command does not fall back to default agy install paths.
-    const winCustomLaunch = {
-      command: 'other-agy',
-      args: ['acp'],
-      env: {
-        Path: join(tmp, 'missing-win-dir'),
-        LOCALAPPDATA: winLocalAppData,
-        USERPROFILE: winProfile,
-      },
-    }
-    assert.equal(
-      await resolveCatalogCacheKey(winCustomLaunch, {
-        platform: 'win32',
-        fallbackHome: winProfile,
-      }),
-      catalogCacheKey(winCustomLaunch),
-    )
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
+  const wLocal = join(tmp, 'w-local')
+  const wLocalExe = join(wLocal, 'agy', 'bin', 'agy.exe')
+  await mkdir(join(wLocal, 'agy', 'bin'), { recursive: true })
+  const wEnv = {
+    Path: join(tmp, 'w-miss'),
+    LocalAppData: wLocal,
+    USERPROFILE: join(tmp, 'weh'),
   }
+  const [wL, wU, wE, wC] = [
+    mkL('agy', wEnv),
+    mkL('AGY', wEnv),
+    mkL('AGY.EXE', wEnv),
+    mkL('other-agy', wEnv),
+  ]
+  const [uB, eB, wcB] = await Promise.all([
+    cacheKey(wU, 'win32'),
+    cacheKey(wE, 'win32'),
+    cacheKey(wC, 'win32'),
+  ])
+  await keyChanges(
+    wL,
+    () => writeFile(wLocalExe, 'MZ-local-1', { mode: 0o644 }),
+    'win32',
+  )
+  neq(await cacheKey(wU, 'win32'), uB)
+  neq(await cacheKey(wE, 'win32'), eB)
+  eq(await cacheKey(wC, 'win32'), wcB)
+  await keyChanges(
+    wL,
+    () => writeFile(wLocalExe, 'MZ-local-2-updated', { mode: 0o644 }),
+    'win32',
+  )
+
+  const wProf = join(tmp, 'w-prof')
+  const wProfBin = join(wProf, 'AppData', 'Local', 'agy', 'bin')
+  await mkdir(wProfBin, { recursive: true })
+  const wProfL = mkL('agy', { Path: join(tmp, 'w-miss'), USERPROFILE: wProf })
+  await keyChanges(
+    wProfL,
+    () => writeFile(join(wProfBin, 'agy.exe'), 'MZ-prof-1', { mode: 0o644 }),
+    'win32',
+  )
 })
 
-test('dataDirectory and resolveSpawnCwd fall back through HOME, USERPROFILE, launch.env and fallbackHome while ignoring empty strings', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-home-fallback-'))
-  try {
-    const envHome = join(tmp, 'env-home')
-    const envProfile = join(tmp, 'env-profile')
-    const launchHome = join(tmp, 'launch-home')
-    const launchProfile = join(tmp, 'launch-profile')
-    const fallbackHome = join(tmp, 'fallback-home')
-    await mkdir(envProfile)
-    await mkdir(launchProfile)
+test('dataDirectory and resolveSpawnCwd fall back through HOME, USERPROFILE, launch.env and baseEnv while ignoring empty strings', async (t) => {
+  const tmp = await tmpDir(t, 'agy-home-fb-')
+  const [envH, envP, lH, lP] = ['env-h', 'env-p', 'l-h', 'l-p'].map((s) =>
+    join(tmp, s),
+  )
+  const baseEnv = { HOME: join(tmp, 'fb-h') }
+  await mkdir(envP)
+  await mkdir(lP)
 
-    const launch = {
-      command: 'agy',
-      args: ['acp'],
-      env: { HOME: launchHome, USERPROFILE: launchProfile },
-    }
+  const l = mkL('agy', { HOME: lH, USERPROFILE: lP })
+  const pOnly = mkL('agy', { HOME: '', USERPROFILE: lP })
+  const empty = { HOME: '', USERPROFILE: '' }
+  const app = (h: string) => join(h, '.gemini', 'antigravity-cli')
+  const dirFor = (la: Launch, env: Record<string, string>) =>
+    dataDirectory(la, env, tmp, baseEnv)
 
-    assert.equal(
-      dataDirectory(
-        launch,
-        { HOME: envHome, USERPROFILE: envProfile },
-        tmp,
-        fallbackHome,
-      ),
-      join(envHome, '.gemini', 'antigravity-cli'),
-    )
-    assert.equal(
-      dataDirectory(
-        launch,
-        { HOME: '', USERPROFILE: envProfile },
-        tmp,
-        fallbackHome,
-      ),
-      join(envProfile, '.gemini', 'antigravity-cli'),
-    )
-    assert.equal(
-      dataDirectory(launch, { HOME: '', USERPROFILE: '' }, tmp, fallbackHome),
-      join(launchHome, '.gemini', 'antigravity-cli'),
-    )
-    assert.equal(
-      dataDirectory(
-        {
-          command: 'agy',
-          args: ['acp'],
-          env: { HOME: '', USERPROFILE: launchProfile },
-        },
-        { HOME: '', USERPROFILE: '' },
-        tmp,
-        fallbackHome,
-      ),
-      join(launchProfile, '.gemini', 'antigravity-cli'),
-    )
-    assert.equal(
-      dataDirectory(
-        { command: 'agy', args: ['acp'], env: { HOME: '', USERPROFILE: '' } },
-        { HOME: '', USERPROFILE: '' },
-        tmp,
-        fallbackHome,
-      ),
-      join(fallbackHome, '.gemini', 'antigravity-cli'),
-    )
-    assert.equal(
-      await resolveSpawnCwd(
-        join(tmp, 'deleted-cwd'),
-        {
-          command: 'agy',
-          args: ['acp'],
-          env: { HOME: '', USERPROFILE: launchProfile },
-        },
-        {
-          env: { HOME: '', USERPROFILE: envProfile },
-          fallbackHome,
-          allowMissingCwd: true,
-        },
-      ),
-      envProfile,
-    )
-    assert.equal(
-      await resolveSpawnCwd(
-        join(tmp, 'deleted-cwd'),
-        {
-          command: 'agy',
-          args: ['acp'],
-          env: { HOME: '', USERPROFILE: launchProfile },
-        },
-        {
-          env: { HOME: '', USERPROFILE: '' },
-          fallbackHome,
-          allowMissingCwd: true,
-        },
-      ),
-      launchProfile,
-    )
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
+  eq(dirFor(l, { HOME: envH, USERPROFILE: envP }), app(envH))
+  eq(dirFor(l, { HOME: '', USERPROFILE: envP }), app(envP))
+  eq(dirFor(l, empty), app(lH))
+  eq(dirFor(pOnly, empty), app(lP))
+  eq(dirFor(mkL('agy', empty), empty), app(baseEnv.HOME))
+
+  const cwdFor = (env: Record<string, string>) =>
+    resolveSpawnCwd(join(tmp, 'del-cwd'), pOnly, {
+      env,
+      baseEnv,
+      allowMissingCwd: true,
+    })
+  eq(await cwdFor({ HOME: '', USERPROFILE: envP }), envP)
+  eq(await cwdFor(empty), lP)
 })
 
 test('mergeEnv deduplicates case-variant keys when caseInsensitive is true and preserves them when false', () => {
-  assert.deepEqual(
+  deq(
     mergeEnv(
       { Path: 'C:\\old', KEEP: '1', DROP: undefined },
       { PATH: 'C:\\new', IGNORED: undefined },
@@ -713,7 +410,7 @@ test('mergeEnv deduplicates case-variant keys when caseInsensitive is true and p
     ),
     { KEEP: '1', PATH: 'C:\\new' },
   )
-  assert.deepEqual(
+  deq(
     mergeEnv(
       { Path: '/old', KEEP: '1' },
       { PATH: '/new', IGNORED: undefined },
@@ -723,134 +420,28 @@ test('mergeEnv deduplicates case-variant keys when caseInsensitive is true and p
   )
 })
 
-test('binaryFingerprint recognizes uppercase AGY/AGY.EXE on win32 and honors options.env PATH overrides', async () => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-fingerprint-env-'))
-  try {
-    const emptyHome = join(tmp, 'empty-home')
-    const missingDir = join(tmp, 'missing-dir')
-    const winLocalAppData = join(tmp, 'win-local-appdata')
-    await mkdir(join(winLocalAppData, 'agy', 'bin'), { recursive: true })
-    const winLocalExe = join(winLocalAppData, 'agy', 'bin', 'agy.exe')
-    await writeFile(winLocalExe, 'MZ-default-agy', { mode: 0o644 })
-
-    const baseWinEnv = {
-      Path: missingDir,
-      LOCALAPPDATA: winLocalAppData,
-      USERPROFILE: emptyHome,
-    }
-    const lowerFp = await binaryFingerprint(
-      { command: 'agy', args: ['acp'], env: baseWinEnv },
-      { platform: 'win32', fallbackHome: emptyHome },
-    )
-    const upperCmdFp = await binaryFingerprint(
-      { command: 'AGY', args: ['acp'], env: baseWinEnv },
-      { platform: 'win32', fallbackHome: emptyHome },
-    )
-    const upperExeFp = await binaryFingerprint(
-      { command: 'AGY.EXE', args: ['acp'], env: baseWinEnv },
-      { platform: 'win32', fallbackHome: emptyHome },
-    )
-    assert.ok(lowerFp)
-    assert.equal(upperCmdFp, lowerFp)
-    assert.equal(upperExeFp, lowerFp)
-
-    // POSIX options.env PATH overrides launch.env PATH.
-    const binA = join(tmp, 'bin-a')
-    const binB = join(tmp, 'bin-b')
-    await mkdir(binA)
-    await mkdir(binB)
-    const agyA = join(binA, 'agy')
-    const agyB = join(binB, 'agy')
-    await writeExecutable(agyA, '#!/bin/sh\necho 1.5.16\n')
-    await writeExecutable(agyB, '#!/bin/sh\necho 1.5.17-override\n')
-
-    const posixLaunch = {
-      command: 'agy',
-      args: ['acp'],
-      env: { PATH: binA, HOME: emptyHome },
-    }
-    const fpFromLaunch = await binaryFingerprint(posixLaunch, {
-      platform: 'linux',
-      fallbackHome: emptyHome,
-    })
-    const fpFromOverride = await binaryFingerprint(posixLaunch, {
-      platform: 'linux',
-      fallbackHome: emptyHome,
-      env: { PATH: binB },
-    })
-    const fpDirectB = await binaryFingerprint(
-      { command: agyB, args: ['acp'], env: {} },
-      { platform: 'linux', fallbackHome: emptyHome },
-    )
-    assert.ok(fpFromLaunch)
-    assert.ok(fpFromOverride)
-    assert.notEqual(fpFromOverride, fpFromLaunch)
-    assert.equal(fpFromOverride, fpDirectB)
-
-    // Windows options.env PATH overrides case-variant launch.env Path.
-    const winBinA = join(tmp, 'win-bin-a')
-    const winBinB = join(tmp, 'win-bin-b')
-    await mkdir(winBinA)
-    await mkdir(winBinB)
-    const winA = join(winBinA, 'agy.exe')
-    const winB = join(winBinB, 'agy.exe')
-    await writeFile(winA, 'MZ-a', { mode: 0o644 })
-    await writeFile(winB, 'MZ-b-override', { mode: 0o644 })
-
-    const winLaunch = {
-      command: 'agy',
-      args: ['acp'],
-      env: { Path: winBinA, USERPROFILE: emptyHome },
-    }
-    const winFpFromLaunch = await binaryFingerprint(winLaunch, {
-      platform: 'win32',
-      fallbackHome: emptyHome,
-    })
-    const winFpFromOverride = await binaryFingerprint(winLaunch, {
-      platform: 'win32',
-      fallbackHome: emptyHome,
-      env: { PATH: winBinB },
-    })
-    const winFpDirectB = await binaryFingerprint(
-      { command: winB, args: ['acp'], env: {} },
-      { platform: 'win32', fallbackHome: emptyHome },
-    )
-    assert.ok(winFpFromLaunch)
-    assert.ok(winFpFromOverride)
-    assert.notEqual(winFpFromOverride, winFpFromLaunch)
-    assert.equal(winFpFromOverride, winFpDirectB)
-  } finally {
-    await rm(tmp, { recursive: true, force: true })
-  }
-})
-
 test('inspectInstallation reports not_installed and installed version, and providerStatus appends SSH sign-in note', async (t) => {
-  const tmp = await mkdtemp(join(tmpdir(), 'agy-inspect-'))
-  t.after(() => rm(tmp, { recursive: true, force: true }))
-  const fakeBin = join(tmp, 'fake-agy')
-  await writeFile(fakeBin, '#!/bin/sh\necho "1.5.23"\n', { mode: 0o755 })
-
-  const controller = new AbortController()
-  assert.deepEqual(
+  const tmp = await tmpDir(t, 'agy-inspect-')
+  const bin = join(tmp, 'fake-agy')
+  await wrBin(bin, '#!/bin/sh\necho "1.5.23"\n')
+  const { signal } = new AbortController()
+  deq(
     await inspectInstallation({
-      launch: { command: fakeBin, args: ['acp'], env: {}, resolved: false },
-      signal: controller.signal,
+      launch: { ...mkL(bin), resolved: false },
+      signal,
     }),
     { status: 'not_installed' },
   )
-  assert.deepEqual(
+  deq(
     await inspectInstallation({
-      launch: { command: fakeBin, args: ['acp'], env: {}, resolved: true },
-      signal: controller.signal,
+      launch: { ...mkL(bin), resolved: true },
+      signal,
     }),
     { status: 'installed', version: '1.5.23' },
   )
-
-  const sshStatus = await providerStatus({
-    command: fakeBin,
-    args: ['acp'],
-    env: { SSH_CONNECTION: '1.2.3.4 5678 10.0.0.1 22' },
-  })
-  assert.equal(sshStatus.available, true)
-  assert.match(sshStatus.diagnostic ?? '', /SSH session \(SSH_CONNECTION\)/)
+  const ssh = await providerStatus(
+    mkL(bin, { SSH_CONNECTION: '1.2.3.4 5678 10.0.0.1 22' }),
+  )
+  eq(ssh.available, true)
+  assert.match(ssh.diagnostic ?? '', /SSH session \(SSH_CONNECTION\)/)
 })

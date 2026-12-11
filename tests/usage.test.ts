@@ -1,1316 +1,825 @@
-import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  mkdtemp,
   mkdir,
-  writeFile,
   readFile,
   realpath,
   rm,
   stat,
   symlink,
+  writeFile,
 } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { ProviderLaunch } from '@getpaseo/plugin/server/provider'
 import { hashAccountKey } from '@getpaseo/plugin/server/usage'
 import {
   AgyUsageSource,
-  parseUsage,
   readLoggedEmail,
   usageWindows,
 } from '../server/usage.ts'
-import { isolatedEnv, waitForPidExit, writeTimedLog } from './helpers.ts'
+import {
+  deq,
+  eq,
+  isolatedEnv,
+  tmpDir,
+  waitForPidExit,
+  writeTimedLog,
+} from './helpers.ts'
 
-async function writeTimedNoiseLogs(
-  logDir: string,
-  count: number,
-  startEpoch: number,
-): Promise<void> {
-  await Promise.all(
-    Array.from({ length: count }, (_, i) =>
-      writeTimedLog(
-        join(logDir, `acp-server-${i}.log`),
-        'ACP session started without auth banner\n',
-        startEpoch + i,
-      ),
-    ),
-  )
-}
-
+const mkD = (p: string) => mkdir(p, { recursive: true })
+const src = (env: Record<string, string>) => new AgyUsageSource({ env })
+const mockScript = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
+const STD = ['-p', '/usage', '--output-format', 'json']
+const b = (
+  window: string,
+  rf?: number | null,
+  rt?: string | null,
+  ex?: Record<string, unknown>,
+) => ({
+  window,
+  ...(rf !== undefined ? { remaining_fraction: rf } : {}),
+  ...(rt !== undefined ? { reset_time: rt } : {}),
+  ...ex,
+})
 const groups = ['Gemini Models', 'Claude and GPT models'].map((name) => ({
   name,
   buckets: [
-    {
-      window: '5h',
-      remaining_fraction: 0.8,
-      reset_time: '2026-11-08T10:00:00Z',
-    },
-    {
-      window: 'weekly',
-      remaining_fraction: 0.05,
-      reset_time: '2026-11-15T10:00:00Z',
-    },
+    b('5h', 0.8, '2026-11-08T10:00:00Z'),
+    b('weekly', 0.05, '2026-11-15T10:00:00Z'),
   ],
 }))
-const envelope = (groups: unknown[]) =>
-  JSON.stringify({ command: { data: { groups } } })
+const envOf = (g: unknown[], ex?: Record<string, unknown>) =>
+  JSON.stringify({ ...ex, command: { data: { groups: g } } })
+const dDir = (h: string) => join(h, '.gemini', 'antigravity-cli')
+const noQuota = (detail: string) => ({
+  status: 'unavailable',
+  problem: { kind: 'no_quota', detail },
+})
+const sScope = (home: string, provider = 'agy') => ({
+  kind: 'session' as const,
+  provider,
+  env: { HOME: home },
+})
+const authL = (e: string) => `applyAuthResult: email=${e}\n`
+const oauthL = (e: string) => `OAuth: authenticated successfully as ${e}\n`
 
-test('quota parser validates the CLI envelope and preserves unknown windows', () => {
-  const parsed = parseUsage(envelope(groups))
-  assert.equal(parsed[0].buckets[0].remainingFraction, 0.8)
-  assert.equal(parsed[1].buckets[1].resetTime, '2026-11-15T10:00:00Z')
-  assert.deepEqual(parseUsage(envelope([])), [])
-  assert.throws(() => parseUsage('{}'))
+async function wrMockBin(binDir: string) {
+  await mkD(binDir)
+  await writeFile(
+    join(binDir, 'agy'),
+    `#!/bin/sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`,
+    { mode: 0o755 },
+  )
+  await writeFile(
+    join(binDir, 'agy.cmd'),
+    `@"${process.execPath}" "${mockScript}" %*\r\n`,
+  )
+}
+
+const mkL = (
+  home: string,
+  extraEnv: Record<string, string>,
+  extraArgs: string[] = [],
+): ProviderLaunch => ({
+  command: process.execPath,
+  args: [mockScript, 'acp', ...extraArgs],
+  env: isolatedEnv(home, extraEnv),
+})
+const readArgs = async (p: string): Promise<string[]> =>
+  JSON.parse(await readFile(p, 'utf8'))
+const okFetch = async (
+  u: AgyUsageSource,
+  inp: Parameters<AgyUsageSource['fetch']>[0],
+) => eq((await u.fetch(inp)).status, 'available')
+
+async function chkDisc(
+  u: AgyUsageSource,
+  scope: Parameters<AgyUsageSource['discover']>[0],
+  dir: string,
+  label: string,
+) {
+  const [acct] = await u.discover(scope)
+  eq(acct.key, hashAccountKey(dir))
+  deq(acct.input, { dataDir: dir })
+  eq(acct.label, label)
+  return acct
+}
+
+async function chkFetchErr(
+  u: AgyUsageSource,
+  inp: Parameters<AgyUsageSource['fetch']>[0],
+  re: RegExp,
+) {
+  const res = await u.fetch(inp)
+  assert.ok(res.status === 'error')
+  assert.match(res.error, re)
+}
+
+const badStatus = (raw: Record<string, unknown>, re: RegExp) =>
+  assert.throws(() => usageWindows(JSON.stringify(raw)), re)
+
+async function chkTier(
+  u: AgyUsageSource,
+  dir: string,
+  inp: Parameters<AgyUsageSource['fetch']>[0],
+  tier: string | undefined,
+  exp: string | undefined,
+) {
+  u.rememberTier(dir, tier)
+  const res = await u.fetch(inp)
+  assert.ok(res.status === 'available')
+  eq(res.planLabel, exp)
+}
+
+const chkEmail = async (d: string, f: string, c: string, e?: string) => (
+  await writeFile(f, c),
+  eq(await readLoggedEmail(d), e)
+)
+const chkTimedEmail = async (
+  d: string,
+  f: string,
+  c: string,
+  m: number,
+  e?: string,
+) => (await writeTimedLog(f, c, m), eq(await readLoggedEmail(d), e))
+
+async function discoverMany(
+  u: AgyUsageSource,
+  root: string,
+  baseEnv: Record<string, string>,
+  count: number,
+) {
+  await Promise.all(
+    Array.from({ length: count }, async (_, i) => {
+      const h = join(root, `many-${i}`)
+      await mkD(dDir(h))
+      await writeFile(join(dDir(h), 'cli.log'), authL(`s-${i}@example.test`))
+      await u.discover({
+        kind: 'session',
+        provider: 'agy',
+        env: { ...baseEnv, HOME: h },
+      })
+    }),
+  )
+}
+
+async function chkRace(
+  u: AgyUsageSource,
+  home: string,
+  flag: string,
+  fix: string,
+  log: string,
+) {
+  const dir = dDir(home)
+  const pending = u.discover(sScope(home))
+  const l = mkL(home, { AGY_USAGE_FIXTURE: fix, AGY_USAGE_ARGS: log }, [flag])
+  eq(u.remember(l, {}, home), dir)
+  const [acct] = await pending
+  eq(acct.key, hashAccountKey(dir))
+  await okFetch(u, acct.input)
+  deq(await readArgs(log), [flag, ...STD])
+}
+
+test('usageWindows validates envelopes, handles non-standard/disabled/whitespace buckets, and enforces status', () => {
+  const parsed = usageWindows(envOf(groups))
+  eq(parsed[0].usedPct, 20)
+  eq(parsed[3].resetsAt, '2026-11-15T10:00:00Z')
+  deq(usageWindows(envOf([])), [])
+  assert.throws(() => usageWindows('{}'))
   assert.throws(() =>
-    parseUsage(
-      envelope([
+    usageWindows(
+      envOf([
         { name: 'bad', buckets: [{ window: '5h', remaining_fraction: 'NaN' }] },
       ]),
     ),
   )
-  assert.equal(
-    parseUsage(
-      envelope([{ name: 'unknown', buckets: [{ window: 'daily' }] }]),
-    )[0].buckets[0].remainingFraction,
-    undefined,
+  eq(
+    usageWindows(envOf([{ name: 'unknown', buckets: [b('daily')] }]))[0]
+      .usedPct,
+    null,
   )
-
-  // Non-standard buckets (credit-only remaining_amount, missing/null window or id/name, disabled entries)
-  // must not produce NaN or block valid sibling buckets in the same group.
-  const mixed = parseUsage(
-    envelope([
+  const protoWins = usageWindows(
+    envOf([
       {
-        name: 'Gemini Models',
-        buckets: [
-          {
-            window: '5h',
-            remaining_fraction: 0.8,
-            reset_time: '2026-11-08T10:00:00Z',
-          },
-          { id: 'credits', name: 'AI Credits', remaining_amount: 500 },
-          {
-            window: 'bonus',
-            remaining_amount: 100,
-            remaining_fraction: null,
-            reset_time: null,
-          },
-          { disabled: true },
-          { remaining_amount: 250, window: '' },
-          {
-            id: null,
-            name: null,
-            window: 'weekly',
-            remaining_fraction: 0.25,
-          },
-        ],
+        name: 'toString',
+        buckets: [b('toString', 0.5), b('constructor', 0.25)],
       },
     ]),
   )
-  assert.deepEqual(mixed, [
-    {
-      name: 'Gemini Models',
-      buckets: [
+  deq(
+    protoWins.map((w) => [w.id, w.label, w.durationSeconds, w.usedPct]),
+    [
+      ['tostring:toString', 'toString · toString', undefined, 50],
+      ['tostring:constructor', 'toString · constructor', undefined, 75],
+    ],
+  )
+
+  const mixed = usageWindows(
+    envOf(
+      [
         {
-          id: '5h',
-          name: '5h',
-          window: '5h',
-          remainingFraction: 0.8,
-          resetTime: '2026-11-08T10:00:00Z',
-        },
-        {
-          id: 'credits',
-          name: 'AI Credits',
-          window: '',
-          remainingFraction: undefined,
-          resetTime: '',
-        },
-        {
-          id: 'bonus',
-          name: 'bonus',
-          window: 'bonus',
-          remainingFraction: undefined,
-          resetTime: '',
-        },
-        {
-          id: 'weekly',
-          name: 'weekly',
-          window: 'weekly',
-          remainingFraction: 0.25,
-          resetTime: '',
+          name: 'Gemini Models',
+          buckets: [
+            b('weekly', 0.9501999020576477, '   \t\n  ', {
+              id: 'gemini-weekly',
+              name: 'Weekly Limit Remaining',
+              disabled: false,
+            }),
+            { id: 'credits', name: 'AI Credits', remaining_amount: 500 },
+            b('bonus', null, null, { remaining_amount: 100 }),
+            b('5h', 0, '2026-11-08T10:00:00Z', { disabled: true }),
+            { remaining_amount: 250, window: '' },
+            b('5h', 0.943389356136322, '2026-11-22T07:56:41Z', {
+              id: null,
+              name: null,
+            }),
+          ],
         },
       ],
-    },
-  ])
-})
-
-test('usageWindows maps real agy buckets and non-standard credit/disabled buckets without NaN', () => {
-  const windows = usageWindows(
-    envelope([
-      {
-        name: 'Gemini Models',
-        buckets: [
-          {
-            id: 'gemini-weekly',
-            name: 'Weekly Limit Remaining',
-            window: 'weekly',
-            remaining_fraction: 0.9501999020576477,
-            reset_time: '2026-11-28T09:06:07Z',
-          },
-          { id: 'credits', name: 'AI Credits', remaining_amount: 500 },
-          { disabled: true, remaining_amount: 100 },
-          {
-            id: 'gemini-5h',
-            name: 'Five Hour Limit Remaining',
-            window: '5h',
-            remaining_fraction: 0.943389356136322,
-            reset_time: '2026-11-22T07:56:41Z',
-          },
-        ],
-      },
+      { status: 'SUCCESS', response: '' },
+    ),
+  )
+  deq(
+    mixed.map((w) => [
+      w.id,
+      w.label,
+      w.shortLabel,
+      w.usedPct,
+      w.tone,
+      w.resetsAt,
     ]),
-  )
-  assert.deepEqual(
-    windows.map((w) => ({
-      id: w.id,
-      label: w.label,
-      shortLabel: w.shortLabel,
-      usedPct: w.usedPct,
-      tone: w.tone,
-    })),
     [
-      {
-        id: 'gemini_models:five_hour',
-        label: 'Gemini · 5-hour',
-        shortLabel: 'Gemini 5h',
-        usedPct: 6,
-        tone: 'ok',
-      },
-      {
-        id: 'gemini_models:weekly',
-        label: 'Gemini · Weekly',
-        shortLabel: 'Gemini wk',
-        usedPct: 5,
-        tone: 'ok',
-      },
-      {
-        id: 'gemini_models:credits',
-        label: 'Gemini · AI Credits',
-        shortLabel: 'Gemini credits',
-        usedPct: null,
-        tone: 'default',
-      },
-    ],
-  )
-})
-
-test('usage discovery and remember resolve USERPROFILE and ignore empty HOME strings consistently', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-usage-userprofile-'))
-  const winHome = join(root, 'win-home')
-  const dir = join(winHome, '.gemini', 'antigravity-cli')
-  try {
-    await mkdir(dir, { recursive: true })
-    await writeFile(
-      join(dir, 'cli.log'),
-      'applyAuthResult: email=win@example.test\n',
-    )
-
-    const profileOnly = new AgyUsageSource({ env: { USERPROFILE: winHome } })
-    const [discoveredProfile] = await profileOnly.discover({ kind: 'global' })
-    assert.equal(discoveredProfile.key, hashAccountKey(dir))
-    assert.deepEqual(discoveredProfile.input, { dataDir: dir })
-    assert.equal(discoveredProfile.label, 'win@example.test')
-    assert.equal(profileOnly.remember(undefined, {}, root), dir)
-
-    const emptyHome = new AgyUsageSource({
-      env: { HOME: '', USERPROFILE: winHome },
-    })
-    const [discoveredEmptyHome] = await emptyHome.discover({ kind: 'global' })
-    assert.equal(discoveredEmptyHome.key, hashAccountKey(dir))
-    assert.deepEqual(discoveredEmptyHome.input, { dataDir: dir })
-    assert.equal(emptyHome.remember(undefined, { HOME: '' }, root), dir)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('email discovery reads bounded tail and startup head chunks and deduplicates cli.log', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-email-'))
-  const dir = join(root, 'data')
-  const outside = join(root, 'outside')
-  try {
-    await mkdir(dir)
-    assert.equal(await readLoggedEmail(dir), undefined)
-    await mkdir(join(dir, 'log'))
-    await writeFile(
-      join(dir, 'cli.log'),
-      'x'.repeat(70_000) +
-        '\napplyAuthResult: email=outside@example.test\n' +
-        'x'.repeat(70_000),
-    )
-    assert.equal(await readLoggedEmail(dir), undefined)
-    await writeFile(
-      join(dir, 'cli.log'),
-      'x'.repeat(65_505) +
-        '\napplyAuthResult: email=truncated@example.test, token=omitted\n' +
-        'y'.repeat(80_000),
-    )
-    assert.equal(await readLoggedEmail(dir), undefined)
-    await writeFile(
-      join(dir, 'cli.log'),
-      'x'.repeat(10_000) +
-        '\napplyAuthResult: email=complete@example.test\n' +
-        'z'.repeat(55_460) +
-        '\napplyAuthResult: email=truncated@example.test, token=omitted\n' +
-        'y'.repeat(80_000),
-    )
-    assert.equal(await readLoggedEmail(dir), 'complete@example.test')
-    const startupLog =
-      'x'.repeat(11_000) +
-      '\napplyAuthResult: email=startup@example.test\n' +
-      'y'.repeat(140_000)
-    await writeFile(join(dir, 'cli.log'), startupLog)
-    assert.equal(await readLoggedEmail(dir), 'startup@example.test')
-    await writeTimedLog(
-      join(dir, 'cli.log'),
-      startupLog +
-        '\nOAuth: authenticated successfully as relogin@example.test\n',
-      10,
-    )
-    assert.equal(await readLoggedEmail(dir), 'relogin@example.test')
-    await writeTimedLog(
-      join(dir, 'log/cli-old.log'),
-      'applyAuthResult: email=old@example.test, token=omitted\n',
-      5,
-    )
-    await writeTimedLog(
-      join(dir, 'log/cli-new.log'),
-      'applyAuthResult: email=first@example.test\nOAuth: authenticated successfully as latest@example.test\n',
-      20,
-    )
-    assert.equal(await readLoggedEmail(dir), 'latest@example.test')
-    await rm(join(dir, 'cli.log'))
-    await symlink(join(dir, 'log/cli-new.log'), join(dir, 'cli.log'))
-    await writeTimedLog(
-      join(dir, 'log/cli-new.log'),
-      'no auth banner here\n',
-      25,
-    )
-    assert.equal(await readLoggedEmail(dir), 'old@example.test')
-    await writeTimedLog(
-      join(dir, 'log/acp-server-1234.log'),
-      'applyAuthResult: email=acp@example.test, token=omitted\n',
-      30,
-    )
-    assert.equal(await readLoggedEmail(dir), 'acp@example.test')
-
-    // 10 newer acp-server-*.log files without auth lines must not evict cli.log.
-    await rm(join(dir, 'cli.log'))
-    await writeTimedLog(
-      join(dir, 'cli.log'),
-      'applyAuthResult: email=retained-cli@example.test\n',
-      5,
-    )
-    await rm(join(dir, 'log'), { recursive: true, force: true })
-    await mkdir(join(dir, 'log'))
-    await writeTimedNoiseLogs(join(dir, 'log'), 12, 100)
-    await mkdir(join(dir, 'log/cli-ignored-dir.log'))
-    assert.equal(await readLoggedEmail(dir), 'retained-cli@example.test')
-
-    // Symlinks escaping dataDir or a symlinked dataDir root must be rejected.
-    await mkdir(outside)
-    await writeFile(
-      join(outside, 'secret.log'),
-      'applyAuthResult: email=leaked@example.test\n',
-    )
-    await rm(join(dir, 'log'), { recursive: true, force: true })
-    await mkdir(join(dir, 'log'))
-    await rm(join(dir, 'cli.log'))
-    await symlink(join(outside, 'secret.log'), join(dir, 'cli.log'))
-    await symlink(join(outside, 'secret.log'), join(dir, 'log/cli-escape.log'))
-    assert.equal(await readLoggedEmail(dir), undefined)
-    await rm(join(dir, 'cli.log'))
-    await writeFile(
-      join(dir, 'cli.log'),
-      'applyAuthResult: email=real@example.test\n',
-    )
-    await symlink(dir, join(root, 'linked-data'))
-    assert.equal(await readLoggedEmail(join(root, 'linked-data')), undefined)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('keychain logins without a token file support cold global discovery, account isolation and fast auth abort', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-keychain-'))
-  const sessionHome = join(home, 'session-home')
-  const symlinkTokenHome = join(home, 'symlink-token-home')
-  const unrememberedHome = join(home, 'unremembered-home')
-  const customHome = join(home, 'custom-home')
-  const binDir = join(home, 'bin')
-  const dir = join(home, '.gemini/antigravity-cli')
-  const sessionDir = join(sessionHome, '.gemini/antigravity-cli')
-  const symlinkTokenDir = join(symlinkTokenHome, '.gemini/antigravity-cli')
-  const fixture = join(home, 'quota.json')
-  const argsLog = join(home, 'args.json')
-  const pidFile = join(home, 'hung.pid')
-  const mockPath = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
-  try {
-    await mkdir(dir, { recursive: true })
-    await mkdir(sessionDir, { recursive: true })
-    await mkdir(symlinkTokenDir, { recursive: true })
-    await mkdir(binDir, { recursive: true })
-    await writeFile(
-      join(binDir, 'agy'),
-      `#!/bin/sh\nexec "${process.execPath}" "${mockPath}" "$@"\n`,
-      { mode: 0o755 },
-    )
-    await writeFile(
-      join(binDir, 'agy.cmd'),
-      `@"${process.execPath}" "${mockPath}" %*\r\n`,
-    )
-    await writeFile(
-      join(dir, 'cli.log'),
-      'x'.repeat(11_000) +
-        '\napplyAuthResult: email=keychain@example.test\n' +
-        'y'.repeat(100_000),
-    )
-    await writeFile(fixture, envelope(groups))
-    await symlink(fixture, join(symlinkTokenDir, 'antigravity-oauth-token'))
-
-    const baseEnv = isolatedEnv(home, {
-      PATH: binDir,
-      AGY_USAGE_FIXTURE: fixture,
-      AGY_USAGE_ARGS: argsLog,
-    })
-    const usage = new AgyUsageSource({ env: baseEnv })
-
-    // Symlinked legacy token files must never pass hasTokenFile().
-    assert.deepEqual(
-      await usage.discover({
-        kind: 'session',
-        provider: 'agy',
-        env: { HOME: symlinkTokenHome },
-      }),
-      [],
-    )
-
-    // Cold global discovery must find keychain logins from startup log lines without remember().
-    const discoveredGlobal = await usage.discover({ kind: 'global' })
-    assert.equal(discoveredGlobal.length, 1)
-    const [account] = discoveredGlobal
-    assert.equal(account.key, hashAccountKey(dir))
-    assert.equal(account.label, 'keychain@example.test')
-    const globalReport = await usage.fetch(account.input)
-    assert.equal(globalReport.status, 'available')
-    assert.deepEqual(JSON.parse(await readFile(argsLog, 'utf8')), [
-      '-p',
-      '/usage',
-      '--output-format',
-      'json',
-    ])
-
-    // Unlaunched session discovery with broken env must not poison subsequent global fetches on defaultDir.
-    await usage.discover({
-      kind: 'session',
-      provider: 'agy',
-      env: { PATH: '/nonexistent-broken-path' },
-    })
-    await usage.discover({ kind: 'global' })
-    assert.equal((await usage.fetch({ dataDir: dir })).status, 'available')
-
-    // Removing the only login log must hide an unlaunched account on the same singleton.
-    await rm(join(dir, 'cli.log'))
-    assert.deepEqual(await usage.discover({ kind: 'global' }), [])
-
-    // Unlaunched session-scoped discovery uses its own HOME without leaking to global discovery.
-    await writeFile(
-      join(sessionDir, 'cli.log'),
-      'applyAuthResult: email=session@example.test\n',
-    )
-    const sessionScope = {
-      kind: 'session' as const,
-      provider: 'agy',
-      env: isolatedEnv(sessionHome, {
-        PATH: binDir,
-        AGY_USAGE_FIXTURE: fixture,
-        AGY_USAGE_ARGS: argsLog,
-      }),
-    }
-    const [sessionAccount] = await usage.discover(sessionScope)
-    assert.equal(sessionAccount.key, hashAccountKey(sessionDir))
-    assert.equal(sessionAccount.label, 'session@example.test')
-    assert.equal((await usage.fetch(sessionAccount.input)).status, 'available')
-    await rm(join(sessionDir, 'cli.log'))
-    assert.deepEqual(await usage.discover(sessionScope), [])
-    assert.deepEqual(await usage.discover({ kind: 'global' }), [])
-
-    // Over 100 unlaunched session discoveries must not evict remembered custom launches.
-    const customUsage = new AgyUsageSource({ env: baseEnv })
-    const customDir = customUsage.remember(
-      {
-        command: process.execPath,
-        args: [mockPath, 'acp'],
-        env: { ...baseEnv, HOME: customHome },
-      },
-      {},
-      customHome,
-    )
-    await mkdir(customDir, { recursive: true })
-    await Promise.all(
-      Array.from({ length: 105 }, async (_, i) => {
-        const sHome = join(home, `many-${i}`)
-        const sDir = join(sHome, '.gemini/antigravity-cli')
-        await mkdir(sDir, { recursive: true })
-        await writeFile(
-          join(sDir, 'cli.log'),
-          `applyAuthResult: email=session-${i}@example.test\n`,
-        )
-        await customUsage.discover({
-          kind: 'session',
-          provider: 'agy',
-          env: { ...baseEnv, HOME: sHome },
-        })
-      }),
-    )
-    const retainedGlobal = await customUsage.discover({ kind: 'global' })
-    assert.equal(
-      retainedGlobal.some((a) => a.key === hashAccountKey(customDir)),
-      true,
-    )
-    assert.equal(
-      (await customUsage.fetch({ dataDir: customDir })).status,
-      'available',
-    )
-
-    // Non-default account directories without launch context must fail instead of querying default HOME.
-    await rm(argsLog, { force: true })
-    const isolated = await usage.fetch({
-      dataDir: join(unrememberedHome, '.gemini/antigravity-cli'),
-    })
-    assert.ok(isolated.status === 'error')
-    assert.match(isolated.error, /Account launch context is not available/)
-    assert.equal(await stat(argsLog).catch(() => null), null)
-
-    // Unauthenticated CLI OAuth prompts must abort fast, terminate the child process, and scrub PKCE URLs.
-    await writeFile(
-      join(dir, 'cli.log'),
-      'applyAuthResult: email=keychain@example.test\n',
-    )
-    const hungUsage = new AgyUsageSource({
-      env: {
-        ...baseEnv,
-        AGY_USAGE_AUTH_HANG: '1',
-        AGY_USAGE_PID_FILE: pidFile,
-      },
-    })
-    const [hungAccount] = await hungUsage.discover({ kind: 'global' })
-    const hungReport = await hungUsage.fetch(hungAccount.input)
-    assert.deepEqual(hungReport, {
-      status: 'error',
-      error: 'Authentication required; run agy to sign in',
-    })
-    const hungPid = Number(await readFile(pidFile, 'utf8'))
-    assert.ok(Number.isInteger(hungPid) && hungPid > 0)
-    await waitForPidExit(hungPid)
-  } finally {
-    await rm(home, { recursive: true, force: true })
-  }
-})
-
-test('usage discovers account scopes and maps windows, tier and failures through the CLI', async () => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'agy-usage-')))
-  const home = join(root, 'home')
-  const dir = join(home, '.gemini/antigravity-cli')
-  const fixture = join(root, 'quota.json')
-  const argsLog = join(root, 'args.json')
-  const script = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
-  const baseEnv = isolatedEnv(home)
-  const usage = new AgyUsageSource({ env: baseEnv })
-  const launch = {
-    command: process.execPath,
-    args: [
-      script,
-      'acp',
-      '--stdio',
-      '--gemini-dir',
-      '.gemini',
-      '--app-data-dir=antigravity-cli',
-    ],
-    env: isolatedEnv(home, {
-      AGY_USAGE_FIXTURE: fixture,
-      AGY_USAGE_ARGS: argsLog,
-    }),
-  }
-  try {
-    await mkdir(dir, { recursive: true })
-    const scope = {
-      kind: 'session' as const,
-      provider: 'agy',
-      env: { HOME: home },
-    }
-    assert.deepEqual(await usage.discover(scope), [])
-    await writeFile(join(dir, 'antigravity-oauth-token'), '')
-    assert.deepEqual(await usage.discover(scope), [])
-    await writeFile(join(dir, 'antigravity-oauth-token'), 'fixture-token')
-    const [beforeRemember] = await usage.discover(scope)
-    assert.equal(beforeRemember.key, hashAccountKey(dir))
-    assert.deepEqual(beforeRemember.input, { dataDir: dir })
-    await writeFile(
-      join(dir, 'cli.log'),
-      'applyAuthResult: email=example@example.test\n',
-    )
-    assert.equal(usage.remember(launch, {}, home), dir)
-    usage.rememberTier(dir, 'Google AI Ultra')
-    assert.deepEqual(await usage.discover({ ...scope, provider: 'codex' }), [])
-    const [account] = await usage.discover(scope)
-    assert.deepEqual(account.input, beforeRemember.input)
-    assert.equal(
-      (await usage.discover({ ...scope, provider: 'antigravity' }))[0]?.key,
-      account.key,
-    )
-    assert.equal(account.label, 'example@example.test')
-    assert.equal(account.harness, 'Antigravity')
-    assert.deepEqual(await usage.discover({ kind: 'global' }), [account])
-    await writeFile(
-      fixture,
-      envelope(
-        groups.map((group) => ({
-          ...group,
-          buckets: [...group.buckets].reverse(),
-        })),
-      ),
-    )
-    const report = await usage.fetch(account.input)
-    assert.ok(report.status === 'available')
-    assert.equal(report.planLabel, 'Ultra')
-    assert.deepEqual(
-      report.windows.map((w) => w.id),
       [
         'gemini_models:five_hour',
-        'gemini_models:weekly',
-        'claude_and_gpt_models:five_hour',
-        'claude_and_gpt_models:weekly',
-      ],
-    )
-    assert.deepEqual(
-      report.windows.map((w) => w.usedPct),
-      [20, 95, 20, 95],
-    )
-    assert.deepEqual(
-      report.windows.map((w) => w.tone),
-      ['ok', 'danger', 'ok', 'danger'],
-    )
-    assert.ok(report.windows.every((w) => w.summary))
-    assert.deepEqual(
-      report.windows.map((w) => w.label),
-      [
         'Gemini · 5-hour',
-        'Gemini · Weekly',
-        'Claude / GPT · 5-hour',
-        'Claude / GPT · Weekly',
+        'Gemini 5h',
+        6,
+        'ok',
+        '2026-11-22T07:56:41Z',
       ],
-    )
-    assert.deepEqual(
-      report.windows.map((w) => w.shortLabel),
-      ['Gemini 5h', 'Gemini wk', 'Claude / GPT 5h', 'Claude / GPT wk'],
-    )
-    assert.equal(report.windows[0].resetsAt, groups[0].buckets[0].reset_time)
-    assert.deepEqual(JSON.parse(await readFile(argsLog, 'utf8')), [
-      '--gemini-dir',
-      '.gemini',
-      '--app-data-dir=antigravity-cli',
-      '-p',
-      '/usage',
-      '--output-format',
-      'json',
-    ])
-    await writeFile(
-      fixture,
-      envelope([
-        {
-          name: 'Extra',
-          buckets: [
-            { window: 'daily' },
-            { window: '5h', remaining_fraction: -1 },
-            { window: 'weekly', remaining_fraction: 2 },
-            { id: 'future', name: 'Future allowance', window: 'future' },
-          ],
-        },
-      ]),
-    )
-    const clamped = await usage.fetch(account.input)
-    assert.ok(clamped.status === 'available')
-    assert.deepEqual(
-      clamped.windows.map((w) => w.usedPct),
-      [100, 0, null, null],
-    )
-    assert.deepEqual(
-      clamped.windows.map((w) => w.id),
-      ['extra:five_hour', 'extra:weekly', 'extra:daily', 'extra:future'],
-    )
-    assert.equal(clamped.windows[2].label, 'Extra · daily')
-    assert.equal(clamped.windows[3].label, 'Extra · Future allowance')
-    assert.equal(clamped.windows[3].shortLabel, 'Extra future')
-    const checkTier = async (tier: string, expected: string) => {
-      usage.rememberTier(dir, tier)
-      const result = await usage.fetch(account.input)
-      assert.ok(result.status === 'available')
-      assert.equal(result.planLabel, expected)
-    }
-    await checkTier('Google AI Pro', 'Pro')
-    await checkTier('Google AI Ultra', 'Ultra')
-    await checkTier('Google AI Ultra Business', 'Google AI Ultra Business')
-    await checkTier('Google AI Future', 'Google AI Future')
-    await checkTier('Other Pro', 'Other Pro')
-    usage.rememberTier(dir, undefined)
-    const withoutTier = await usage.fetch(account.input)
-    assert.ok(withoutTier.status === 'available')
-    assert.equal(withoutTier.planLabel, undefined)
-    await writeFile(fixture, envelope([]))
-    assert.deepEqual(await usage.fetch(account.input), {
-      status: 'unavailable',
-      problem: { kind: 'no_quota', detail: 'No usage quota reported' },
-    })
-    await writeFile(fixture, 'invalid JSON')
-    assert.equal((await usage.fetch(account.input)).status, 'error')
-    usage.remember(launch, { AGY_USAGE_FAIL: '1' }, home)
-    const failure = await usage.fetch(account.input)
-    assert.ok(
-      failure.status === 'error' &&
-        failure.error.includes('Authentication required'),
-    )
-    assert.deepEqual(account.input, { dataDir: dir })
-    await assert.rejects(usage.fetch({ dataDir: '' }))
-    usage.remember(launch, {}, home)
-    await writeFile(fixture, envelope(groups))
-    assert.equal(
-      (
-        await usage.fetch({
-          dataDir: dir,
-          command: '/nonexistent/legacy-binary',
-          args: ['--legacy'],
-        })
-      ).status,
-      'available',
-    )
-    await rm(join(dir, 'antigravity-oauth-token'))
-    // The CLI stays authoritative: removing the legacy token file must not hide an
-    // account that still answers, because keychain logins never write that file.
-    assert.equal((await usage.fetch(account.input)).status, 'available')
-    // A known launch can use an OS-backed login store instead of the token file.
-    const fresh = new AgyUsageSource({ env: baseEnv })
-    fresh.remember(launch, {}, home)
-    const [known] = await fresh.discover(scope)
-    await writeFile(fixture, envelope(groups))
-    assert.equal((await fresh.fetch(known.input)).status, 'available')
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('default usage launch adds no ACP directory flags and keeps the session HOME', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-usage-default-'))
-  const dir = join(home, '.gemini/antigravity-cli')
-  const fixture = join(home, 'quota.json')
-  const argsLog = join(home, 'args.json')
-  const usage = new AgyUsageSource({ env: isolatedEnv(home) })
-  try {
-    await mkdir(dir, { recursive: true })
-    await writeFile(join(dir, 'antigravity-oauth-token'), 'fixture-token')
-    await writeFile(fixture, envelope(groups))
-    usage.remember({
-      command: process.execPath,
-      args: [fileURLToPath(new URL('./mock-usage.ts', import.meta.url)), 'acp'],
-      env: isolatedEnv(home, {
-        AGY_USAGE_FIXTURE: fixture,
-        AGY_USAGE_ARGS: argsLog,
-      }),
-    })
-    const [account] = await usage.discover({
-      kind: 'session',
-      provider: 'agy',
-      env: { HOME: home },
-    })
-    assert.equal((await usage.fetch(account.input)).status, 'available')
-    assert.deepEqual(JSON.parse(await readFile(argsLog, 'utf8')), [
-      '-p',
-      '/usage',
-      '--output-format',
-      'json',
-    ])
-  } finally {
-    await rm(home, { recursive: true, force: true })
-  }
-})
-
-test('deleted workspaces fall back only when quota account paths are cwd independent', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-deleted-worktree-'))
-  const workspace = join(root, 'worktree')
-  const fixture = join(root, 'quota.json')
-  const argsLog = join(root, 'args.json')
-  try {
-    await writeFile(fixture, envelope(groups))
-    const fetchFromDeletedWorkspace = async (args: string[]) => {
-      await mkdir(workspace, { recursive: true })
-      const usage = new AgyUsageSource({ env: isolatedEnv(root) })
-      const dir = usage.remember(
-        {
-          command: process.execPath,
-          args: [
-            fileURLToPath(new URL('./mock-usage.ts', import.meta.url)),
-            'acp',
-            ...args,
-          ],
-          env: isolatedEnv(root, {
-            AGY_USAGE_FIXTURE: fixture,
-            AGY_USAGE_ARGS: argsLog,
-          }),
-        },
-        {},
-        workspace,
-      )
-      await rm(workspace, { recursive: true, force: true })
-      const accounts = await usage.discover({ kind: 'global' })
-      assert.equal(accounts.length, 1)
-      assert.equal(accounts[0].key, hashAccountKey(dir))
-      return usage.fetch(accounts[0].input)
-    }
-
-    assert.equal((await fetchFromDeletedWorkspace([])).status, 'available')
-    assert.equal(
-      (await fetchFromDeletedWorkspace(['--gemini-dir', root])).status,
-      'available',
-    )
-    const relative = await fetchFromDeletedWorkspace([
-      '--gemini-dir',
-      '.gemini',
-    ])
-    assert.ok(relative.status === 'error')
-    assert.match(relative.error, /workspace is missing/)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('in-flight discover never overwrites or deletes a concurrent remember()', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-discover-race-'))
-  const homeA = join(root, 'home-a')
-  const homeB = join(root, 'home-b')
-  const dirA = join(homeA, '.gemini/antigravity-cli')
-  const dirB = join(homeB, '.gemini/antigravity-cli')
-  const fixture = join(root, 'quota.json')
-  const argsLog = join(root, 'args.json')
-  const script = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
-  const usage = new AgyUsageSource({ env: isolatedEnv(root) })
-  try {
-    await mkdir(dirA, { recursive: true })
-    await mkdir(dirB, { recursive: true })
-    await writeFile(fixture, envelope(groups))
-
-    // Case A: logged-in session directory remembered while discover() awaits log I/O.
-    await writeFile(
-      join(dirA, 'cli.log'),
-      'applyAuthResult: email=race-a@example.test\n',
-    )
-    const scopeA = {
-      kind: 'session' as const,
-      provider: 'agy',
-      env: { HOME: homeA },
-    }
-    const launchA = {
-      command: process.execPath,
-      args: [script, 'acp', '--flag-a'],
-      env: { HOME: homeA, AGY_USAGE_FIXTURE: fixture, AGY_USAGE_ARGS: argsLog },
-    }
-    const pendingA = usage.discover(scopeA)
-    assert.equal(usage.remember(launchA, {}, homeA), dirA)
-    const [acctA] = await pendingA
-    assert.equal(acctA.key, hashAccountKey(dirA))
-    assert.equal((await usage.fetch(acctA.input)).status, 'available')
-    assert.deepEqual(JSON.parse(await readFile(argsLog, 'utf8')), [
-      '--flag-a',
-      '-p',
-      '/usage',
-      '--output-format',
-      'json',
-    ])
-    await rm(join(dirA, 'cli.log'))
-    assert.equal((await usage.discover(scopeA)).length, 1)
-
-    // Case B: unremembered session entry upgraded via remember() after cli.log removal.
-    await writeFile(
-      join(dirB, 'cli.log'),
-      'applyAuthResult: email=race-b@example.test\n',
-    )
-    const scopeB = {
-      kind: 'session' as const,
-      provider: 'agy',
-      env: { HOME: homeB },
-    }
-    await usage.discover(scopeB)
-    await rm(join(dirB, 'cli.log'))
-    const launchB = {
-      command: process.execPath,
-      args: [script, 'acp', '--flag-b'],
-      env: { HOME: homeB, AGY_USAGE_FIXTURE: fixture, AGY_USAGE_ARGS: argsLog },
-    }
-    const pendingB = usage.discover(scopeB)
-    assert.equal(usage.remember(launchB, {}, homeB), dirB)
-    const [acctB] = await pendingB
-    assert.equal(acctB.key, hashAccountKey(dirB))
-    assert.equal((await usage.fetch(acctB.input)).status, 'available')
-    assert.deepEqual(JSON.parse(await readFile(argsLog, 'utf8')), [
-      '--flag-b',
-      '-p',
-      '/usage',
-      '--output-format',
-      'json',
-    ])
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
-test('parseUsage and usageWindows enforce status, drop disabled buckets, and trim whitespace reset_time', () => {
-  const okWithStatus = parseUsage(
-    JSON.stringify({
-      status: 'SUCCESS',
-      response: '',
-      command: {
-        data: {
-          groups: [
-            {
-              name: 'Gemini Models',
-              buckets: [
-                {
-                  id: 'disabled-5h',
-                  name: 'Disabled 5h',
-                  window: '5h',
-                  disabled: true,
-                  remaining_fraction: 0,
-                  reset_time: '2026-11-08T10:00:00Z',
-                },
-                {
-                  id: 'active-weekly',
-                  name: 'Weekly Limit',
-                  window: 'weekly',
-                  disabled: false,
-                  remaining_fraction: 0.75,
-                  reset_time: '   \t\n  ',
-                },
-              ],
-            },
-          ],
-        },
-      },
-    }),
-  )
-  assert.deepEqual(okWithStatus, [
-    {
-      name: 'Gemini Models',
-      buckets: [
-        {
-          id: 'active-weekly',
-          name: 'Weekly Limit',
-          window: 'weekly',
-          remainingFraction: 0.75,
-          resetTime: '',
-        },
+      ['gemini_models:weekly', 'Gemini · Weekly', 'Gemini wk', 5, 'ok', null],
+      [
+        'gemini_models:credits',
+        'Gemini · AI Credits',
+        'Gemini credits',
+        null,
+        'default',
+        null,
       ],
-    },
-  ])
-
-  const windows = usageWindows(
-    JSON.stringify({
-      status: 'SUCCESS',
-      command: {
-        data: {
-          groups: [
-            {
-              name: 'Gemini Models',
-              buckets: [
-                {
-                  id: 'disabled-5h',
-                  name: 'Disabled 5h',
-                  window: '5h',
-                  disabled: true,
-                  remaining_fraction: 0,
-                  reset_time: '2026-11-08T10:00:00Z',
-                },
-                {
-                  id: 'active-weekly',
-                  name: 'Weekly Limit',
-                  window: 'weekly',
-                  remaining_fraction: 0.75,
-                  reset_time: '   \t\n  ',
-                },
-              ],
-            },
-          ],
-        },
-      },
-    }),
-  )
-  assert.deepEqual(
-    windows.map((w) => ({
-      id: w.id,
-      usedPct: w.usedPct,
-      resetsAt: w.resetsAt,
-    })),
-    [
-      {
-        id: 'gemini_models:weekly',
-        usedPct: 25,
-        resetsAt: null,
-      },
+      [
+        'gemini_models:bonus',
+        'Gemini · bonus',
+        'Gemini bonus',
+        null,
+        'default',
+        null,
+      ],
     ],
   )
 
-  assert.throws(
-    () =>
-      parseUsage(
-        JSON.stringify({
-          status: 'ERROR',
-          response: '  Quota backend unavailable  ',
-          command: { data: { groups: [] } },
-        }),
-      ),
+  const emptyCmd = { data: { groups: [] } }
+  badStatus(
+    {
+      status: 'ERROR',
+      response: '  Quota backend unavailable  ',
+      command: emptyCmd,
+    },
     /ERROR.*Quota backend unavailable/,
   )
-  assert.throws(
-    () =>
-      parseUsage(
-        JSON.stringify({
-          status: 'ERROR',
-          response: 'Auth token expired',
-        }),
-      ),
+  badStatus(
+    { status: 'ERROR', response: 'Auth token expired' },
     /ERROR.*Auth token expired/,
   )
-  assert.throws(
-    () =>
-      parseUsage(
-        JSON.stringify({
-          status: 'FAILED',
-          response: null,
-          command: null,
-        }),
-      ),
-    /FAILED/,
-  )
-  assert.throws(
-    () =>
-      parseUsage(
-        JSON.stringify({
-          status: 'FAILED',
-          response: '   ',
-          command: { data: { groups: [] } },
-        }),
-      ),
-    /FAILED/,
-  )
+  badStatus({ status: 'FAILED', response: null, command: null }, /FAILED/)
+  badStatus({ status: 'FAILED', response: '   ', command: emptyCmd }, /FAILED/)
 })
 
-test('remember() with launch.env undefined preserves baseEnv PATH/HOME and surfaces non-SUCCESS status errors in fetch()', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-usage-undef-env-'))
-  const binDir = join(home, 'bin')
-  const fixture = join(home, 'quota.json')
-  const argsLog = join(home, 'args.json')
-  const mockPath = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
-  try {
-    await mkdir(binDir, { recursive: true })
-    await writeFile(
-      join(binDir, 'agy'),
-      `#!/bin/sh\nexec "${process.execPath}" "${mockPath}" "$@"\n`,
-      { mode: 0o755 },
-    )
-    await writeFile(
-      join(binDir, 'agy.cmd'),
-      `@"${process.execPath}" "${mockPath}" %*\r\n`,
-    )
-    await writeFile(fixture, envelope(groups))
+test('usage discovery resolves USERPROFILE and bounded/EOF/symlink email logs cleanly', async (t) => {
+  const root = await tmpDir(t, 'agy-email-')
+  const winHome = join(root, 'win-home')
+  const winDir = dDir(winHome)
+  await mkD(winDir)
+  await writeFile(join(winDir, 'cli.log'), authL('win@example.test'))
 
-    const baseEnv = isolatedEnv(home, {
-      PATH: binDir,
-      AGY_USAGE_FIXTURE: fixture,
-      AGY_USAGE_ARGS: argsLog,
-    })
-    const usage = new AgyUsageSource({ env: baseEnv })
-    const dir = usage.remember(
-      {
-        command: 'agy',
-        args: ['acp'],
-        env: undefined,
-      } as unknown as ProviderLaunch,
-      {},
-      home,
-    )
-    assert.equal(dir, join(home, '.gemini/antigravity-cli'))
+  const prof = src({ USERPROFILE: winHome })
+  await chkDisc(prof, { kind: 'global' }, winDir, 'win@example.test')
+  eq(prof.remember(undefined, {}, root), winDir)
 
-    const okReport = await usage.fetch({ dataDir: dir })
-    assert.equal(okReport.status, 'available')
-    assert.deepEqual(JSON.parse(await readFile(argsLog, 'utf8')), [
-      '-p',
-      '/usage',
-      '--output-format',
-      'json',
-    ])
+  const emp = src({ HOME: '', USERPROFILE: winHome })
+  await chkDisc(emp, { kind: 'global' }, winDir, 'win@example.test')
+  eq(emp.remember(undefined, { HOME: '' }, root), winDir)
 
-    await writeFile(
-      fixture,
-      JSON.stringify({
-        status: 'ERROR',
-        response: 'Quota service unavailable',
-        command: { data: { groups: [] } },
-      }),
-    )
-    const errReport = await usage.fetch({ dataDir: dir })
-    assert.ok(errReport.status === 'error')
-    assert.match(errReport.error, /ERROR/)
-    assert.match(errReport.error, /Quota service unavailable/)
-  } finally {
-    await rm(home, { recursive: true, force: true })
+  const [dir, out] = [join(root, 'data'), join(root, 'outside')]
+  const [cli, logs] = [join(dir, 'cli.log'), join(dir, 'log')]
+  const sub = (n: string) => join(logs, n)
+  await mkD(logs)
+  eq(await readLoggedEmail(dir), undefined)
+
+  const pad = (c: string, n: number) => c.repeat(n)
+  const start = `${pad('x', 11_000)}\n${authL('startup@example.test')}${pad('y', 140_000)}`
+  const trunc = 'applyAuthResult: email=truncated@example.test, token=omitted\n'
+  const em = (f: string, c: string, e?: string) => chkEmail(dir, f, c, e)
+  const emT = (f: string, c: string, m: number, e?: string) =>
+    chkTimedEmail(dir, f, c, m, e)
+  await em(
+    cli,
+    `${pad('x', 70_000)}\n${authL('outside@example.test')}${pad('x', 70_000)}`,
+  )
+  await em(cli, `${pad('x', 65_505)}\n${trunc}${pad('y', 80_000)}`)
+  await em(
+    cli,
+    `${pad('x', 10_000)}\n${authL('complete@example.test')}${pad('z', 55_460)}\n${trunc}${pad('y', 80_000)}`,
+    'complete@example.test',
+  )
+  await em(cli, start, 'startup@example.test')
+  await emT(
+    cli,
+    `${start}\n${oauthL('relogin@example.test')}`,
+    10,
+    'relogin@example.test',
+  )
+  await emT(
+    sub('cli-old.log'),
+    'applyAuthResult: email=old@example.test, token=omitted\n',
+    5,
+    'relogin@example.test',
+  )
+  await emT(
+    sub('cli-new.log'),
+    `${authL('first@example.test')}${oauthL('latest@example.test')}`,
+    20,
+    'latest@example.test',
+  )
+
+  await rm(cli)
+  await symlink(sub('cli-new.log'), cli)
+  await emT(sub('cli-new.log'), 'no auth banner here\n', 25, 'old@example.test')
+  await emT(
+    sub('acp-server-1234.log'),
+    'applyAuthResult: email=acp@example.test, token=omitted\n',
+    30,
+    'acp@example.test',
+  )
+
+  await rm(cli)
+  await writeTimedLog(cli, authL('retained-cli@example.test'), 5)
+  await rm(logs, { recursive: true, force: true })
+  await mkD(logs)
+  await Promise.all(
+    Array.from({ length: 12 }, (_, i) =>
+      writeTimedLog(sub(`acp-server-${i}.log`), 'no auth\n', 100 + i),
+    ),
+  )
+  await mkdir(sub('cli-ignored-dir.log'))
+  eq(await readLoggedEmail(dir), 'retained-cli@example.test')
+
+  await mkD(out)
+  await writeFile(join(out, 'secret.log'), authL('leaked@example.test'))
+  await rm(logs, { recursive: true, force: true })
+  await mkD(logs)
+  await rm(cli)
+  await symlink(join(out, 'secret.log'), cli)
+  await symlink(join(out, 'secret.log'), sub('cli-escape.log'))
+  eq(await readLoggedEmail(dir), undefined)
+
+  await rm(cli)
+  await writeFile(cli, authL('real@example.test'))
+  await symlink(dir, join(root, 'linked-data'))
+  eq(await readLoggedEmail(join(root, 'linked-data')), undefined)
+
+  const eof = async (n: string, c: string, e: string) => {
+    const d = join(root, n)
+    await mkD(d)
+    await chkEmail(d, join(d, 'cli.log'), c, e)
   }
+  await eof(
+    'eof-a',
+    'applyAuthResult: email=eof@example.test',
+    'eof@example.test',
+  )
+  await eof(
+    'eof-b',
+    'OAuth: authenticated successfully as oauth-eof@example.test',
+    'oauth-eof@example.test',
+  )
 })
 
-test('exit code 2 reports no_quota only for Gemini API key or unsupported-quota responses, not CLI flag errors', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-usage-apikey-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const fixture = join(home, 'usage-error.json')
-  const argsLog = join(home, 'args.json')
-  const script = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
-  const apiKeyMessage =
-    "/usage failed: not available with a Gemini API key; see https://aistudio.google.com/usage for the key's usage"
+test('keychain logins without a token file support cold global discovery, account isolation and fast auth abort', async (t) => {
+  const home = await tmpDir(t, 'agy-keychain-')
+  const [sessH, linkH, custH, binDir] = ['sess', 'link', 'cust', 'bin'].map(
+    (s) => join(home, s),
+  )
+  const [dir, sDir, fix, log, pidF] = [
+    dDir(home),
+    dDir(sessH),
+    join(home, 'q.json'),
+    join(home, 'a.json'),
+    join(home, 'h.pid'),
+  ]
+  await Promise.all([mkD(dir), mkD(sDir), mkD(dDir(linkH)), wrMockBin(binDir)])
+  await writeFile(
+    join(dir, 'cli.log'),
+    `${'x'.repeat(11_000)}\n${authL('keychain@example.test')}${'y'.repeat(100_000)}`,
+  )
+  await writeFile(fix, envOf(groups))
+  await symlink(fix, join(dDir(linkH), 'antigravity-oauth-token'))
+
+  const baseEnv = isolatedEnv(home, {
+    PATH: binDir,
+    AGY_USAGE_FIXTURE: fix,
+    AGY_USAGE_ARGS: log,
+  })
+  const u = src(baseEnv)
+  deq(await u.discover(sScope(linkH)), [])
+
+  const acct = await chkDisc(
+    u,
+    { kind: 'global' },
+    dir,
+    'keychain@example.test',
+  )
+  await okFetch(u, acct.input)
+  deq(await readArgs(log), STD)
+
+  await u.discover({
+    kind: 'session',
+    provider: 'agy',
+    env: { PATH: '/nonexistent-broken-path' },
+  })
+  await u.discover({ kind: 'global' })
+  await okFetch(u, { dataDir: dir })
+
+  await rm(join(dir, 'cli.log'))
+  deq(await u.discover({ kind: 'global' }), [])
+
+  await writeFile(join(sDir, 'cli.log'), authL('session@example.test'))
+  const sc = {
+    kind: 'session' as const,
+    provider: 'agy',
+    env: isolatedEnv(sessH, {
+      PATH: binDir,
+      AGY_USAGE_FIXTURE: fix,
+      AGY_USAGE_ARGS: log,
+    }),
+  }
+  const sAcct = await chkDisc(u, sc, sDir, 'session@example.test')
+  await okFetch(u, sAcct.input)
+  await rm(join(sDir, 'cli.log'))
+  deq(await u.discover(sc), [])
+  deq(await u.discover({ kind: 'global' }), [])
+
+  const custU = src(baseEnv)
+  const custDir = custU.remember(
+    {
+      command: process.execPath,
+      args: [mockScript, 'acp'],
+      env: { ...baseEnv, HOME: custH },
+    },
+    {},
+    custH,
+  )
+  await mkD(custDir)
+  await discoverMany(custU, home, baseEnv, 105)
+  eq(
+    (await custU.discover({ kind: 'global' })).some(
+      (a) => a.key === hashAccountKey(custDir),
+    ),
+    true,
+  )
+  await okFetch(custU, { dataDir: custDir })
+
+  await rm(log, { force: true })
+  await chkFetchErr(
+    u,
+    { dataDir: dDir(join(home, 'unrem')) },
+    /Account launch context is not available/,
+  )
+  eq(await stat(log).catch(() => null), null)
+
+  await writeFile(join(dir, 'cli.log'), authL('keychain@example.test'))
+  const hungU = src({
+    ...baseEnv,
+    AGY_USAGE_AUTH_HANG: '1',
+    AGY_USAGE_PID_FILE: pidF,
+  })
+  const [hungAcct] = await hungU.discover({ kind: 'global' })
+  deq(await hungU.fetch(hungAcct.input), {
+    status: 'error',
+    error: 'Authentication required; run agy to sign in',
+  })
+  const pid = Number(await readFile(pidF, 'utf8'))
+  assert.ok(Number.isInteger(pid) && pid > 0)
+  await waitForPidExit(pid)
+})
+
+test('usage discovers account scopes and maps windows, tier and failures through the CLI', async (t) => {
+  const root = await realpath(await tmpDir(t, 'agy-usage-'))
+  const [home, fix, log] = [
+    join(root, 'home'),
+    join(root, 'q.json'),
+    join(root, 'a.json'),
+  ]
+  const dir = dDir(home)
+  const baseEnv = isolatedEnv(home)
+  const u = new AgyUsageSource({ env: baseEnv })
+  const launch = mkL(home, { AGY_USAGE_FIXTURE: fix, AGY_USAGE_ARGS: log }, [
+    '--stdio',
+    '--gemini-dir',
+    '.gemini',
+    '--app-data-dir=antigravity-cli',
+  ])
+
+  await mkdir(dir, { recursive: true })
+  const scope = sScope(home)
+  deq(await u.discover(scope), [])
+  await writeFile(join(dir, 'antigravity-oauth-token'), '')
+  deq(await u.discover(scope), [])
+  await writeFile(join(dir, 'antigravity-oauth-token'), 'fixture-token')
+  const [before] = await u.discover(scope)
+  eq(before.key, hashAccountKey(dir))
+  deq(before.input, { dataDir: dir })
+
+  await writeFile(join(dir, 'cli.log'), authL('example@example.test'))
+  eq(u.remember(launch, {}, home), dir)
+  u.rememberTier(dir, 'Google AI Ultra')
+  deq(await u.discover(sScope(home, 'codex')), [])
+
+  const acct = await chkDisc(u, scope, dir, 'example@example.test')
+  eq((await u.discover(sScope(home, 'antigravity')))[0]?.key, acct.key)
+  eq(acct.harness, 'Antigravity')
+  deq(await u.discover({ kind: 'global' }), [acct])
 
   await writeFile(
-    fixture,
+    fix,
+    envOf(groups.map((g) => ({ ...g, buckets: [...g.buckets].reverse() }))),
+  )
+  const rep = await u.fetch(acct.input)
+  assert.ok(rep.status === 'available')
+  eq(rep.planLabel, 'Ultra')
+  deq(
+    rep.windows.map((w) => [w.id, w.usedPct, w.tone, w.label, w.shortLabel]),
+    [
+      ['gemini_models:five_hour', 20, 'ok', 'Gemini · 5-hour', 'Gemini 5h'],
+      ['gemini_models:weekly', 95, 'danger', 'Gemini · Weekly', 'Gemini wk'],
+      [
+        'claude_and_gpt_models:five_hour',
+        20,
+        'ok',
+        'Claude / GPT · 5-hour',
+        'Claude / GPT 5h',
+      ],
+      [
+        'claude_and_gpt_models:weekly',
+        95,
+        'danger',
+        'Claude / GPT · Weekly',
+        'Claude / GPT wk',
+      ],
+    ],
+  )
+  assert.ok(rep.windows.every((w) => w.summary))
+  eq(rep.windows[0].resetsAt, groups[0].buckets[0].reset_time)
+  deq(await readArgs(log), [
+    '--gemini-dir',
+    '.gemini',
+    '--app-data-dir=antigravity-cli',
+    ...STD,
+  ])
+
+  const extra = [
+    {
+      name: 'Extra',
+      buckets: [
+        b('daily'),
+        b('5h', -1),
+        b('weekly', 2),
+        b('future', undefined, undefined, {
+          id: 'future',
+          name: 'Future allowance',
+        }),
+      ],
+    },
+  ]
+  await writeFile(fix, envOf(extra))
+  const cl = await u.fetch(acct.input)
+  assert.ok(cl.status === 'available')
+  deq(
+    cl.windows.map((w) => [w.id, w.usedPct]),
+    [
+      ['extra:five_hour', 100],
+      ['extra:weekly', 0],
+      ['extra:daily', null],
+      ['extra:future', null],
+    ],
+  )
+  eq(cl.windows[2].label, 'Extra · daily')
+  eq(cl.windows[3].label, 'Extra · Future allowance')
+  eq(cl.windows[3].shortLabel, 'Extra future')
+
+  const tOk = (tier?: string, exp = tier) =>
+    chkTier(u, dir, acct.input, tier, exp)
+  await tOk('Google AI Pro', 'Pro')
+  await tOk('Google AI Ultra', 'Ultra')
+  await tOk('Google AI Ultra Business')
+  await tOk('Google AI Future')
+  await tOk('Other Pro')
+  await tOk(undefined)
+
+  await writeFile(fix, envOf([]))
+  deq(await u.fetch(acct.input), noQuota('No usage quota reported'))
+  await writeFile(fix, 'invalid JSON')
+  eq((await u.fetch(acct.input)).status, 'error')
+
+  u.remember(launch, { AGY_USAGE_FAIL: '1' }, home)
+  await chkFetchErr(u, acct.input, /Authentication required/)
+  await assert.rejects(u.fetch({ dataDir: '' }))
+
+  u.remember(launch, {}, home)
+  await writeFile(fix, envOf(groups))
+  await okFetch(u, {
+    dataDir: dir,
+    command: '/nonexistent/legacy-binary',
+    args: ['--legacy'],
+  })
+
+  await rm(join(dir, 'antigravity-oauth-token'))
+  await okFetch(u, acct.input)
+  const fresh = new AgyUsageSource({ env: baseEnv })
+  fresh.remember(launch, {}, home)
+  const [known] = await fresh.discover(scope)
+  await okFetch(fresh, known.input)
+})
+
+test('default usage launch, flag-like directory values, deleted workspaces, and discover/remember race behave safely', async (t) => {
+  const root = await tmpDir(t, 'agy-usage-args-')
+  const [dir, delR, fix, log] = [
+    dDir(root),
+    join(root, 'del'),
+    join(root, 'q.json'),
+    join(root, 'a.json'),
+  ]
+  const ws = join(delR, 'worktree')
+  const baseF = { AGY_USAGE_FIXTURE: fix, AGY_USAGE_ARGS: log }
+  await Promise.all([mkD(dir), mkD(delR)])
+  await writeFile(join(dir, 'antigravity-oauth-token'), 'fixture-token')
+  await writeFile(fix, envOf(groups))
+
+  const u = src(isolatedEnv(root))
+  u.remember(mkL(root, baseF))
+  const [acct] = await u.discover(sScope(root))
+  await okFetch(u, acct.input)
+  deq(await readArgs(log), STD)
+
+  const flagDir = u.remember(
+    {
+      command: process.execPath,
+      args: [mockScript, '--gemini-dir', '--stdio', 'acp'],
+      env: isolatedEnv(root, baseF),
+    },
+    {},
+    root,
+  )
+  await okFetch(u, { dataDir: flagDir })
+  deq(await readArgs(log), ['--gemini-dir', ...STD])
+
+  const fetchDel = async (args: string[]) => {
+    await mkD(ws)
+    const du = src(isolatedEnv(delR))
+    const d = du.remember(mkL(delR, baseF, args), {}, ws)
+    await rm(ws, { recursive: true, force: true })
+    const accts = await du.discover({ kind: 'global' })
+    eq(accts.length, 1)
+    eq(accts[0].key, hashAccountKey(d))
+    return du.fetch(accts[0].input)
+  }
+
+  eq((await fetchDel([])).status, 'available')
+  eq((await fetchDel(['--gemini-dir', delR])).status, 'available')
+  const rel = await fetchDel(['--gemini-dir', '.gemini'])
+  assert.ok(rel.status === 'error')
+  assert.match(rel.error, /workspace is missing/)
+
+  const raceU = src(isolatedEnv(root))
+  const [raceA, raceB] = [join(root, 'race-a'), join(root, 'race-b')]
+  await Promise.all([mkD(dDir(raceA)), mkD(dDir(raceB))])
+  await writeFile(join(dDir(raceA), 'cli.log'), authL('a@example.test'))
+  await chkRace(raceU, raceA, '--flag-a', fix, log)
+  await rm(join(dDir(raceA), 'cli.log'))
+  eq((await raceU.discover(sScope(raceA))).length, 1)
+
+  await writeFile(join(dDir(raceB), 'cli.log'), authL('b@example.test'))
+  await raceU.discover(sScope(raceB))
+  await rm(join(dDir(raceB), 'cli.log'))
+  await chkRace(raceU, raceB, '--flag-b', fix, log)
+})
+
+test('remember() with launch.env undefined, exit code 2 no_quota vs flag errors, and registration/scope.launch', async (t) => {
+  const home = await tmpDir(t, 'agy-usage-edge-')
+  const [binDir, fix, log] = [
+    join(home, 'bin'),
+    join(home, 'q.json'),
+    join(home, 'a.json'),
+  ]
+  await wrMockBin(binDir)
+  await writeFile(fix, envOf(groups))
+
+  const envU = src(
+    isolatedEnv(home, {
+      PATH: binDir,
+      AGY_USAGE_FIXTURE: fix,
+      AGY_USAGE_ARGS: log,
+    }),
+  )
+  const noEnv = {
+    command: 'agy',
+    args: ['acp'],
+    env: undefined,
+  } as unknown as ProviderLaunch
+  const dir = envU.remember(noEnv, {}, home)
+  eq(dir, dDir(home))
+  await okFetch(envU, { dataDir: dir })
+  deq(await readArgs(log), STD)
+
+  await writeFile(
+    fix,
+    envOf([], { status: 'ERROR', response: 'Quota service unavailable' }),
+  )
+  await chkFetchErr(envU, { dataDir: dir }, /ERROR.*Quota service unavailable/)
+
+  const apiMsg =
+    "/usage failed: not available with a Gemini API key; see https://aistudio.google.com/usage for the key's usage"
+  const errFix = join(home, 'err.json')
+  await writeFile(
+    errFix,
     JSON.stringify({
       conversation_id: '',
       status: 'ERROR',
       response: '',
-      error: apiKeyMessage,
-      duration_seconds: 0,
-      num_turns: 0,
-      usage: {
-        input_tokens: 0,
-        output_tokens: 0,
-        thinking_tokens: 0,
-        cache_read_tokens: 0,
-        total_tokens: 0,
-      },
+      error: apiMsg,
       finished_reason: 'error',
     }),
   )
+  const exitU = src(isolatedEnv(home))
+  const runExit = (
+    code: string,
+    stderr: string,
+    extra: Record<string, string> = {},
+  ) => {
+    const ex = {
+      AGY_USAGE_ARGS: log,
+      AGY_USAGE_EXIT_CODE: code,
+      AGY_USAGE_STDERR: stderr,
+      ...extra,
+    }
+    return exitU.fetch({ dataDir: exitU.remember(mkL(home, ex), {}, home) })
+  }
+  const fxOpt = { AGY_USAGE_FIXTURE: errFix }
 
-  const usage = new AgyUsageSource({ env: isolatedEnv(home) })
-  const dir = usage.remember(
-    {
-      command: process.execPath,
-      args: [script, 'acp'],
-      env: isolatedEnv(home, {
-        AGY_USAGE_ARGS: argsLog,
-        AGY_USAGE_FIXTURE: fixture,
-        AGY_USAGE_STDERR: `error: ${apiKeyMessage}\n`,
-        AGY_USAGE_EXIT_CODE: '2',
-      }),
-    },
-    {},
-    home,
+  deq(await runExit('2', `error: ${apiMsg}\n`, fxOpt), noQuota(apiMsg))
+  const noSum = '/usage failed: no quota summary is available for this account'
+  deq(await runExit('2', `error: ${noSum}\n`), noQuota(noSum))
+  const flagErr = await runExit('2', 'unknown flag: --gemini-dir\n')
+  assert.ok(flagErr.status === 'error')
+  assert.match(flagErr.error, /code 2.*unknown flag: --gemini-dir/)
+  const exit1 = await runExit('1', `error: ${apiMsg}\n`, fxOpt)
+  assert.ok(exit1.status === 'error')
+  assert.match(exit1.error, /code 1/)
+
+  const regU = src(isolatedEnv(home))
+  const reg = regU.registration()
+  deq(
+    [reg.provider, reg.providers, reg.refresh],
+    ['agy', ['agy', 'antigravity'], 'manual'],
   )
 
-  const apiKeyReport = await usage.fetch({ dataDir: dir })
-  assert.deepEqual(apiKeyReport, {
-    status: 'unavailable',
-    problem: { kind: 'no_quota', detail: apiKeyMessage },
-  })
-
-  usage.remember(
-    {
-      command: process.execPath,
-      args: [script, 'acp'],
-      env: isolatedEnv(home, {
-        AGY_USAGE_ARGS: argsLog,
-        AGY_USAGE_STDERR:
-          'error: /usage failed: no quota summary is available for this account\n',
-        AGY_USAGE_EXIT_CODE: '2',
-      }),
-    },
-    {},
-    home,
-  )
-  const stderrOnlyReport = await usage.fetch({ dataDir: dir })
-  assert.deepEqual(stderrOnlyReport, {
-    status: 'unavailable',
-    problem: {
-      kind: 'no_quota',
-      detail: '/usage failed: no quota summary is available for this account',
-    },
-  })
-
-  usage.remember(
-    {
-      command: process.execPath,
-      args: [script, 'acp'],
-      env: isolatedEnv(home, {
-        AGY_USAGE_ARGS: argsLog,
-        AGY_USAGE_STDERR: 'unknown flag: --gemini-dir\n',
-        AGY_USAGE_EXIT_CODE: '2',
-      }),
-    },
-    {},
-    home,
-  )
-  const flagErrorReport = await usage.fetch({ dataDir: dir })
-  assert.ok(flagErrorReport.status === 'error')
-  assert.match(flagErrorReport.error, /code 2/)
-  assert.match(flagErrorReport.error, /unknown flag: --gemini-dir/)
-
-  usage.remember(
-    {
-      command: process.execPath,
-      args: [script, 'acp'],
-      env: isolatedEnv(home, {
-        AGY_USAGE_ARGS: argsLog,
-        AGY_USAGE_FIXTURE: fixture,
-        AGY_USAGE_STDERR: `error: ${apiKeyMessage}\n`,
-        AGY_USAGE_EXIT_CODE: '1',
-      }),
-    },
-    {},
-    home,
-  )
-  const exitOneReport = await usage.fetch({ dataDir: dir })
-  assert.ok(exitOneReport.status === 'error')
-  assert.match(exitOneReport.error, /code 1/)
-})
-
-test('readLoggedEmail matches EOF email lines and usageArgs does not consume flag-like values after directory flags', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-usage-reg-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-
-  const dirA = join(home, 'eof-apply')
-  await mkdir(dirA, { recursive: true })
-  await writeFile(
-    join(dirA, 'cli.log'),
-    'applyAuthResult: email=eof@example.test',
-  )
-  assert.equal(await readLoggedEmail(dirA), 'eof@example.test')
-
-  const dirB = join(home, 'eof-oauth')
-  await mkdir(dirB, { recursive: true })
-  await writeFile(
-    join(dirB, 'cli.log'),
-    'OAuth: authenticated successfully as oauth-eof@example.test',
-  )
-  assert.equal(await readLoggedEmail(dirB), 'oauth-eof@example.test')
-
-  const script = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
-  const fixture = join(home, 'usage.json')
-  const argsLog = join(home, 'args.json')
-  await writeFile(fixture, envelope(groups))
-
-  const usage = new AgyUsageSource({ env: isolatedEnv(home) })
-  const dir = usage.remember(
-    {
-      command: process.execPath,
-      args: [script, '--gemini-dir', '--stdio', 'acp'],
-      env: isolatedEnv(home, {
-        AGY_USAGE_ARGS: argsLog,
-        AGY_USAGE_FIXTURE: fixture,
-      }),
-    },
-    {},
-    home,
-  )
-  const report = await usage.fetch({ dataDir: dir })
-  assert.equal(report.status, 'available')
-  assert.deepEqual(JSON.parse(await readFile(argsLog, 'utf8')), [
-    '--gemini-dir',
-    '-p',
-    '/usage',
-    '--output-format',
-    'json',
-  ])
-})
-
-test('usage registration declares manual refresh, provider hints, epoch reset filtering, and scope.launch discovery', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-usage-019-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-
-  const usage = new AgyUsageSource({ env: isolatedEnv(home) })
-  const reg = usage.registration()
-  assert.equal(reg.provider, 'agy')
-  assert.deepEqual(reg.providers, ['agy', 'antigravity'])
-  assert.equal(reg.refresh, 'manual')
-
-  const windows = usageWindows(
-    envelope([
+  const ep = usageWindows(
+    envOf([
       {
         name: 'Gemini Models',
         buckets: [
-          {
-            window: '5h',
-            remaining_fraction: 1,
-            reset_time: '1970-01-01T00:00:00Z',
-          },
-          {
-            window: 'weekly',
-            remaining_fraction: 0.5,
-            reset_time: '2026-12-10T00:00:00Z',
-          },
+          b('5h', 1, '1970-01-01T00:00:00Z'),
+          b('weekly', 0.5, '2026-12-10T00:00:00Z'),
         ],
       },
     ]),
   )
-  assert.equal(windows[0].resetsAt, null)
-  assert.equal(windows[0].durationSeconds, 5 * 3600)
-  assert.equal(windows[1].resetsAt, '2026-12-10T00:00:00Z')
-  assert.equal(windows[1].durationSeconds, 7 * 86_400)
-
-  const script = fileURLToPath(new URL('./mock-usage.ts', import.meta.url))
-  const fixture = join(home, 'usage.json')
-  const argsLog = join(home, 'args.json')
-  await writeFile(fixture, envelope(groups))
-  const globalHome = join(home, 'global-home')
-  const sessionHome = join(home, 'session-home')
-
-  const globalLaunch: ProviderLaunch = {
-    command: process.execPath,
-    args: [script, 'acp'],
-    env: isolatedEnv(globalHome, {
-      AGY_USAGE_ARGS: argsLog,
-      AGY_USAGE_FIXTURE: fixture,
-    }),
-  }
-  const globalAccounts = await usage.discover({
-    kind: 'global',
-    launch: globalLaunch,
-  })
-  assert.equal(globalAccounts.length, 1)
-  assert.equal(globalAccounts[0].provider, 'agy')
-  const globalReport = await usage.fetch(globalAccounts[0].input)
-  assert.equal(globalReport.status, 'available')
-
-  const sessionAccounts = await usage.discover({
-    kind: 'session',
-    provider: 'agy',
-    env: { HOME: sessionHome },
-    launch: {
-      command: process.execPath,
-      args: [script, 'acp'],
-      env: isolatedEnv(globalHome, {
-        AGY_USAGE_ARGS: argsLog,
-        AGY_USAGE_FIXTURE: fixture,
-      }),
-    },
-  })
-  assert.equal(sessionAccounts.length, 1)
-  assert.equal(
-    sessionAccounts[0].key,
-    hashAccountKey(join(sessionHome, '.gemini', 'antigravity-cli')),
+  deq(
+    ep.map((w) => [w.resetsAt, w.durationSeconds]),
+    [
+      [null, 5 * 3600],
+      ['2026-12-10T00:00:00Z', 7 * 86_400],
+    ],
   )
-  const sessionReport = await usage.fetch(sessionAccounts[0].input)
-  assert.equal(sessionReport.status, 'available')
+
+  await writeFile(fix, envOf(groups))
+  const [gH, sH] = [join(home, 'g-home'), join(home, 's-home')]
+  const shared = mkL(gH, { AGY_USAGE_ARGS: log, AGY_USAGE_FIXTURE: fix })
+  const gAccts = await regU.discover({ kind: 'global', launch: shared })
+  deq([gAccts.length, gAccts[0].provider], [1, 'agy'])
+  await okFetch(regU, gAccts[0].input)
+
+  const sAccts = await regU.discover({ ...sScope(sH), launch: shared })
+  deq([sAccts.length, sAccts[0].key], [1, hashAccountKey(dDir(sH))])
+  await okFetch(regU, sAccts[0].input)
 })

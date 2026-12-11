@@ -1,1931 +1,998 @@
 import assert from 'node:assert/strict'
-import { test, type TestContext } from 'node:test'
-import {
-  mkdtemp,
-  mkdir,
-  writeFile,
-  rm,
-  appendFile,
-  readFile,
-} from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { appendFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import type { ProviderEvent } from '@getpaseo/plugin/server/provider'
-import { SessionManager } from '../server/session.ts'
-import { AgyUsageSource } from '../server/usage.ts'
+import { test, type TestContext as TCtx } from 'node:test'
+import type {
+  ProviderEvent as PEv,
+  ProviderTimelineItem as PItem,
+} from '@getpaseo/plugin/server/provider'
+import type { SessionNotification } from '@agentclientprotocol/sdk/unstable'
+import { TranscriptReader } from '../server/brain-store.ts'
 import {
   ModelUsageObserver,
+  openBrainTurn,
+  settleBrainTurn,
   watchBrain,
-  watchForegroundTranscript,
 } from '../server/brain.ts'
-import { TranscriptReader } from '../server/brain-io.ts'
-import { BrainTranscriptProjector } from '../server/brain-projector.ts'
-import { normalizeAskQuestionInput } from '../server/questions.ts'
 import {
-  checkpointRow,
-  encode,
-  modelRow,
-  userRow,
+  appendTranscript as app,
+  checkpointStep as cpS,
+  errorStep as errS,
+  genericStep as gen,
+  modelRow as mr,
+  plannerStep as pln,
+  systemStep as sys,
+  userStep as usr,
+  writeInbox as wrIb,
+  writeTranscript as wr,
   type Row,
 } from './brain-fixtures.ts'
+import recWake from './fixtures/agy-1.5.12-wakeup.json' with { type: 'json' }
 import {
-  compactionEvents,
-  createEventCollector,
+  assertTurnStates as turnSt,
+  CAN,
+  compactionEvents as cps,
+  createSessionHarness as mkH,
+  defaultConfigOptions as defCfg,
   deferred,
-  flushObs,
-  HarnessSessionManager,
-  isolatedEnv,
-  sequenceDouble,
-  toolCalls as collectToolCalls,
-  wrapConnectAcp,
-  type PromptHandler,
-  type RpcPrompt,
+  deq,
+  END,
+  eq,
+  eventsOf,
+  ScriptedTranscriptReader,
+  sequenceDouble as seqD,
+  type FakeAcpHandlers as AcpH,
+  type FakeAcpRuntime as AcpRt,
 } from './helpers.ts'
 
-type Result = Awaited<ReturnType<RpcPrompt>>
-const user = userRow
-const model = modelRow
-const checkpoint = (step_index: number, content = 'summary'): Row =>
-  checkpointRow(step_index, { content, input_tokens: 999999 })
-
-class SwappableTranscriptReader extends TranscriptReader {
-  impl: TranscriptReader['read'] = (root, id) => super.read(root, id)
-  private nextFault?: Error
-  private gateIndex = 0
-  private readonly gates: readonly (() => Promise<void> | void)[]
-  private readonly afterGates: readonly (() => void)[]
-  constructor(
-    gates: readonly (() => Promise<void> | void)[] = [],
-    afterGates: readonly (() => void)[] = [],
-  ) {
-    super()
-    this.gates = gates
-    this.afterGates = afterGates
-  }
-  injectOnce(error: Error) {
-    this.nextFault = error
-  }
-  override async read(root: string, nativeId: string) {
-    const idx = this.gateIndex++
-    const before = this.gates[idx]
-    const after = this.afterGates[idx]
-    if (before) await before()
-    try {
-      if (this.nextFault) {
-        const error = this.nextFault
-        this.nextFault = undefined
-        throw error
-      }
-      return await this.impl(root, nativeId)
-    } finally {
-      after?.()
-    }
-  }
+type Upd = SessionNotification['update']
+type PRes = Awaited<ReturnType<AcpRt['transport']['rpc']['prompt']>>
+type RecUpd = (typeof recWake.wakeup.updates)[number]
+type MgrO = NonNullable<
+  NonNullable<Parameters<typeof mkH>[1]>['managerOptions']
+>
+type H = Awaited<ReturnType<typeof mkH>>
+type LiveH = Awaited<ReturnType<typeof setup>>
+type Rec = Record<string, unknown>
+type Hook = () => Promise<void> | void
+type SetupO = {
+  acp?: AcpH
+  r?: TestReader
+  rAt?: number
+  pollMs?: number
+  bgMs?: number
+  hasBg?: MgrO['hasActiveBackgroundWork']
 }
 
-class GatedTranscriptReader extends TranscriptReader {
-  private index = 0
-  private readonly beforeReads: readonly (() => Promise<void> | void)[]
-  constructor(beforeReads: readonly (() => Promise<void> | void)[]) {
-    super()
-    this.beforeReads = beforeReads
-  }
-  override async read(root: string, nativeId: string) {
-    const gate = this.beforeReads[this.index++]
-    if (gate) await gate()
-    return super.read(root, nativeId)
-  }
-}
-
-async function harness(
-  t: TestContext,
-  options?: {
-    logAcp?: boolean
-    cancelConvergenceTimeoutMs?: number
-    hasActiveBackgroundWork?: ConstructorParameters<
-      typeof SessionManager
-    >[0]['hasActiveBackgroundWork']
-    backgroundProbeTimeoutMs?: number
-    observationPollIntervalMs?: number
-    createTranscriptReader?: () => TranscriptReader
-  },
-) {
-  const home = await mkdtemp(join(tmpdir(), 'agy-live-context-'))
-  const collector = createEventCollector()
-  const { events } = collector
-  let promptHandler: PromptHandler | undefined
-  let realPrompt!: RpcPrompt
-  const acpLog = join(home, 'acp.log')
-  const env = isolatedEnv(home)
-  const manager = new HarnessSessionManager({
-    launch: {
-      command: process.execPath,
-      args: [fileURLToPath(new URL('./mock-acp.ts', import.meta.url))],
-      env: options?.logAcp
-        ? {
-            ...env,
-            AGY_TEST_LOG: acpLog,
-            AGY_TEST_LOG_LOAD: '1',
-            AGY_TEST_LOG_ELICITATION_CAP: '1',
-          }
-        : env,
-    },
-    usage: new AgyUsageSource({ env }),
-    capabilities: ['prompt.message', 'permission'],
-    emit: collector.emit,
-    hasActiveBackgroundWork: options?.hasActiveBackgroundWork,
-    cancelConvergenceTimeoutMs: options?.cancelConvergenceTimeoutMs,
-    backgroundProbeTimeoutMs: options?.backgroundProbeTimeoutMs,
-    observationPollIntervalMs: options?.observationPollIntervalMs,
-    createTranscriptReader: options?.createTranscriptReader,
-    connectAcp: wrapConnectAcp(
-      () => promptHandler,
-      (fn) => {
-        realPrompt = fn
-      },
-    ),
-  })
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open',
-    sessionId: 's',
-    history: 'skip',
-    config: { cwd: home, env: {}, mcpServers: {}, settings: {}, persist: true },
-  })
-  const session = manager.session
-  const dir = join(
-    session.brainRoot,
-    session.state.nativeId,
-    '.system_generated/logs',
-  )
-  await mkdir(dir, { recursive: true })
-  const path = join(dir, 'transcript_full.jsonl')
-  t.after(async () => {
-    await manager.close()
-    await rm(home, { recursive: true, force: true })
-  })
-  const write = (rows: Row[], partial = '') =>
-    writeFile(path, encode(rows) + partial)
-  const append = (rows: Row[]) => appendFile(path, encode(rows))
-  let sequence = 0
-  const prompt = (text = 'work') =>
-    manager.handle({
-      type: 'session.prompt',
-      sessionId: 's',
-      prompt: {
-        clientMessageId: `p${++sequence}`,
-        delivery: 'auto',
-        input: { type: 'message', content: [{ type: 'text', text }] },
-      },
-    })
-  const latest = () => {
-    const event = events.findLast((event) => event.type === 'session.usage')
-    assert.ok(event?.type === 'session.usage')
-    return event.usage
-  }
-  const turns = () =>
-    events.flatMap((event) =>
-      event.type === 'session.turn' && event.state !== 'started'
-        ? [event.state]
-        : [],
-    )
-  const compactions = () => compactionEvents(events)
-  const assistantMessages = () =>
-    events.flatMap((event) =>
-      event.type === 'timeline.item' && event.item.type === 'assistant_message'
-        ? [event.item]
-        : [],
-    )
-  const toolCalls = () => collectToolCalls(events)
-  const permissions = () =>
-    events.flatMap((event) =>
-      event.type === 'session.permission' ? [event] : [],
-    )
-  const wait = (predicate: () => boolean) => collector.waitCondition(predicate)
-  const read = async () => {
-    const watcher = session.state.activeTurn?.watcher
-    assert.ok(watcher)
-    await flushObs(watcher)
-  }
-  const hold = async () => {
-    const entered = deferred<void>(),
-      done = deferred<Result>()
-    promptHandler = async () => {
-      promptHandler = undefined
-      entered.resolve()
-      return done.promise
-    }
-    const running = prompt()
-    await entered.promise
-    return { running, done, watcher: session.state.activeTurn!.watcher! }
-  }
-  const holdLive = async (
-    mode: 'hold:cancel' | 'hold:cancel-throw' | 'hold:never' = 'hold:cancel',
-  ) => {
-    const target =
-      events.filter((event) => event.type === 'session.commands').length + 1
-    const running = prompt(mode)
-    await wait(
-      () =>
-        events.filter((event) => event.type === 'session.commands').length >=
-        target,
-    )
-    return { running, watcher: session.state.activeTurn!.watcher! }
-  }
-  return {
-    home,
-    acpLog,
-    manager,
-    session,
-    events,
-    path,
-    write,
-    append,
-    prompt,
-    nativePrompt: (params: Parameters<RpcPrompt>[0]) => realPrompt(params),
-    setPromptHandler: (handler: PromptHandler | undefined) => {
-      promptHandler = handler
-    },
-    latest,
-    turns,
-    compactions,
-    assistantMessages,
-    toolCalls,
-    permissions,
-    wait,
-    read,
-    hold,
-    holdLive,
-  }
-}
-
-test(
-  'held silent foreground observes each reliable snapshot and checkpoint without settling or billing',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t)
-    h.session.publishUsage({ inputTokens: 1000, outputTokens: 100 })
-    const held = await h.hold()
-    await h.read()
-    assert.deepEqual(
-      h.turns(),
-      [],
-      'missing transcript cannot complete an active RPC',
-    )
-    await h.write([user(1), model(2, 100), checkpoint(3)])
-    await h.read()
-    assert.equal(h.latest().contextWindowUsedTokens, 101)
-    assert.equal(h.latest().inputTokens, 1000)
-    assert.equal(h.latest().outputTokens, 100)
-    assert.equal(h.compactions().length, 1)
-    assert.equal(
-      h.events.some(
-        (event) =>
-          event.type === 'timeline.item' &&
-          event.item.type === 'assistant_message',
-      ),
-      false,
-    )
-    await h.write([user(1), model(2, 200), checkpoint(3, 'different summary')])
-    await h.read()
-    assert.equal(h.latest().contextWindowUsedTokens, 201)
-    const count = h.events.filter(
-      (event) => event.type === 'session.usage',
-    ).length
-    await h.read()
-    assert.equal(
-      h.events.filter((event) => event.type === 'session.usage').length,
-      count,
-    )
-    assert.equal(h.compactions().length, 1)
-    assert.deepEqual(h.turns(), [])
-    held.done.resolve({
-      stopReason: 'end_turn',
-      usage: { inputTokens: 5000, outputTokens: 50, totalTokens: 5050 },
-    })
-    await held.running
-    assert.deepEqual(h.turns(), ['completed'])
-    assert.equal(h.latest().inputTokens, 5000)
-    assert.equal(h.compactions().length, 1)
-    assert.equal(h.session.state.activeTurn, null)
-  },
-)
-
-test(
-  'initial raw handoff waits for ACP tool identity and has no early question-settled effects',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t),
-      held = await h.hold()
-    const args = {
-      questions: [{ question: 'same question', options: ['A', 'B'] }],
-    }
-    const questions = normalizeAskQuestionInput(args)
-    const activeTurn = h.session.state.activeTurn
-    assert.ok(activeTurn)
-    activeTurn.elicitations.push({
-      questions,
-      answerText: 'A',
-      wokeUp: false,
-      declined: false,
-    })
-    await h.write([
-      user(1),
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [
-          { name: 'run_command', args: { CommandLine: 'echo ok' } },
-          { name: 'ask_question', args },
-        ],
-      },
-      { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'ok' },
-      { step_index: 4, type: 'GENERIC', status: 'DONE', content: 'A' },
-      model(5, 20, ''),
-    ])
-    await h.read()
-    assert.equal(activeTurn.elicitations.length, 1)
-    assert.equal(
-      h.events.some(
-        (event) =>
-          event.type === 'timeline.item' && event.item.type === 'tool_call',
-      ),
-      false,
-    )
-    activeTurn.toolCallIds.add('native-command')
-    activeTurn.toolCallIds.add('native-question')
-    h.session.timeline.update({
-      sessionUpdate: 'tool_call',
-      toolCallId: 'native-command',
-      title: 'tool',
-      status: 'in_progress',
-    })
-    h.session.timeline.update({
-      sessionUpdate: 'tool_call',
-      toolCallId: 'native-question',
-      title: 'tool',
-      status: 'in_progress',
-    })
-    held.done.resolve({ stopReason: 'end_turn' })
-    await held.running
-    const tools = h.toolCalls()
-    assert.deepEqual(
-      new Set(tools.map((item) => item.callId)),
-      new Set(['native-command', 'native-question']),
-    )
-    assert.equal(
-      tools.some((item) => item.callId.startsWith('tool-')),
-      false,
-    )
-    assert.equal(activeTurn.elicitations.length, 0)
-    assert.equal(h.session.state.activeTurn, null)
-    assert.equal(
-      h.events.some((event) => event.type === 'session.permission'),
-      false,
-    )
-  },
-)
-
-async function runFinalPrefixPassTest(
-  t: TestContext,
-  mode: 'hold:cancel' | 'hold:cancel-throw',
-) {
-  const local = deferred<void>()
-  const cancelEntered = deferred<void>()
-  const h = await harness(t, {
-      backgroundProbeTimeoutMs: 2000,
-      hasActiveBackgroundWork: async () => {
-        cancelEntered.resolve()
-        await local.promise
-        return false
-      },
-    }),
-    held = await h.holdLive(mode)
-  h.session.publishUsage({ inputTokens: 1000, outputTokens: 100 })
-  const interrupting = h.manager.handle({
-    type: 'session.interrupt',
-    requestId: 'interrupt',
-    sessionId: 's',
-  })
-  await cancelEntered.promise
-  await h.write([user(1), model(2, 70207), checkpoint(3)], '{"step_index":4')
-  assert.deepEqual(h.turns(), [])
-  local.resolve()
-  await Promise.all([held.running, interrupting])
-  assert.equal(h.latest().contextWindowUsedTokens, 70208)
-  assert.equal(h.latest().inputTokens, 1000)
-  assert.equal(h.compactions().length, 1)
-  assert.equal(h.session.state.lastKnownStepIndex, 3)
-  assert.deepEqual(h.turns(), ['canceled'])
-  assert.equal(h.session.state.activeTurn, null)
-}
-
-test(
-  'cancel final pass waits for observable local work and preserves complete prefix before a partial tail',
-  { timeout: 5000 },
-  async (t) => {
-    await runFinalPrefixPassTest(t, 'hold:cancel')
-  },
-)
-
-test(
-  'throw final pass waits for observable local work and preserves complete prefix before a partial tail',
-  { timeout: 5000 },
-  async (t) => {
-    await runFinalPrefixPassTest(t, 'hold:cancel-throw')
-  },
-)
-
-test(
-  'close claims one terminal and unblocks a held RPC without waiting for it before transport close',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t),
-      held = await h.hold()
-    await h.write([user(1), model(2, 100)])
-    const watcher = held.watcher
-    const read = watcher.poll()
-    await h.manager.close()
-    await read
-    await held.running
-    const count = h.events.length
-    held.done.resolve({ stopReason: 'end_turn' })
-    await watcher.poll()
-    assert.equal(h.events.length, count)
-    assert.deepEqual(h.turns(), ['canceled'])
-    assert.equal(h.session.state.activeTurn, null)
-  },
-)
-
-test('rewrite reconciliation permits a lower eligible snapshot without flashing partial old context', () => {
-  const observed: number[] = []
-  const usage = new ModelUsageObserver(9, (step) => {
-    observed.push(step.inputTokens + step.outputTokens)
-  })
-  usage.observe({
-    rows: [model(100, 100)],
-    reset: true,
-    snapshotStepIndices: new Set([9, 100]),
-  })
-  usage.observe({ rows: [], reset: true })
-  usage.observe({ rows: [model(12, 12)], reset: false })
-  assert.deepEqual(observed, [101])
-  usage.observe({
-    rows: [],
-    reset: false,
-    snapshotStepIndices: new Set([9, 12]),
-  })
-  assert.deepEqual(observed, [101, 13])
-  usage.observe({
-    rows: [{ ...model(12, 12), output_tokens: 2 }],
-    reset: false,
-  })
-  assert.deepEqual(observed, [101, 13, 14])
+const cp = (s: number, content = 'summary'): Row =>
+  cpS(s, { content, input_tokens: 999999 })
+const sysM = (s: number, b: string): Row => ({
+  step_index: s,
+  type: 'SYSTEM_MESSAGE',
+  content: `<SYSTEM_MESSAGE>\n${b}\n</SYSTEM_MESSAGE>`,
 })
-
-test('parallel identical tools retain their slot identities without emitting a fallback', () => {
-  const p = new BrainTranscriptProjector('s')
-  const ids = ['first-native', 'second-native']
-  p.bindToolCallIds(ids, new Set(ids))
-  const row = {
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    status: 'DONE',
-    content: 'text',
-    tool_calls: [
-      { name: 'run_command', args: { CommandLine: 'same' } },
-      { name: 'run_command', args: { CommandLine: 'same' } },
-    ],
-  }
-  const started = p.project(row)
-  const first = p.project({
-    step_index: 2,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'first',
-  })
-  const second = p.project({
-    step_index: 3,
-    type: 'GENERIC',
-    status: 'DONE',
-    content: 'second',
-  })
-  const all = [...started, ...first, ...second]
-  const tools = all.filter((item) => item.type === 'tool_call')
-  assert.deepEqual(
-    tools.map(({ callId, status }) => [callId, status]),
-    [
-      ['first-native', 'running'],
-      ['second-native', 'running'],
-      ['first-native', 'completed'],
-      ['second-native', 'completed'],
-    ],
-  )
-  assert.equal(
-    tools.some((item) => item.callId.includes('tool-')),
-    false,
-  )
-  assert.deepEqual(
-    tools.map((item) => p.isVerifiedItem(item)),
-    [true, true, true, true],
-  )
-})
-
-test(
-  'native foreground priority ends at wakeup, retains same-model capacity and never bills rewritten snapshots twice',
-  { timeout: 5000 },
-  async (t) => {
-    const settleRead1Done = deferred<void>()
-    const wakeAppended = deferred<void>()
-    const wakeReadDone = deferred<void>()
-    const rewriteWritten = deferred<void>()
-    const rewriteReadDone = deferred<void>()
-    const finalAppended = deferred<void>()
-    const settleReader = new GatedTranscriptReader([
-      () => {},
-      async () => {
-        settleRead1Done.resolve()
-        await wakeAppended.promise
-      },
-      async () => {
-        wakeReadDone.resolve()
-        await rewriteWritten.promise
-      },
-      async () => {
-        rewriteReadDone.resolve()
-        await finalAppended.promise
-      },
-    ])
-    const h = await harness(t, {
-      observationPollIntervalMs: 1,
-      createTranscriptReader: sequenceDouble([
-        () => new TranscriptReader(),
-        () => new TranscriptReader(),
-        () => new TranscriptReader(),
-        () => settleReader,
-      ]),
-    })
-    await h.prompt('usage-native')
-    const held = await h.hold()
-    // The mock native runtime emits a real ACP usage_update into the held logical foreground turn.
-    await h.nativePrompt({
-      sessionId: h.session.state.nativeId,
-      prompt: [{ type: 'text', text: 'usage-native' }],
-    })
-    await h.session.drain()
-    assert.equal(h.latest().contextWindowUsedTokens, 1234)
-    const rows = [
-      user(20),
-      model(21, 15000, 'initial'),
-      {
-        step_index: 22,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        tool_calls: [{ id: 'bg', name: 'run_command', args: {} }],
-      },
-      {
-        step_index: 23,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: 'Tool is running as a background task with task id: tracked',
-      },
-      model(24, 15000, 'waiting'),
-    ]
-    await h.write(rows)
-    await h.read()
-    assert.equal(
-      h.latest().contextWindowUsedTokens,
-      1234,
-      'same foreground native snapshot remains authoritative',
-    )
-    held.done.resolve({ stopReason: 'end_turn' })
-    await settleRead1Done.promise
-    const wake = [
-      {
-        step_index: 25,
-        type: 'SYSTEM_MESSAGE',
-        content:
-          '<SYSTEM_MESSAGE>\n[Message] sender=tracked priority=MESSAGE_PRIORITY_HIGH content=Task id "tracked" finished with result:\nok\n</SYSTEM_MESSAGE>',
-      },
-      model(26, 90000, 'wakeup'),
-      {
-        step_index: 27,
-        type: 'PLANNER_RESPONSE',
-        status: 'RUNNING',
-        thinking: 'more work',
-      },
-    ]
-    await h.append(wake)
-    wakeAppended.resolve()
-    await wakeReadDone.promise
-    assert.equal(h.latest().contextWindowUsedTokens, 90001)
-    assert.equal(h.latest().contextWindowMaxTokens, 128000)
-    await h.write([...rows, ...wake])
-    rewriteWritten.resolve()
-    await rewriteReadDone.promise
-    await h.append([model(28, 40000, 'compacted response')])
-    finalAppended.resolve()
-    await held.running
-    assert.equal(h.latest().contextWindowUsedTokens, 40001)
-    assert.equal(h.latest().contextWindowMaxTokens, 128000)
-    assert.equal(
-      h.latest().inputTokens,
-      130000,
-      'step26 is counted once across replay',
-    )
-  },
-)
-
-// Issue #52: the same wakeup can arrive on stdio and in the transcript.
-test(
-  'live wakeup aligns tools past an invalid slot and keeps a native denial canceled',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t, { logAcp: true })
-    const running = h.prompt('recorded-wakeup-denied-tool')
-    await h.wait(() => h.permissions().length > 0)
-    const [request] = h.permissions()
-    assert.equal(request.request.kind, 'tool')
-    assert.deepEqual(h.turns(), [])
-    await h.manager.handle({
-      type: 'session.permission',
-      sessionId: 's',
-      permissionId: request.request.id,
-      response: { behavior: 'deny', selectedActionId: 'reject' },
-    })
-    await running
-    assert.deepEqual(h.turns(), ['completed'])
-    const replies = h.assistantMessages()
-    assert.equal(new Set(replies.map((item) => item.id)).size, 2)
-    assert.equal(replies.at(-1)?.text, '\n\nWakeup finished.')
-    const tools = h.toolCalls()
-    assert.deepEqual(
-      [...new Set(tools.map((item) => item.callId))],
-      ['call_1', 'call_2', 'call_3'],
-    )
-    assert.equal(
-      tools.findLast((item) => item.callId === 'call_2')?.status,
-      'canceled',
-    )
-    assert.equal(
-      tools.some(
-        (item) => item.callId === 'call_2' && item.status === 'failed',
-      ),
-      false,
-    )
-    const beta = tools.findLast((item) => item.callId === 'call_3')
-    assert.equal(beta?.status, 'completed')
-    assert.match(JSON.stringify(beta?.detail), /beta/)
-    assert.equal(h.latest().inputTokens, 29488)
-    assert.equal(h.latest().contextWindowUsedTokens, 41)
-    assert.deepEqual(await promptRequests(h.acpLog), [
-      'prompt:recorded-wakeup-denied-tool',
-    ])
-  },
-)
-
-const promptRequests = async (log: string) =>
-  (await readFile(log, 'utf8'))
-    .split('\n')
-    .filter((line) => line.startsWith('prompt:'))
-
-async function recordedQuestion(
-  t: TestContext,
-  options?: Parameters<typeof harness>[1],
-  text = 'recorded-wakeup',
-) {
-  const h = await harness(t, { ...options, logAcp: true })
-  const running = h.prompt(text)
-  await h.wait(() => h.permissions().length === 1)
-  const [question] = h.permissions()
-  assert.equal(question.request.kind, 'question')
-  return { h, running, question }
+const bgRun = (s: number, id = 'tracked') =>
+  gen(s, `Tool is running as a background task with task id: ${id}`, 'RUNNING')
+const bgFin = (s: number, id = 'tracked', out = 'ok') =>
+  sys(s, id, `Task id "${id}" finished with result:\n${out}`)
+const emitT = (rt: AcpRt, toolCallId: string, title: string, ex: Rec = {}) =>
+  rt.emitUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId,
+    title,
+    status: 'in_progress',
+    ...ex,
+  } as Upd)
+const uUp = (h: H, used: number, size: number) =>
+  h.acp.current.emitUpdate({ sessionUpdate: 'usage_update', used, size })
+const lastT = (h: H, id: string) => h.tools().findLast((x) => x.callId === id)
+const tIds = (h: H) => [...new Set(h.tools().map((x) => x.callId))]
+const uUsed = (h: H, sid?: string) => h.latestUsage(sid).contextWindowUsedTokens
+const uMax = (h: H) => h.latestUsage().contextWindowMaxTokens
+const uIn = (h: H) => h.latestUsage().inputTokens
+const uCnt = (h: H) => h.eventsOf('session.usage').length
+const uAll = (h: H) => {
+  const u = h.latestUsage()
+  return [
+    u.contextWindowUsedTokens,
+    u.inputTokens,
+    u.cachedInputTokens,
+    u.outputTokens,
+  ]
 }
-
-const answerRecordedQuestion = (
-  h: Awaited<ReturnType<typeof harness>>,
-  permissionId: string,
+const failMsg = (h: H) => {
+  const ft = h.eventsOf('session.turn').at(-1)
+  assert.ok(ft?.state === 'failed')
+  return ft.error?.message ?? ''
+}
+const waitPerm = async (h: H) => {
+  const pm = await h.waitForEvent((e) => e.type === 'session.permission')
+  assert.ok(pm.type === 'session.permission')
+  return pm.request
+}
+const waitPermKind = async (h: H, kind: 'tool' | 'question') => {
+  const req = await waitPerm(h)
+  eq(req.kind, kind)
+  return req.id
+}
+const pCnt = (h: H) => h.acp.calls.filter((c) => c.method === 'prompt').length
+const ansQ = (h: H, id: string) =>
+  h.respondPermission(id, {
+    behavior: 'allow',
+    updatedInput: { answers: { 'Question 1': 'one' } },
+  })
+const denyP = (h: H, id: string) =>
+  h.respondPermission(id, { behavior: 'deny' })
+const bill = (i: number, o: number, cr?: number) => ({
+  inputTokens: i,
+  outputTokens: o,
+  ...(cr !== undefined ? { cachedReadTokens: cr } : {}),
+  totalTokens: i + o + (cr ?? 0),
+})
+const mDet = (h: H, id: string, re: RegExp) =>
+  assert.match(JSON.stringify(lastT(h, id)?.detail), re)
+const obs = (
+  u: ModelUsageObserver,
+  rows: Row[],
+  reset: boolean,
+  snap?: number[],
 ) =>
-  h.manager.handle({
-    type: 'session.permission',
-    sessionId: 's',
-    permissionId,
-    response: {
-      behavior: 'allow',
-      updatedInput: { answers: { 'Question 1': 'one' } },
-    },
+  u.observe({
+    rows,
+    reset,
+    ...(snap ? { snapshotStepIndices: new Set(snap) } : {}),
   })
+const canPrompt = async (h: LiveH) => {
+  h.acp.handlers.prompt = async () => CAN
+  await h.prompt('c')
+}
+const sendU = async (rt: AcpRt, sid: string, list: readonly unknown[]) => {
+  for (const u of list) await rt.emitUpdate(u as Upd, sid)
+}
+const pR = (s: number, cr: number, i: number, o: number, ex: Rec = {}) =>
+  pln(s, { cacheReadTokens: cr, inputTokens: i, outputTokens: o, ...ex })
+const tc1 = (id: string, name: string, args: unknown, content?: string) => ({
+  ...(content ? { content } : {}),
+  toolCalls: [{ id, name, args }],
+})
 
-test(
-  'recorded agy wakeup streams once and bills only the turn that produced it',
-  { timeout: 5000 },
-  async (t) => {
-    const { h, running, question } = await recordedQuestion(t)
-    assert.deepEqual(h.turns(), [])
-    await answerRecordedQuestion(h, question.request.id)
-    await running
-    assert.deepEqual(h.turns(), ['completed'])
-    const items = h.events
-      .filter((event) => event.type === 'timeline.item')
-      .map((event) => event.item)
-    const replies = items.filter((item) => item.type === 'assistant_message')
-    assert.deepEqual(
-      replies.map((item) => item.text),
-      ['started', '\n\nfinal: one'],
-    )
-    assert.equal(new Set(replies.map((item) => item.id)).size, 2)
-    assert.deepEqual(
-      [...new Set(h.toolCalls().map((item) => item.callId))],
-      ['call_1', 'call_2', 'call_3', 'call_4'],
-    )
-    assert.match(
-      JSON.stringify(
-        h.toolCalls().findLast((item) => item.callId === 'call_2')?.detail,
-      ),
-      /alpha/,
-    )
-    assert.match(
-      JSON.stringify(
-        h.toolCalls().findLast((item) => item.callId === 'call_3')?.detail,
-      ),
-      /beta/,
-    )
-    assert.equal(h.latest().inputTokens, 34262)
-    await h.prompt('recorded-next')
-    assert.deepEqual(h.turns(), ['completed', 'completed'])
-    assert.equal(h.latest().inputTokens, 2156)
-    assert.deepEqual(await promptRequests(h.acpLog), [
-      'prompt:recorded-wakeup',
-      'prompt:recorded-next',
-    ])
-  },
-)
-
-test(
-  'recorded result-less ACP completions retain read results Brain recovered first',
-  { timeout: 5000 },
-  async (t) => {
-    const settleAttached = deferred<void>()
-    const rowsWritten = deferred<void>()
-    const answerReady = deferred<void>()
-    const settleReader = new GatedTranscriptReader([
-      () => {},
-      async () => {
-        settleAttached.resolve()
-        await rowsWritten.promise
-      },
-      async () => {
-        await answerReady.promise
-      },
-    ])
-    const h = await harness(t, {
-      observationPollIntervalMs: 1,
-      logAcp: true,
-      createTranscriptReader: sequenceDouble([
-        () => new TranscriptReader(),
-        () => settleReader,
-      ]),
-    })
-    const running = h.prompt('recorded-wakeup-delayed-reads')
-    await settleAttached.promise
-    await h.session.transport.rpc.setSessionConfigOption({
-      sessionId: h.session.state.nativeId,
-      configId: 'fixture-start-wakeup',
-      value: 'start',
-    })
-    const lastRead = (callId: string) =>
-      h.toolCalls().findLast((item) => item.callId === callId)
-    await h.wait(
-      () =>
-        h.permissions().length === 1 &&
-        lastRead('call_2')?.status === 'running' &&
-        lastRead('call_3')?.status === 'running',
-    )
-    const [question] = h.permissions()
-    assert.equal(question.request.kind, 'question')
-    await h.session.drain()
-    await h.session.transport.rpc.setSessionConfigOption({
-      sessionId: h.session.state.nativeId,
-      configId: 'fixture-write-wakeup-rows',
-      value: 'write',
-    })
-    rowsWritten.resolve()
-    await h.wait(
-      () =>
-        lastRead('call_2')?.status === 'completed' &&
-        lastRead('call_3')?.status === 'completed',
-    )
-    assert.match(JSON.stringify(lastRead('call_2')?.detail), /alpha/)
-    assert.match(JSON.stringify(lastRead('call_3')?.detail), /beta/)
-    const before = h.toolCalls().length
-    await h.session.transport.rpc.setSessionConfigOption({
-      sessionId: h.session.state.nativeId,
-      configId: 'fixture-release-reads',
-      value: 'release',
-    })
-    await h.session.drain()
-    assert.deepEqual(
-      h
-        .toolCalls()
-        .slice(before)
-        .map(({ callId, status }) => [callId, status]),
-      [
-        ['call_2', 'completed'],
-        ['call_3', 'completed'],
-      ],
-    )
-    assert.match(JSON.stringify(lastRead('call_2')?.detail), /alpha/)
-    assert.match(JSON.stringify(lastRead('call_3')?.detail), /beta/)
-    await answerRecordedQuestion(h, question.request.id)
-    await h.wait(() =>
-      h.events.some(
-        (e) =>
-          e.type === 'timeline.item' &&
-          e.item.type === 'assistant_message' &&
-          e.item.text === '\n\nfinal: one',
-      ),
-    )
-    answerReady.resolve()
-    await running
-    assert.deepEqual(h.turns(), ['completed'])
-  },
-)
-
-async function recordedQuestionWithReaderFault(t: TestContext) {
-  const readyForFault = deferred<void>()
-  const faultConfigured = deferred<void>()
-  const faultTriggered = deferred<void>()
-  const afterFault = deferred<void>()
-  const reader = new SwappableTranscriptReader(
-    [
-      () => {},
-      async () => {
-        readyForFault.resolve()
-        await faultConfigured.promise
-      },
-      async () => {
-        await afterFault.promise
-      },
-    ],
-    [
-      () => {},
-      () => {
-        faultTriggered.resolve()
-      },
-    ],
-  )
-  const setup = await recordedQuestion(t, {
-    createTranscriptReader: sequenceDouble([
-      () => new TranscriptReader(),
-      () => reader,
-    ]),
-    observationPollIntervalMs: 1,
-  })
-  await readyForFault.promise
-  const error = Object.assign(
-    new Error('recorded question reader unavailable'),
-    { code: 'EBUSY' },
-  )
-  return {
-    ...setup,
-    reader,
-    error,
-    triggerFault: async () => {
-      faultConfigured.resolve()
-      await faultTriggered.promise
-    },
-    releaseNextPoll: () => afterFault.resolve(),
+class TestReader extends TranscriptReader {
+  private idx = 0
+  private waiters: Array<() => void> = []
+  private nextFault?: Error
+  alwaysFault?: Error
+  onReset?: (rows: Rec[]) => void
+  before: readonly Hook[]
+  after: readonly (() => void)[]
+  constructor(b: readonly Hook[] = [], a: readonly (() => void)[] = []) {
+    super()
+    this.before = b
+    this.after = a
+  }
+  injectOnce = (err: Error) => void (this.nextFault = err)
+  waitRead = () => new Promise<void>((r) => this.waiters.push(r))
+  sync = async () => (await this.waitRead(), await this.waitRead())
+  arm(b: readonly Hook[], a: readonly (() => void)[] = []) {
+    this.idx = 0
+    this.before = b
+    this.after = a
+  }
+  override async read(root: string, nativeId: string) {
+    const i = this.idx++
+    await this.before[i]?.()
+    try {
+      const err = this.nextFault ?? this.alwaysFault
+      this.nextFault = undefined
+      if (err) throw err
+      const res = await super.read(root, nativeId)
+      if (res.reset) this.onReset?.(res.rows)
+      return res
+    } finally {
+      this.after[i]?.()
+      this.waiters.splice(0).forEach((w) => w())
+    }
   }
 }
 
-async function assertFaultedQuestionTerminated(
-  h: Awaited<ReturnType<typeof harness>>,
-  running: Promise<void>,
-  status: 'failed' | 'canceled',
-) {
-  await running
-  assert.deepEqual(h.turns(), [status])
-  assert.deepEqual(await promptRequests(h.acpLog), ['prompt:recorded-wakeup'])
-  assert.equal(h.session.state.activeTurn, null)
+async function setup(t: TCtx, o: SetupO = {}) {
+  const r = o.r ?? new TestReader()
+  let n = 0
+  const h = await mkH(t, {
+    prefix: 'agy-live-',
+    capabilities: ['prompt.message', 'permission'],
+    acp: o.acp,
+    managerOptions: {
+      observationPollIntervalMs: o.pollMs ?? 5,
+      backgroundProbeTimeoutMs: o.bgMs,
+      hasActiveBackgroundWork: o.hasBg,
+      createTranscriptReader: () =>
+        n++ === (o.rAt ?? 0) ? r : new TranscriptReader(),
+    },
+  })
+  const { nativeId } = await h.open()
+  const path = join(
+    h.brainRoot,
+    nativeId,
+    '.system_generated/logs/transcript_full.jsonl',
+  )
+  const write = (rows: readonly Row[], partial?: string) =>
+    wr(h.brainRoot, nativeId, rows, { partial })
+  const append = (rows: readonly Row[]) => app(h.brainRoot, nativeId, rows)
+  const ws = async (rows: readonly Row[], partial?: string) => (
+    await write(rows, partial),
+    await r.sync()
+  )
+  const as = async (rows: readonly Row[]) => (
+    await append(rows),
+    await r.sync()
+  )
+  const hold = async (onCancel?: () => Promise<PRes> | PRes) => {
+    const [ent, done] = [deferred<void>(), deferred<PRes>()]
+    h.acp.handlers.prompt = async () => (ent.resolve(), done.promise)
+    if (onCancel)
+      h.acp.handlers.cancel = () =>
+        void Promise.resolve(onCancel()).then(done.resolve, done.reject)
+    const running = h.prompt('work')
+    await ent.promise
+    return { running, done }
+  }
+  const seedBill = async (i: number, oTok: number) => {
+    h.acp.handlers.prompt = async () => ({ ...END, usage: bill(i, oTok) })
+    await h.prompt('seed')
+  }
+  return { ...h, r, nativeId, path, write, append, ws, as, hold, seedBill }
 }
 
-test(
-  'a transient reader fault recovers while native elicitation is pending',
-  { timeout: 5000 },
-  async (t) => {
-    const {
-      h,
-      reader,
-      error,
-      question,
-      running,
-      triggerFault,
-      releaseNextPoll,
-    } = await recordedQuestionWithReaderFault(t)
-    reader.injectOnce(error)
-    await triggerFault()
-    assert.deepEqual(h.turns(), [])
-    releaseNextPoll()
-    await answerRecordedQuestion(h, question.request.id)
-    await running
-    assert.deepEqual(h.turns(), ['completed'])
-    assert.deepEqual(await promptRequests(h.acpLog), ['prompt:recorded-wakeup'])
-  },
-)
-
-test(
-  'an unresolved reader fault fails after native elicitation is answered',
-  { timeout: 5000 },
-  async (t) => {
-    const {
-      h,
-      reader,
-      error,
-      question,
-      running,
-      triggerFault,
-      releaseNextPoll,
-    } = await recordedQuestionWithReaderFault(t)
-    reader.impl = async () => {
-      throw error
-    }
-    await triggerFault()
-    assert.deepEqual(h.turns(), [])
-    await answerRecordedQuestion(h, question.request.id)
-    releaseNextPoll()
-    await assertFaultedQuestionTerminated(h, running, 'failed')
-    const terminal = h.events.findLast(
-      (e) => e.type === 'session.turn' && e.state === 'failed',
-    )
-    assert.ok(terminal?.type === 'session.turn' && terminal.state === 'failed')
-    assert.match(
-      terminal.error?.message ?? '',
-      /recorded question reader unavailable/,
-    )
-  },
-)
-
-test(
-  'declining native elicitation cancels despite an unresolved reader fault',
-  { timeout: 5000 },
-  async (t) => {
-    const {
-      h,
-      reader,
-      error,
-      question,
-      running,
-      triggerFault,
-      releaseNextPoll,
-    } = await recordedQuestionWithReaderFault(t)
-    reader.impl = async () => {
-      throw error
-    }
-    await triggerFault()
-    assert.deepEqual(h.turns(), [])
-    await h.manager.handle({
-      type: 'session.permission',
-      sessionId: 's',
-      permissionId: question.request.id,
-      response: { behavior: 'deny' },
-    })
-    releaseNextPoll()
-    await assertFaultedQuestionTerminated(h, running, 'canceled')
-  },
-)
-
-test(
-  'interrupt cancels native elicitation despite an unresolved reader fault',
-  { timeout: 5000 },
-  async (t) => {
-    const { h, reader, error, running, triggerFault, releaseNextPoll } =
-      await recordedQuestionWithReaderFault(t)
-    reader.impl = async () => {
-      throw error
-    }
-    await triggerFault()
-    assert.deepEqual(h.turns(), [])
-    await h.manager.handle({
-      type: 'session.interrupt',
-      sessionId: 's',
-      requestId: 'interrupt',
-    })
-    releaseNextPoll()
-    await assertFaultedQuestionTerminated(h, running, 'canceled')
-  },
-)
-
-test(
-  'close cancels native elicitation despite an unresolved reader fault',
-  { timeout: 5000 },
-  async (t) => {
-    const { h, reader, error, running, triggerFault, releaseNextPoll } =
-      await recordedQuestionWithReaderFault(t)
-    reader.impl = async () => {
-      throw error
-    }
-    await triggerFault()
-    assert.deepEqual(h.turns(), [])
-    await h.manager.close()
-    releaseNextPoll()
-    await assertFaultedQuestionTerminated(h, running, 'canceled')
-  },
-)
-
-test(
-  'declining the recorded wakeup question cancels without relaunching or sending another prompt',
-  { timeout: 5000 },
-  async (t) => {
-    const { h, running, question } = await recordedQuestion(t)
-    const transport = h.session.transport
-    await h.manager.handle({
-      type: 'session.permission',
-      sessionId: 's',
-      permissionId: question.request.id,
-      response: { behavior: 'deny' },
-    })
-    await running
-    assert.deepEqual(h.turns(), ['canceled'])
-    assert.equal(h.session.transport, transport)
-    assert.deepEqual(await promptRequests(h.acpLog), ['prompt:recorded-wakeup'])
-    assert.equal(
-      h.toolCalls().findLast((item) => item.callId === 'call_4')?.status,
-      'canceled',
-    )
-  },
-)
-
-test(
-  'interrupting the recorded wakeup question cancels without relaunching',
-  { timeout: 5000 },
-  async (t) => {
-    const { h, running } = await recordedQuestion(t)
-    const transport = h.session.transport
-    await h.manager.handle({
-      type: 'session.interrupt',
-      sessionId: 's',
-      requestId: 'interrupt',
-    })
-    await running
-    assert.deepEqual(h.turns(), ['canceled'])
-    assert.equal(h.session.transport, transport)
-    assert.deepEqual(await promptRequests(h.acpLog), ['prompt:recorded-wakeup'])
-  },
-)
-
-test(
-  'a repeated native wakeup question gets its own card and close unblocks it',
-  { timeout: 5000 },
-  async (t) => {
-    const { h, running, question } = await recordedQuestion(
-      t,
-      undefined,
-      'recorded-wakeup-repeat',
-    )
-    await answerRecordedQuestion(h, question.request.id)
-    await h.wait(() => h.permissions().length === 2)
-    const second = h.permissions()[1]
-    assert.notEqual(second.request.id, question.request.id)
-    await h.manager.close()
-    await running
-    assert.deepEqual(h.turns(), ['canceled'])
-    assert.deepEqual(await promptRequests(h.acpLog), [
-      'prompt:recorded-wakeup-repeat',
-    ])
-  },
-)
-
-test(
-  'late disk writes beyond cancel observation remain unclaimed, cannot bill a new turn and can restore later',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t),
-      held = await h.holdLive('hold:cancel')
-    await h.write([user(1), model(2, 10)])
-    await h.read()
-    await h.manager.handle({
-      type: 'session.interrupt',
-      requestId: 'interrupt',
-      sessionId: 's',
-    })
-    await held.running
-    const count = h.events.length
-    await h.append([model(3, 100), checkpoint(4)])
-    await held.watcher.poll()
-    assert.equal(
-      h.events.length,
-      count,
-      'no post-terminal polling or invented flush guarantee',
-    )
-    const usageCount = h.events.filter(
-      (event) => event.type === 'session.usage',
-    ).length
-    await h.prompt('cancel-only')
-    assert.equal(
-      h.events.filter((event) => event.type === 'session.usage').length,
-      usageCount,
-    )
-    const nativeId = h.session.state.nativeId
-    await h.manager.handle({
-      type: 'session.close',
-      sessionId: 's',
-      requestId: 'close',
-    })
-    await h.manager.handle({
-      type: 'session.open',
-      sessionId: 'restored',
-      requestId: 'restore',
-      history: 'skip',
-      config: {
-        cwd: h.home,
-        env: {},
-        mcpServers: {},
-        settings: {},
-        persist: true,
-      },
-      persistence: { version: 1, data: { sessionId: nativeId } },
-    })
-    assert.equal(h.latest().contextWindowUsedTokens, 101)
-    assert.equal(
-      h.compactions().length,
-      0,
-      'skip history cannot invent a late live checkpoint',
-    )
-  },
-)
-
-test(
-  'child late usage and checkpoint stay child-owned and do not restart a completed child or change parent context',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t),
-      held = await h.hold()
-    await h.write([user(1), model(2, 10)])
-    await h.read()
-    const child = '22222222-2222-4222-8222-222222222222',
-      dir = join(h.session.brainRoot, child, '.system_generated/logs')
-    await mkdir(dir, { recursive: true })
-    const path = join(dir, 'transcript_full.jsonl'),
-      events: ProviderEvent[] = []
-    await writeFile(path, encode([model(1, 100, 'child complete')]))
-    const watcher = watchBrain(
-      h.session.brainRoot,
-      child,
-      'child',
-      (event) => events.push(event),
-      60_000,
-    )
-    try {
-      await watcher.ready
-      assert.equal(watcher.isRunning(), false)
-      await writeFile(
-        path,
-        encode([model(1, 200, 'child complete'), checkpoint(2)]) +
-          '{"step_index":3',
-      )
-      await watcher.cancel()
-      const usage = events.findLast((event) => event.type === 'session.usage')
-      assert.ok(usage?.type === 'session.usage')
-      assert.deepEqual(usage.usage, { contextWindowUsedTokens: 201 })
-      assert.equal(usage.sessionId, 'child')
-      assert.deepEqual(
-        events
-          .filter((event) => event.type === 'session.turn')
-          .map((event) => event.state),
-        ['started', 'completed'],
-      )
-      assert.ok(
-        events.some(
-          (event) =>
-            event.type === 'timeline.item' &&
-            event.item.type === 'compaction' &&
-            event.sessionId === 'child',
-        ),
-      )
-      assert.equal(h.latest().contextWindowUsedTokens, 11)
-      assert.equal(h.compactions().length, 0)
-    } finally {
-      watcher()
-      held.done.resolve({ stopReason: 'end_turn' })
-      await held.running
-    }
-  },
-)
-
-test(
-  'confirmed lower-step rewrite updates live context and the next turn boundary after complete-prefix delivery',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t),
-      held = await h.hold()
-    await h.write([user(1), model(100, 100)])
-    await h.read()
-    assert.equal(h.latest().contextWindowUsedTokens, 101)
-    await h.write([])
-    await h.read()
-    await h.write([user(1), model(12, 12)], '{"step_index":13')
-    await h.read()
-    assert.equal(h.latest().contextWindowUsedTokens, 101)
-    await appendFile(h.path, ',"type":"CHECKPOINT","status":"DONE"}\n')
-    await h.read()
-    assert.equal(h.latest().contextWindowUsedTokens, 13)
-    assert.equal(h.session.state.lastKnownStepIndex, 13)
-    held.done.resolve({ stopReason: 'end_turn' })
-    await held.running
-    h.setPromptHandler(async () => {
-      await h.write([user(14), model(15, 23)])
-      return { stopReason: 'end_turn' as const }
-    })
-    await h.prompt()
-    assert.equal(h.latest().contextWindowUsedTokens, 24)
-    assert.deepEqual(h.turns(), ['completed', 'completed'])
-  },
-)
-
-test(
-  'foreground transcript watcher observes only current-turn usage past a large prior history',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t)
-    const rows = Array.from({ length: 2000 }, (_, index) =>
-      model(index, index + 1, 'old history'),
-    )
-    await h.write([...rows, user(2000), model(2001, 5)])
-    const readings: number[] = []
-    const watcher = watchForegroundTranscript({
-      root: h.session.brainRoot,
-      nativeId: h.session.state.nativeId,
-      sessionId: 's',
-      minStepIndex: 1999,
-      pollIntervalMs: 60_000,
-      isCurrent: () => true,
-      onUsage: (usage) => {
-        readings.push(usage.inputTokens)
-      },
-      onItem: () => {},
-    })
-    try {
-      await flushObs(watcher)
-      assert.deepEqual(readings, [5])
-    } finally {
-      watcher.stop()
-    }
-  },
-)
-
-test(
-  'same-native runtime replacement invalidates a read already in flight without close/RPC dependency cycles',
-  { timeout: 5000 },
-  async (t) => {
-    const reader = new SwappableTranscriptReader()
-    const h = await harness(t, {
-        createTranscriptReader: sequenceDouble([
-          () => reader,
-          () => new TranscriptReader(),
-          () => new TranscriptReader(),
-        ]),
-        observationPollIntervalMs: 60_000,
-        hasActiveBackgroundWork: async () => true,
-      }),
-      held = await h.holdLive('hold:cancel')
-    await h.read()
-    await h.write([user(1), model(2, 100), checkpoint(3)])
-    const entered = deferred<void>(),
-      release = deferred<void>(),
-      baseRead = reader.impl
-    reader.impl = async (root, id) => {
-      const result = await baseRead(root, id)
-      entered.resolve()
-      await release.promise
-      return result
-    }
-    const pass = held.watcher.poll()
-    await entered.promise
-    const oldTransport = h.session.transport,
-      nativeId = h.session.state.nativeId
-    await h.manager.handle({
-      type: 'session.interrupt',
-      requestId: 'interrupt',
-      sessionId: 's',
-    })
-    assert.equal(h.session.state.nativeId, nativeId)
-    assert.notEqual(h.session.transport, oldTransport)
-    const count = h.events.filter(
-      (event) =>
-        event.type === 'session.usage' ||
-        (event.type === 'timeline.item' && event.item.type === 'compaction'),
-    ).length
-    release.resolve()
-    reader.impl = baseRead
-    await pass
-    assert.equal(
-      h.events.filter(
-        (event) =>
-          event.type === 'session.usage' ||
-          (event.type === 'timeline.item' && event.item.type === 'compaction'),
-      ).length,
-      count,
-    )
-    await held.running
-    assert.deepEqual(h.turns(), ['canceled'])
-    assert.equal(h.session.state.activeTurn, null)
-    await h.prompt('cancel-only')
-    assert.deepEqual(h.turns(), ['canceled', 'canceled'])
-  },
-)
-
-test(
-  'non-cancel RPC failure retains final observed context/checkpoint and one failed terminal',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t),
-      held = await h.hold()
-    await h.write([user(1), model(2, 90), checkpoint(3)], '{"step_index":4')
-    held.done.reject(new Error('specific native failure'))
-    await held.running
-    assert.deepEqual(h.turns(), ['failed'])
-    const failed = h.events.find(
-      (event) => event.type === 'session.turn' && event.state === 'failed',
-    )
-    assert.ok(failed?.type === 'session.turn' && failed.state === 'failed')
-    assert.equal(failed.error?.message, 'specific native failure')
-    assert.equal(h.latest().contextWindowUsedTokens, 91)
-    assert.equal(h.compactions().length, 1)
-  },
-)
-
-async function runNoLfEofSnapshotTest(
-  t: TestContext,
-  initialRows: Row[],
-  mode: 'hold:cancel' | 'hold:cancel-throw',
+async function mkHeld(
+  t: TCtx,
+  o?: SetupO,
+  onCancel?: () => Promise<PRes> | PRes,
 ) {
-  const h = await harness(t),
-    held = await h.holdLive(mode)
-  h.session.publishUsage({ inputTokens: 1000, outputTokens: 100 })
-  await h.write(initialRows)
-  await h.read()
-  assert.equal(h.compactions().length, 1)
+  const h = await setup(t, o)
+  return { h, held: await h.hold(onCancel) }
+}
+
+async function recRun(
+  t: TCtx,
+  after: (root: string, sid: string, rt: AcpRt) => Promise<void>,
+  o: { reader?: TestReader; next?: AcpH['prompt'] } = {},
+) {
+  let root = ''
+  const first: NonNullable<AcpH['prompt']> = async (p, rt) => {
+    await wr(root, p.sessionId, recWake.foreground.rows)
+    await sendU(rt, p.sessionId, recWake.foreground.updates)
+    setImmediate(() => void after(root, p.sessionId, rt))
+    return recWake.foreground.response as PRes
+  }
+  const prompt = o.next ? seqD([first, o.next]) : first
+  const h = await setup(t, { pollMs: 1, r: o.reader, acp: { prompt } })
+  root = h.brainRoot
+  return { h, running: h.prompt('wakeup') }
+}
+
+async function wakeQ(
+  t: TCtx,
+  o: {
+    onAccept?: (root: string, sid: string, rt: AcpRt, q: Rec) => Promise<void>
+    reader?: TestReader
+    next?: AcpH['prompt']
+  } = {},
+) {
+  const onAccept =
+    o.onAccept ??
+    (async (root, sid, rt) => {
+      await app(root, sid, recWake.answer.rows)
+      await sendU(rt, sid, recWake.answer.updates)
+    })
+  const { h, running } = await recRun(
+    t,
+    async (root, sid, rt) => {
+      await app(root, sid, recWake.wakeup.rows)
+      await sendU(rt, sid, recWake.wakeup.updates)
+      const q = { ...recWake.wakeup.question, sessionId: sid }
+      const ans = await rt.requestElicitation(q)
+      if (ans.action !== 'accept') return
+      await onAccept(root, sid, rt, q)
+    },
+    o,
+  )
+  return { h, running, qId: await waitPermKind(h, 'question') }
+}
+
+async function runDenyWake(t: TCtx) {
+  const { h, running } = await recRun(t, async (root, sid, rt) => {
+    const [m, rds, , beta] = recWake.wakeup.rows
+    const bad = { name: 'read_file', args: { Path: '/fixture/invalid' } }
+    await app(root, sid, [m, { ...rds, tool_calls: [bad, ...rds.tool_calls!] }])
+    const pick = (u: RecUpd) =>
+      u.sessionUpdate === 'agent_thought_chunk' ||
+      (u.sessionUpdate === 'tool_call' &&
+        (u.toolCallId === 'call_2' || u.toolCallId === 'call_3'))
+    await sendU(rt, sid, recWake.wakeup.updates.filter(pick).slice(0, 3))
+    const dec = await rt.requestPermission({
+      toolCall: {
+        toolCallId: 'call_2',
+        title: 'Run read_file',
+        rawInput: { Path: '/fixture/a.txt' },
+      },
+      options: [
+        { optionId: 'a', name: 'A', kind: 'allow_once' },
+        { optionId: 'r', name: 'R', kind: 'reject_once' },
+      ],
+    })
+    eq(dec.outcome.outcome, 'selected')
+    await rt.emitUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call_2',
+      status: 'failed',
+    })
+    const ch = (text: string) => ({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text },
+    })
+    await sendU(rt, sid, ['\n', '\nWakeup ', 'finished.'].map(ch))
+    const fin = pln(9, {
+      content: 'Wakeup finished.',
+      inputTokens: 40,
+      outputTokens: 1,
+    })
+    await app(root, sid, [
+      gen(6, undefined, 'INVALID'),
+      gen(7, 'denied', 'ERROR'),
+      { ...beta, step_index: 8 },
+      fin,
+    ])
+  })
+  const id = await waitPermKind(h, 'tool')
+  await h.respondPermission(id, { behavior: 'deny', selectedActionId: 'r' })
+  await running
+  return h
+}
+
+async function runDelayedWake(t: TCtx) {
+  const rel = deferred<void>()
+  const isRd = (u: RecUpd) =>
+    u.sessionUpdate === 'tool_call_update' &&
+    (u.toolCallId === 'call_2' || u.toolCallId === 'call_3')
+  const { h, running } = await recRun(t, async (root, sid, rt) => {
+    await sendU(
+      rt,
+      sid,
+      recWake.wakeup.updates.filter((u) => !isRd(u)),
+    )
+    const el = rt.requestElicitation({
+      ...recWake.wakeup.question,
+      sessionId: sid,
+    })
+    await rel.promise
+    await sendU(rt, sid, recWake.wakeup.updates.filter(isRd))
+    if ((await el).action !== 'accept') return
+    await app(root, sid, recWake.answer.rows)
+    await sendU(rt, sid, recWake.answer.updates)
+  })
+  const has = (st: string) =>
+    lastT(h, 'call_2')?.status === st && lastT(h, 'call_3')?.status === st
+  await h.waitCondition(
+    () => h.eventsOf('session.permission').length === 1 && has('running'),
+  )
+  await h.append(recWake.wakeup.rows)
+  await h.waitCondition(() => has('completed'))
+  mDet(h, 'call_2', /alpha/)
+  mDet(h, 'call_3', /beta/)
+  const before = h.tools().length
+  rel.resolve()
+  await h.waitCondition(() => h.tools().length >= before + 2)
+  mDet(h, 'call_2', /alpha/)
+  mDet(h, 'call_3', /beta/)
+  await ansQ(h, h.eventsOf('session.permission')[0].request.id)
+  await running
+  return h
+}
+
+type FaultAct = (h: LiveH, id: string) => Promise<unknown>
+type TurnEnd = 'completed' | 'failed' | 'canceled'
+
+async function faultRun(
+  t: TCtx,
+  inject: (r: TestReader, err: Error) => void,
+  drive: (
+    h: LiveH,
+    qId: string,
+    aft: ReturnType<typeof deferred<void>>,
+  ) => Promise<unknown>,
+  exp: TurnEnd,
+) {
+  const [rdy, cfg, trig, aft] = Array.from({ length: 4 }, () => deferred())
+  const reader = new TestReader()
+  const { h, running, qId } = await wakeQ(t, { reader })
+  reader.arm(
+    [async () => (rdy.resolve(), await cfg.promise), () => aft.promise],
+    [() => trig.resolve()],
+  )
+  await rdy.promise
+  const err = Object.assign(new Error('recorded question reader unavailable'), {
+    code: 'EBUSY',
+  })
+  inject(reader, err)
+  cfg.resolve()
+  await trig.promise
+  await drive(h, qId, aft)
+  await running
+  turnSt(h.events, [exp])
+  return h
+}
+const faultOnceQ = (t: TCtx, act: FaultAct, exp: TurnEnd) =>
+  faultRun(
+    t,
+    (r, e) => r.injectOnce(e),
+    async (h, qId, aft) => (
+      turnSt(h.events, []),
+      aft.resolve(),
+      await act(h, qId)
+    ),
+    exp,
+  )
+const faultAlwaysQ = (t: TCtx, act: FaultAct, exp: TurnEnd) =>
+  faultRun(
+    t,
+    (r, e) => void (r.alwaysFault = e),
+    async (h, qId, aft) => (await act(h, qId), aft.resolve()),
+    exp,
+  )
+
+async function chkPrefix(
+  t: TCtx,
+  onCancel: () => Promise<PRes>,
+  expInp = 1000,
+) {
+  const [loc, ent] = [deferred<void>(), deferred<void>()]
+  const h = await setup(t, {
+    bgMs: 2000,
+    hasBg: async () => (ent.resolve(), await loc.promise, false),
+  })
+  await h.seedBill(1000, 100)
+  const held = await h.hold(onCancel)
+  const intr = h.interrupt()
+  await ent.promise
+  await h.write([usr(1), mr(2, 70207), cp(3)], '{"step_index":4')
+  turnSt(h.events, ['completed'])
+  loc.resolve()
+  await Promise.all([held.running, intr])
+  deq([uUsed(h), uIn(h), cps(h.events).length], [70208, expInp, 1])
+  await h.write([])
+  const uB = uCnt(h)
+  await canPrompt(h)
+  eq(uCnt(h), uB)
+  turnSt(h.events, ['completed', 'canceled', 'canceled'])
+}
+
+async function chkTail(t: TCtx, mut: (p: string) => Promise<void>) {
+  const { h, held } = await mkHeld(t)
+  await h.ws([usr(1), mr(4, 80)])
+  await mut(h.path)
+  held.done.resolve(CAN)
+  await held.running
+  eq(uUsed(h), 81)
+  turnSt(h.events, ['canceled'])
+}
+
+async function runNoLf(
+  t: TCtx,
+  rows: readonly Row[],
+  tailStep: number,
+  res: PRes,
+  beforeWrite?: (h: LiveH) => Promise<void>,
+) {
+  const { h, held } = await mkHeld(t)
+  await beforeWrite?.(h)
+  await h.ws(rows)
   await appendFile(
     h.path,
-    JSON.stringify({
-      step_index: 4,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      input_tokens: 70,
-      output_tokens: 3,
-      content: 'newest',
-    }),
+    JSON.stringify(
+      pln(tailStep, { inputTokens: 70, outputTokens: 3, content: 'withheld' }),
+    ),
   )
-  await h.read()
-  assert.equal(
-    h.session.state.lastKnownStepIndex,
-    3,
-    'no-LF EOF is not a delivered streaming row',
-  )
-  await h.manager.handle({
-    type: 'session.interrupt',
-    requestId: 'interrupt',
-    sessionId: 's',
+  held.done.resolve(res)
+  await held.running
+  return h
+}
+
+test('held silent foreground, raw handoff identity wait, cancel/throw interrupt prefix, close, and ModelUsageObserver', async (t) => {
+  const h = await setup(t, { rAt: 1 })
+  await h.seedBill(1000, 100)
+  const held = await h.hold()
+  await h.r.sync()
+  turnSt(h.events, ['completed'])
+  await h.ws([usr(1), mr(2, 100), cp(3)])
+  deq([uUsed(h), uIn(h), cps(h.events).length], [101, 1000, 1])
+  deq(h.assistantTexts(), [])
+  await h.ws([usr(1), mr(2, 200), cp(3, 'diff')])
+  eq(uUsed(h), 201)
+  const uC = uCnt(h)
+  await h.r.sync()
+  deq([uCnt(h), cps(h.events).length], [uC, 1])
+  held.done.resolve({ ...END, usage: bill(5000, 50) })
+  await held.running
+  turnSt(h.events, ['completed', 'completed'])
+  deq([uIn(h), cps(h.events).length], [5000, 1])
+
+  const { h: h2, held: held2 } = await mkHeld(t)
+  const qA = { questions: [{ question: 'same', options: ['A', 'B'] }] }
+  const q1 = { type: 'string', description: 'same', enum: ['A', 'B'] }
+  const req = {
+    sessionId: h2.nativeId,
+    message: 'same',
+    requestedSchema: { type: 'object', properties: { q1 }, required: ['q1'] },
+  }
+  const el = h2.acp.current.requestElicitation(req)
+  const pmId = (await waitPerm(h2)).id
+  await h2.respondPermission(pmId, {
+    behavior: 'allow',
+    updatedInput: { answers: { same: 'A' } },
   })
-  await held.running
-  assert.equal(h.latest().contextWindowUsedTokens, 73)
-  assert.equal(h.session.state.lastKnownStepIndex, 4)
-  assert.equal(
-    h.latest().inputTokens,
-    1000,
-    'context observation does not add a bill',
+  await el
+  const tcs = [
+    { name: 'run_command', args: { CommandLine: 'ok' } },
+    { name: 'ask_question', args: qA },
+  ]
+  await h2.ws([
+    usr(1),
+    pln(2, { toolCalls: tcs }),
+    gen(3, 'ok'),
+    gen(4, 'A'),
+    mr(5, 20, ''),
+  ])
+  deq(h2.tools(), [])
+  await emitT(h2.acp.current, 'nat-cmd', 'tool')
+  await emitT(h2.acp.current, 'nat-q', 'tool')
+  held2.done.resolve(END)
+  await held2.running
+  deq(new Set(tIds(h2)), new Set(['nat-cmd', 'nat-q']))
+  eq(
+    h2.tools().some((x) => x.callId.startsWith('tool-')),
+    false,
   )
-  assert.equal(h.compactions().length, 1)
-  assert.deepEqual(h.turns(), ['canceled'])
-}
 
-test(
-  'final drain prefers complete no-LF EOF snapshot (prior observed usage=false, throw=false)',
-  { timeout: 5000 },
-  async (t) => {
-    await runNoLfEofSnapshotTest(t, [user(1), checkpoint(3)], 'hold:cancel')
-  },
-)
+  await chkPrefix(
+    t,
+    async () => ({ ...CAN, usage: bill(600_000, 4405) }),
+    600_000,
+  )
+  await chkPrefix(t, async () => {
+    throw new Error('cancelled')
+  })
 
-test(
-  'final drain prefers complete no-LF EOF snapshot (prior observed usage=false, throw=true)',
-  { timeout: 5000 },
-  async (t) => {
-    await runNoLfEofSnapshotTest(
-      t,
-      [user(1), checkpoint(3)],
-      'hold:cancel-throw',
-    )
-  },
-)
+  const { h: h3, held: held3 } = await mkHeld(t)
+  await h3.write([usr(1), mr(2, 100)])
+  await h3.close()
+  await held3.running
+  const c3 = h3.events.length
+  held3.done.resolve(END)
+  eq(h3.events.length, c3)
+  turnSt(h3.events, ['canceled'])
 
-test(
-  'final drain prefers complete no-LF EOF snapshot (prior observed usage=true, throw=false)',
-  { timeout: 5000 },
-  async (t) => {
-    await runNoLfEofSnapshotTest(
-      t,
-      [user(1), model(2, 10), checkpoint(3)],
-      'hold:cancel',
-    )
-  },
-)
+  const loc = deferred<void>()
+  const { h: h4, held: held4 } = await mkHeld(t, {
+    hasBg: async () => (await loc.promise, false),
+  })
+  const intr = h4.interrupt()
+  await h4.close()
+  await held4.running
+  turnSt(h4.events, ['canceled'])
+  const nonReq = () =>
+    h4.events.filter((e) => e.type !== 'request.completed').length
+  const c4 = nonReq()
+  loc.resolve()
+  await intr
+  eq(nonReq(), c4)
 
-test(
-  'final drain prefers complete no-LF EOF snapshot (prior observed usage=true, throw=true)',
-  { timeout: 5000 },
-  async (t) => {
-    await runNoLfEofSnapshotTest(
-      t,
-      [user(1), model(2, 10), checkpoint(3)],
-      'hold:cancel-throw',
-    )
-  },
-)
+  const o1: number[] = []
+  const u1 = new ModelUsageObserver(
+    9,
+    (s) => void o1.push(s.inputTokens + s.outputTokens),
+  )
+  obs(u1, [mr(100, 100)], true, [9, 100])
+  obs(u1, [], true)
+  obs(u1, [mr(12, 12)], false)
+  deq(o1, [101])
+  obs(u1, [], false, [9, 12])
+  deq(o1, [101, 13])
+  obs(u1, [{ ...mr(12, 12), output_tokens: 2 }], false)
+  deq(o1, [101, 13, 14])
 
-test(
-  'normal completion reconciles a newer complete no-LF snapshot without projecting its row',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t),
-      held = await h.hold()
-    await h.write([user(1), model(2, 10), checkpoint(3)])
-    await h.read()
-    await appendFile(
-      h.path,
-      JSON.stringify({
-        step_index: 4,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        input_tokens: 70,
-        output_tokens: 3,
-        content: 'withheld',
-      }),
-    )
-    held.done.resolve({ stopReason: 'end_turn' })
-    await held.running
-    assert.equal(h.latest().contextWindowUsedTokens, 73)
-    assert.equal(h.session.state.lastKnownStepIndex, 4)
-    assert.deepEqual(h.turns(), ['completed'])
-    assert.equal(h.compactions().length, 1)
-    assert.equal(
-      h.events.some(
-        (event) =>
-          event.type === 'timeline.item' &&
-          event.item.type === 'assistant_message' &&
-          event.item.text === 'withheld',
-      ),
-      false,
-    )
-  },
-)
+  const u2 = new ModelUsageObserver(0, () => false)
+  obs(u2, [mr(10, 90000)], true, [10])
+  obs(u2, [mr(2, 5000)], true)
+  eq(u2.latest?.inputTokens, 90000)
+  obs(u2, [], false, [2])
+  eq(u2.latest?.inputTokens, 5000)
 
-test(
-  'final no-LF measurement advances boundary without overwriting authoritative foreground native context',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t)
-    const held = await h.hold()
-    await h.nativePrompt({
-      sessionId: h.session.state.nativeId,
-      prompt: [{ type: 'text', text: 'usage-native' }],
-    })
-    await h.session.drain()
-    const native = h.latest()
-    assert.equal(native.contextWindowUsedTokens, 1234)
-    await h.write([user(20), model(21, 10), checkpoint(22)])
-    await h.read()
-    await appendFile(
-      h.path,
-      JSON.stringify({
-        step_index: 23,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        input_tokens: 70,
-        output_tokens: 3,
-      }),
-    )
-    held.done.resolve({ stopReason: 'cancelled' })
-    await held.running
-    assert.equal(h.latest().contextWindowUsedTokens, 1234)
-    assert.equal(h.latest().contextWindowMaxTokens, 128000)
-    assert.equal(h.session.state.lastKnownStepIndex, 23)
-    assert.deepEqual(h.turns(), ['canceled'])
-  },
-)
+  const pubs: number[] = []
+  const u3 = new ModelUsageObserver(0, (u) => (pubs.push(u.inputTokens), true))
+  obs(u3, [usr(1), mr(2, 50000)], true, [1, 2])
+  obs(u3, [usr(1)], true, [1])
+  deq([u3.latest, pubs], [undefined, [50000]])
+  obs(u3, [mr(3, 50000)], false)
+  deq(pubs, [50000, 50000])
+})
 
-async function runFinalTailTest(
-  t: TestContext,
-  mutateTail: (path: string) => Promise<void>,
-  expectedLastStepIndex: number,
-) {
-  const h = await harness(t),
-    held = await h.hold()
-  await h.write([user(1), model(4, 80)])
-  await h.read()
-  await mutateTail(h.path)
-  held.done.resolve({ stopReason: 'cancelled' })
+test('wakeup rewrite billing, recorded wakeup denial/streaming/delayed reads, reader faults, and wakeup cancel/repeat', async (t) => {
+  const rews: Rec[][] = []
+  const { h: hW, held: heldW } = await mkHeld(t, { pollMs: 1 })
+  hW.r.onReset = (r) => rews.push(r)
+  await uUp(hW, 1234, 128000)
+  const fgRows: Row[] = [
+    usr(20),
+    mr(21, 15000, 'fg'),
+    pln(22, tc1('bg', 'run_command', {})),
+    bgRun(23),
+    mr(24, 15000, 'wait'),
+  ]
+  await hW.ws(fgRows)
+  eq(uUsed(hW), 1234)
+  heldW.done.resolve({ ...END, usage: bill(15000, 1) })
+  await hW.r.sync()
+  const wake: Row[] = [
+    bgFin(25),
+    mr(26, 90000, 'w1'),
+    pln(27, { status: 'RUNNING', thinking: '...' }),
+  ]
+  await hW.append(wake)
+  await hW.waitCondition(() => uUsed(hW) === 90001)
+  deq([uUsed(hW), uMax(hW)], [90001, 128000])
+  await hW.write([...fgRows, wake[0], wake[1], mr(27, 40000, 'wFinal')])
+  await heldW.running
+  deq([uUsed(hW), uMax(hW), uIn(hW)], [40001, 128000, 145000])
+  assert.ok(rews.some((rs) => rs.some((r) => r.content === 'wFinal')))
+  hW.acp.handlers.prompt = async () => (
+    await hW.append([usr(28, 'n'), mr(29, 20000, 'r')]),
+    { ...END, usage: bill(20000, 3) }
+  )
+  await hW.prompt('next')
+  eq(uIn(hW), 20000)
+
+  const hD = await runDenyWake(t)
+  turnSt(hD.events, ['completed'])
+  eq(hD.assistantTexts().at(-1), '\n\nWakeup finished.')
+  deq(tIds(hD), ['call_1', 'call_2', 'call_3'])
+  const f2Fail = hD
+    .tools()
+    .some((x) => x.callId === 'call_2' && x.status === 'failed')
+  deq([lastT(hD, 'call_2')?.status, f2Fail], ['canceled', false])
+  deq([uIn(hD), uUsed(hD)], [29488, 41])
+  mDet(hD, 'call_3', /beta/)
+
+  const nextP: NonNullable<AcpH['prompt']> = async (p, rt) => {
+    await app(rec.h.brainRoot, p.sessionId, recWake.next.rows)
+    await sendU(rt, p.sessionId, recWake.next.updates)
+    return recWake.next.response as PRes
+  }
+  const rec = await wakeQ(t, { next: nextP })
+  await ansQ(rec.h, rec.qId)
+  await rec.running
+  turnSt(rec.h.events, ['completed'])
+  deq(rec.h.assistantTexts(), ['started', '\n\nfinal: one'])
+  deq(tIds(rec.h), ['call_1', 'call_2', 'call_3', 'call_4'])
+  eq(uIn(rec.h), 34262)
+  mDet(rec.h, 'call_2', /alpha/)
+  mDet(rec.h, 'call_3', /beta/)
+  await rec.h.prompt('next')
+  turnSt(rec.h.events, ['completed', 'completed'])
+  deq([uIn(rec.h), pCnt(rec.h)], [2156, 2])
+
+  const hDel = await runDelayedWake(t)
+  eq(hDel.assistantTexts().includes('\n\nfinal: one'), true)
+  turnSt(hDel.events, ['completed'])
+
+  await faultOnceQ(t, ansQ, 'completed')
+  const f2 = await faultAlwaysQ(t, ansQ, 'failed')
+  assert.match(failMsg(f2), /recorded question reader unavailable/)
+  await faultAlwaysQ(t, denyP, 'canceled')
+  await faultAlwaysQ(t, (h) => h.interrupt(), 'canceled')
+  await faultAlwaysQ(t, (h) => h.close(), 'canceled')
+
+  const s1 = await wakeQ(t)
+  await denyP(s1.h, s1.qId)
+  await s1.running
+  turnSt(s1.h.events, ['canceled'])
+  deq(
+    [s1.h.acp.runtimes.length, pCnt(s1.h), lastT(s1.h, 'call_4')?.status],
+    [1, 1, 'canceled'],
+  )
+
+  const s2 = await wakeQ(t)
+  await s2.h.interrupt()
+  await s2.running
+  turnSt(s2.h.events, ['canceled'])
+  deq([s2.h.acp.runtimes.length, pCnt(s2.h)], [1, 1])
+
+  const s3 = await wakeQ(t, {
+    onAccept: async (_r, _s, rt, q) => {
+      await rt.requestElicitation({ ...q, toolCallId: 'call_5' })
+    },
+  })
+  await ansQ(s3.h, s3.qId)
+  await s3.h.waitCondition(
+    () => s3.h.eventsOf('session.permission').length === 2,
+  )
+  const [pA, pB] = s3.h.eventsOf('session.permission')
+  assert.notEqual(pB.request.id, pA.request.id)
+  await s3.h.close()
+  await s3.running
+  turnSt(s3.h.events, ['canceled'])
+})
+
+test('post-cancel writes, child usage isolation, lower-step rewrites, runtime replacement, and final drains', async (t) => {
+  const { h: h1, held: held1 } = await mkHeld(t, undefined, async () => CAN)
+  await h1.ws([usr(1), mr(2, 10)])
+  await h1.interrupt()
+  await held1.running
+  const evC = h1.events.length
+  await h1.append([mr(3, 100), cp(4)])
+  eq(h1.events.length, evC)
+  const uC1 = uCnt(h1)
+  await canPrompt(h1)
+  eq(uCnt(h1), uC1)
+  await h1.closeSession('s')
+  const persistence = { version: 1 as const, data: { sessionId: h1.nativeId } }
+  await h1.open({ sessionId: 'r', requestId: 'r', persistence })
+  deq([uUsed(h1, 'r'), cps(h1.events).length], [101, 0])
+
+  const { h: h2, held: held2 } = await mkHeld(t)
+  await h2.ws([usr(1), mr(2, 10)])
+  const cid = '22222222-2222-4222-8222-222222222222'
+  await wr(h2.brainRoot, cid, [mr(1, 100, 'c')])
+  const cEvs: PEv[] = []
+  const w = watchBrain(h2.brainRoot, cid, 'child', (e) => cEvs.push(e), 60_000)
+  t.after(() => w())
+  await w.ready
+  eq(w.isRunning(), false)
+  await wr(h2.brainRoot, cid, [mr(1, 200, 'c'), cp(2)], {
+    partial: '{"step_index":3',
+  })
+  await w.cancel()
+  deq(eventsOf(cEvs, 'session.usage').at(-1)?.usage, {
+    contextWindowUsedTokens: 201,
+  })
+  deq([cps(cEvs).length, uUsed(h2), cps(h2.events).length], [1, 11, 0])
+  turnSt(cEvs, ['started', 'completed'], 'child', true)
+  held2.done.resolve(END)
+  await held2.running
+
+  const { h: h3, held: held3 } = await mkHeld(t)
+  await h3.ws([usr(1), mr(100, 100)])
+  eq(uUsed(h3), 101)
+  await h3.ws([])
+  await h3.ws([usr(1), mr(12, 12)], '{"step_index":13')
+  eq(uUsed(h3), 101)
+  await appendFile(h3.path, ',"type":"CHECKPOINT","status":"DONE"}\n')
+  await h3.r.sync()
+  eq(uUsed(h3), 13)
+  held3.done.resolve(END)
+  await held3.running
+  h3.acp.handlers.prompt = async () => (
+    await h3.write([usr(14), mr(15, 23)]),
+    END
+  )
+  await h3.prompt('next')
+  eq(uUsed(h3), 24)
+  turnSt(h3.events, ['completed', 'completed'])
+
+  const old = Array.from({ length: 2000 }, (_, i) => mr(i, i + 1, 'old'))
+  await h3.write([...old, usr(2000), mr(2001, 5)])
+  const rds: number[] = []
+  const fg = openBrainTurn({
+    root: h3.brainRoot,
+    nativeId: h3.nativeId,
+    sessionId: 's',
+    minStepIndex: 1999,
+    pollIntervalMs: 60_000,
+    isCurrent: () => true,
+    onUsage: (u) => void rds.push(u.inputTokens),
+    onItem: () => {},
+  })
+  t.after(() => fg.stop())
+  await fg.poll()
+  deq(rds, [5])
+
+  const [ent, rel] = [deferred<void>(), deferred<void>()]
+  const rRep = new TestReader([
+    () => {},
+    async () => (ent.resolve(), await rel.promise),
+  ])
+  const hRep = await setup(t, { pollMs: 1, hasBg: async () => true, r: rRep })
+  await hRep.write([usr(1), mr(2, 100), cp(3)])
+  const heldRep = await hRep.hold(async () => CAN)
+  await ent.promise
+  await hRep.interrupt()
+  eq(hRep.acp.runtimes.length, 2)
+  const cntR = () => uCnt(hRep) + cps(hRep.events).length
+  const bR = cntR()
+  rel.resolve()
+  await heldRep.running
+  eq(cntR(), bR)
+  await canPrompt(hRep)
+  turnSt(hRep.events, ['canceled', 'canceled'])
+
+  const { h: hErr, held: heldErr } = await mkHeld(t)
+  await hErr.write([usr(1), mr(2, 90), cp(3)], '{"step_index":4')
+  heldErr.done.reject(new Error('specific native failure'))
+  await heldErr.running
+  turnSt(hErr.events, ['failed'])
+  deq(
+    [failMsg(hErr), uUsed(hErr), cps(hErr.events).length],
+    ['specific native failure', 91, 1],
+  )
+
+  const { h: hBio, held: heldBio } = await mkHeld(t)
+  hBio.r.injectOnce(
+    Object.assign(new Error('temporary I/O'), { code: 'EBUSY' }),
+  )
+  await hBio.r.sync()
+  await hBio.ws([usr(1), errS(2, 'actual native model failure')])
+  heldBio.done.resolve(END)
+  await heldBio.running
+  turnSt(hBio.events, ['failed'])
+  assert.match(failMsg(hBio), /actual native model failure/)
+
+  const hD2 = await runNoLf(t, [usr(1), mr(2, 10), cp(3)], 4, END)
+  deq([uUsed(hD2), hD2.assistantTexts().includes('withheld')], [73, false])
+  const hD3 = await runNoLf(t, [usr(20), mr(21, 10), cp(22)], 23, CAN, (h) =>
+    uUp(h, 1234, 128000),
+  )
+  deq([uUsed(hD3), uMax(hD3)], [1234, 128000])
+
+  await chkTail(t, (p) => writeFile(p, JSON.stringify(mr(2, 10))))
+  await chkTail(t, (p) => rm(p))
+  await chkTail(t, (p) =>
+    appendFile(p, JSON.stringify(gen(6, undefined, 'CANCELED'))),
+  )
+})
+
+test('Orchestrator planexecute intra-turn handoffs, historical message deltas, usage deletion, and checkpoint reconciliation', async (t) => {
+  const cfg = () =>
+    defCfg({ models: [['gemini-pro-orchestrator', 'Orchestrator (Carbon)']] })
+  const { h, held } = await mkHeld(t, {
+    pollMs: 1,
+    acp: { configOptions: cfg },
+  })
+  const qA = { questions: [{ question: 'Deploy?', options: ['S', 'P'] }] }
+  const plan = { plan: '## Plan\n1. Run' }
+  const cmdA = { CommandLine: 'npm test' }
+  const rt = h.acp.current
+  await emitT(rt, 'acp-ask', 'ask_question', {
+    status: 'completed',
+    rawInput: qA,
+    rawOutput: 'S',
+  })
+  await emitT(rt, 'acp-exit', 'Run contrib:exit_plan_mode', {
+    kind: 'other',
+    status: 'completed',
+    rawInput: plan,
+    rawOutput: 'OK',
+  })
+  await emitT(rt, 'acp-cmd', 'run_command', { rawInput: cmdA })
+
+  await h.ws([
+    usr(1),
+    pR(2, 40_000, 2_000, 300, tc1('acp-ask', 'ask_question', qA)),
+    gen(3, 'S'),
+    pR(4, 42_000, 3_000, 800, tc1('acp-exit', 'contrib:exit_plan_mode', plan)),
+    gen(5, 'OK'),
+  ])
+  eq(uUsed(h), 45_800)
+
+  await h.as([
+    sysM(6, 'Plan mode is off: this turn runs on the execution model.'),
+    pR(7, 0, 46_200, 1_100, tc1('acp-cmd', 'run_command', cmdA, 'Start')),
+    bgRun(8),
+    pR(9, 47_300, 400, 100, { content: 'Wait' }),
+  ])
+  eq(uUsed(h), 47_800)
+
+  held.done.resolve({ ...END, usage: bill(51_600, 2_300, 129_300) })
+  await h.r.sync()
+  turnSt(h.events, [])
+  deq(h.assistantTexts(), [])
+
+  await h.append([
+    bgFin(10, 'tracked', 'green'),
+    sysM(11, '[plan review due] Return to plan mode.'),
+    pR(12, 47_800, 500, 200, tc1('w-enter', 'contrib:enter_plan_mode', {})),
+    gen(13, 'Entered'),
+    sysM(
+      14,
+      '[plan review] Plan mode is on: this turn runs on the planning model.',
+    ),
+    pR(15, 0, 48_900, 600, { content: 'Done.' }),
+  ])
   await held.running
-  assert.equal(h.latest().contextWindowUsedTokens, 81)
-  assert.equal(h.session.state.lastKnownStepIndex, expectedLastStepIndex)
-  assert.deepEqual(h.turns(), ['canceled'])
-}
+  turnSt(h.events, ['completed'])
+  deq(uAll(h), [49_500, 101_000, 177_100, 3_100])
 
-test(
-  'final older tail preserves observed context while reconciling only complete boundaries',
-  { timeout: 5000 },
-  async (t) => {
-    await runFinalTailTest(
-      t,
-      (path) => writeFile(path, JSON.stringify(model(2, 10))),
-      4,
-    )
-  },
-)
+  h.acp.handlers.prompt = async () => {
+    await h.append([usr(16), pR(17, 49_500, 1_200, 300, { content: 'Ready.' })])
+    return { ...END, usage: bill(1_200, 300, 49_500) }
+  }
+  await h.prompt('turn2')
+  turnSt(h.events, ['completed', 'completed'])
+  deq(uAll(h), [51_000, 1_200, 49_500, 300])
 
-test(
-  'final missing tail preserves observed context while reconciling only complete boundaries',
-  { timeout: 5000 },
-  async (t) => {
-    await runFinalTailTest(t, (path) => rm(path), 4)
-  },
-)
+  const hM = await mkH(t, { prefix: 'agy-hm-' })
+  const nid = '44444444-4444-4444-8444-444444444444'
+  await wrIb(hM.brainRoot, nid, {
+    id: 'm1',
+    sender: 'sub-1',
+    content: 'done',
+    read: true,
+  })
+  await wr(hM.brainRoot, nid, [usr(1, 't1')])
+  const [p1, aD] = [deferred<void>(), deferred<void>()]
+  const rStl = new TestReader([
+    () => {},
+    async () => (p1.resolve(), await aD.promise),
+  ])
+  const stl = settleBrainTurn(hM.brainRoot, nid, 's', () => {}, {
+    reader: rStl,
+    pollIntervalMs: 1,
+    minStepIndex: 3,
+    transcriptGraceMs: 2000,
+    stallTimeoutMs: 1000,
+  })
+  await p1.promise
+  await app(hM.brainRoot, nid, [
+    sys(2, 'sub-1', 'done'),
+    mr(3, 100, 'd1'),
+    usr(4, 't2'),
+    mr(5, 200, 'd2'),
+  ])
+  aD.resolve()
+  const res = await stl
+  deq(
+    [res.status, res.stalled, res.lastStepUsage?.inputTokens],
+    ['completed', undefined, 200],
+  )
 
-test(
-  'final higher-nonusage tail preserves observed context while reconciling only complete boundaries',
-  { timeout: 5000 },
-  async (t) => {
-    await runFinalTailTest(
-      t,
-      (path) =>
-        appendFile(
-          path,
-          JSON.stringify({
-            step_index: 6,
-            type: 'GENERIC',
-            status: 'CANCELED',
-          }),
-        ),
-      6,
-    )
-  },
-)
+  const hDel = await setup(t, { rAt: 1 })
+  await hDel.seedBill(1000, 100)
+  const heldDel = await hDel.hold(async () => CAN)
+  await hDel.ws([usr(1), mr(2, 70)])
+  await hDel.as([cp(3)])
+  await hDel.ws([usr(1)])
+  await hDel.interrupt()
+  await heldDel.running
+  const uD = hDel.latestUsage()
+  deq(
+    [cps(hDel.events).length, uUsed(hDel), uD.inputTokens, uD.outputTokens],
+    [1, 71, 1000, 100],
+  )
 
-test(
-  'already closing turn skips final snapshot and pending local interruption without waiting for the RPC',
-  { timeout: 5000 },
-  async (t) => {
-    const local = deferred<void>()
-    const h = await harness(t, {
-        hasActiveBackgroundWork: async () => {
-          await local.promise
-          return false
-        },
-      }),
-      held = await h.holdLive('hold:never')
-    const interrupting = h.manager.handle({
-      type: 'session.interrupt',
-      requestId: 'interrupt',
-      sessionId: 's',
-    })
-    await h.manager.close()
-    await held.running
-    assert.deepEqual(h.turns(), ['canceled'])
-    const nonRequestEvents = () =>
-      h.events.filter((e) => e.type !== 'request.completed')
-    const count = nonRequestEvents().length
-    local.resolve()
-    await interrupting
-    await held.watcher.poll()
-    assert.equal(nonRequestEvents().length, count)
-  },
-)
-
-test(
-  'a foreground prompt that ignores cancel relaunches and leaves the next turn usable',
-  { timeout: 5000 },
-  async (t) => {
-    const h = await harness(t, { cancelConvergenceTimeoutMs: 50 })
-    const held = await h.holdLive('hold:never')
-    const previousTransport = h.session.transport
-    await h.manager.handle({
-      type: 'session.interrupt',
-      sessionId: 's',
-      requestId: 'interrupt',
-    })
-    await held.running
-    assert.notEqual(h.session.transport, previousTransport)
-    await h.prompt('cancel-only')
-    assert.deepEqual(h.turns(), ['canceled', 'canceled'])
-  },
-)
-
-test(
-  'reader recovery cannot erase an actual Brain terminal failure',
-  { timeout: 5000 },
-  async (t) => {
-    const reader = new SwappableTranscriptReader()
-    const h = await harness(t, {
-        observationPollIntervalMs: 60_000,
-        createTranscriptReader: sequenceDouble([
-          () => reader,
-          () => new TranscriptReader(),
-        ]),
-      }),
-      held = await h.hold(),
-      watcher = held.watcher
-    await flushObs(watcher)
-    reader.injectOnce(
-      Object.assign(new Error('temporary I/O'), { code: 'EBUSY' }),
-    )
-    await watcher.poll()
-    await h.write([
-      user(1),
-      {
-        step_index: 2,
-        type: 'ERROR_MESSAGE',
-        content: 'actual native model failure',
-      },
-    ])
-    await flushObs(watcher)
-    held.done.resolve({ stopReason: 'end_turn' })
-    await held.running
-    assert.deepEqual(h.turns(), ['failed'])
-    const terminal = h.events.findLast(
-      (event) => event.type === 'session.turn' && event.state === 'failed',
-    )
-    assert.ok(terminal?.type === 'session.turn' && terminal.state === 'failed')
-    assert.match(terminal.error?.message ?? '', /actual native model failure/)
-  },
-)
-
-test(
-  'Orchestrator planexecute intra-turn handoffs keep exact step occupancy without false wokeUp double-billing, while woken handback and independent Turn 2 usage settle cleanly',
-  { timeout: 5000 },
-  async (t) => {
-    const settleRead1Done = deferred<void>()
-    const wakeupAppended = deferred<void>()
-    const settleReader = new GatedTranscriptReader([
-      () => {},
-      async () => {
-        settleRead1Done.resolve()
-        await wakeupAppended.promise
-      },
-    ])
-    const h = await harness(t, {
-      observationPollIntervalMs: 1,
-      createTranscriptReader: sequenceDouble([
-        () => new TranscriptReader(),
-        () => settleReader,
-        () => new TranscriptReader(),
-        () => new TranscriptReader(),
-      ]),
-    })
-    h.session.state.metadata.configOptions = [
-      {
-        id: 'model',
-        name: 'Model',
-        type: 'select',
-        currentValue: 'gemini-pro-orchestrator',
-        options: [
-          {
-            value: 'gemini-pro-orchestrator',
-            name: 'Orchestrator (Carbon)',
-          },
-        ],
-      },
-    ]
-    const askArgs = {
-      questions: [{ question: 'Deploy target?', options: ['Staging', 'Prod'] }],
-    }
-    const held = await h.hold()
-    h.session.state.activeTurn!.toolCallIds.add('acp-ask')
-    h.session.state.activeTurn!.toolCallIds.add('acp-exit')
-    h.session.state.activeTurn!.toolCallIds.add('acp-cmd')
-    h.session.timeline.update({
-      sessionUpdate: 'tool_call',
-      toolCallId: 'acp-ask',
-      title: 'ask_question',
-      status: 'completed',
-      rawInput: askArgs,
-      rawOutput: 'Staging',
-    })
-    h.session.timeline.update({
-      sessionUpdate: 'tool_call',
-      toolCallId: 'acp-exit',
-      title: 'Run contrib:exit_plan_mode',
-      kind: 'other',
-      status: 'completed',
-      rawInput: { plan: '## Plan\n1. Run suite' },
-      rawOutput: 'Plan approved',
-    })
-    h.session.timeline.update({
-      sessionUpdate: 'tool_call',
-      toolCallId: 'acp-cmd',
-      title: 'run_command',
-      status: 'in_progress',
-      rawInput: { CommandLine: 'npm test' },
-    })
-
-    // Foreground Planner asks a question (latching foregroundIdleReached = true) and calls contrib:exit_plan_mode
-    await h.write([
-      user(1),
-      {
-        step_index: 2,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        cache_read_tokens: 40_000,
-        input_tokens: 2_000,
-        output_tokens: 300,
-        tool_calls: [{ id: 'acp-ask', name: 'ask_question', args: askArgs }],
-      },
-      { step_index: 3, type: 'GENERIC', status: 'DONE', content: 'Staging' },
-      {
-        step_index: 4,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        cache_read_tokens: 42_000,
-        input_tokens: 3_000,
-        output_tokens: 800,
-        tool_calls: [
-          {
-            id: 'acp-exit',
-            name: 'contrib:exit_plan_mode',
-            args: { plan: '## Plan\n1. Run suite' },
-          },
-        ],
-      },
-      {
-        step_index: 5,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: 'Plan approved',
-      },
-    ])
-    await h.read()
-    assert.equal(h.latest().contextWindowUsedTokens, 45_800)
-    assert.equal(h.latest().contextWindowMaxTokens, undefined)
-
-    // Intra-turn planexecute handoff to Hydrogen + KV-cache miss + RUNNING background task
-    await h.append([
-      {
-        step_index: 6,
-        type: 'SYSTEM_MESSAGE',
-        content:
-          '<SYSTEM_MESSAGE>\nPlan mode is off: this turn runs on the execution model.\n</SYSTEM_MESSAGE>',
-      },
-      {
-        step_index: 7,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        cache_read_tokens: 0,
-        input_tokens: 46_200,
-        output_tokens: 1_100,
-        content: 'Starting background suite',
-        tool_calls: [
-          {
-            id: 'acp-cmd',
-            name: 'run_command',
-            args: { CommandLine: 'npm test' },
-          },
-        ],
-      },
-      {
-        step_index: 8,
-        type: 'GENERIC',
-        status: 'RUNNING',
-        content: 'Tool is running as a background task with task id: tracked',
-      },
-      {
-        step_index: 9,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        cache_read_tokens: 47_300,
-        input_tokens: 400,
-        output_tokens: 100,
-        content: 'Waiting for suite completion',
-      },
-    ])
-    await h.read()
-    assert.equal(h.latest().contextWindowUsedTokens, 47_800)
-    assert.equal(h.latest().contextWindowMaxTokens, undefined)
-
-    // Foreground RPC ends with cumulative multi-model totals; turn stays open awaiting background task
-    held.done.resolve({
-      stopReason: 'end_turn',
-      usage: {
-        inputTokens: 51_600,
-        cachedReadTokens: 129_300,
-        outputTokens: 2_300,
-        totalTokens: 183_200,
-      },
-    })
-    await settleRead1Done.promise
-    assert.deepEqual(h.turns(), [])
-    assert.equal(
-      h.events.some(
-        (event) =>
-          event.type === 'timeline.item' &&
-          event.item.type === 'assistant_message' &&
-          (event.item.text === 'Starting background suite' ||
-            event.item.text === 'Waiting for suite completion'),
-      ),
-      false,
-      'foreground Hydrogen text must not be duplicated by Brain before wakeup',
-    )
-
-    // Post-RPC Reactive Wakeup -> [plan review due] -> contrib:enter_plan_mode -> [plan review] Planner handback
-    await h.append([
-      {
-        step_index: 10,
-        type: 'SYSTEM_MESSAGE',
-        content:
-          '[Message] sender=tracked content=Task id "tracked" finished with result:\nall green',
-      },
-      {
-        step_index: 11,
-        type: 'SYSTEM_MESSAGE',
-        content:
-          '<SYSTEM_MESSAGE>\n[plan review due] Summarize verification and return to plan mode.\n</SYSTEM_MESSAGE>',
-      },
-      {
-        step_index: 12,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        cache_read_tokens: 47_800,
-        input_tokens: 500,
-        output_tokens: 200,
-        tool_calls: [
-          {
-            id: 'woken-enter',
-            name: 'contrib:enter_plan_mode',
-            args: {},
-          },
-        ],
-      },
-      {
-        step_index: 13,
-        type: 'GENERIC',
-        status: 'DONE',
-        content: 'Entered plan mode',
-      },
-      {
-        step_index: 14,
-        type: 'SYSTEM_MESSAGE',
-        content:
-          '<SYSTEM_MESSAGE>\n[plan review] Plan mode is on: this turn runs on the planning model.\n</SYSTEM_MESSAGE>',
-      },
-      {
-        step_index: 15,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        cache_read_tokens: 0,
-        input_tokens: 48_900,
-        output_tokens: 600,
-        content: 'Verification complete.',
-      },
-    ])
-    wakeupAppended.resolve()
-    await held.running
-    assert.deepEqual(h.turns(), ['completed'])
-    assert.equal(h.latest().contextWindowUsedTokens, 49_500)
-    assert.equal(h.latest().contextWindowMaxTokens, undefined)
-    // Foreground (51,600) + woken steps 12 & 15 only (500 + 48,900 = 49,400); zero double-counting of foreground Hydrogen!
-    assert.equal(h.latest().inputTokens, 101_000)
-    assert.equal(h.latest().cachedInputTokens, 177_100)
-    assert.equal(h.latest().outputTokens, 3_100)
-    // The next RPC reports only its own consumption.
-    const held2 = await h.hold()
-    await h.append([
-      user(16),
-      {
-        step_index: 17,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        cache_read_tokens: 49_500,
-        input_tokens: 1_200,
-        output_tokens: 300,
-        content: 'Next turn ready.',
-      },
-    ])
-    await h.read()
-    held2.done.resolve({
-      stopReason: 'end_turn',
-      usage: {
-        inputTokens: 1_200,
-        cachedReadTokens: 49_500,
-        outputTokens: 300,
-        totalTokens: 51_000,
-      },
-    })
-    await held2.running
-    assert.deepEqual(h.turns(), ['completed', 'completed'])
-    assert.equal(h.latest().contextWindowUsedTokens, 51_000)
-    assert.equal(h.latest().contextWindowMaxTokens, undefined)
-    assert.equal(h.latest().inputTokens, 1_200)
-    assert.equal(h.latest().cachedInputTokens, 49_500)
-    assert.equal(h.latest().outputTokens, 300)
-  },
-)
+  const cpI: PItem[] = []
+  const w = openBrainTurn({
+    root: '',
+    nativeId: '',
+    sessionId: 's',
+    minStepIndex: -1,
+    pollIntervalMs: 60_000,
+    reader: new ScriptedTranscriptReader([
+      { rows: [cp(2)], reset: true, snapshotStepIndices: new Set([2]) },
+      { rows: [], reset: true },
+      { rows: [cp(2)], reset: false },
+      { rows: [], reset: false, snapshotStepIndices: new Set([1]) },
+      { rows: [cp(2)], reset: false },
+    ]),
+    isCurrent: () => true,
+    onUsage: () => {},
+    onItem: (item) => cpI.push(item),
+  })
+  t.after(() => w.stop())
+  await w.poll()
+  await w.poll()
+  await w.poll()
+  eq(cpI.length, 1)
+  await w.poll()
+  w.stop()
+  await w.poll()
+  await w.drain()
+  eq(cpI.length, 2)
+})

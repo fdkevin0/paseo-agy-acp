@@ -15,15 +15,27 @@ const NO_QUOTA_RE =
   /not available with a Gemini API key|no quota summary is available/i
 const STRIP_RE =
   /^--(?:stdio|worker|process-per-session|dangerously-skip-permissions)$/
-const DUR: Record<string, number> = { '5h': 18_000, weekly: 604_800 }
-const SCOPE_LBL: Record<string, string> = {
-  'Gemini Models': 'Gemini',
-  'Claude and GPT models': 'Claude / GPT',
-}
+const DUR = new Map<string, number>([
+  ['5h', 18_000],
+  ['weekly', 604_800],
+])
+const ORD = new Map<string, number>([
+  ['5h', 0],
+  ['weekly', 1],
+])
+const SCOPE_LBL = new Map<string, string>([
+  ['Gemini Models', 'Gemini'],
+  ['Claude and GPT models', 'Claude / GPT'],
+])
 const AGY_IDS = ['agy', 'antigravity']
+const BAD_JSON = 'Unexpected /usage JSON output from agy'
+const MISSING_WS =
+  'Remembered workspace is missing and the usage launch depends on relative paths'
+const NO_CTX =
+  'Account launch context is not available; open a session or refresh discovery first'
 const S = z.string().nullish()
 const usageInputSchema = z.object({ dataDir: z.string().min(1) })
-const bucket = z.object({
+const bkt = z.object({
   id: S,
   name: S,
   window: S,
@@ -31,17 +43,17 @@ const bucket = z.object({
   remaining_fraction: z.number().finite().nullish(),
   reset_time: S,
 })
-const grp = z.object({ name: z.string().min(1), buckets: z.array(bucket) })
-const groupsSchema = z.object({
+const grp = z.object({ name: z.string().min(1), buckets: z.array(bkt) })
+const envSchema = z.object({
   status: S,
   response: S,
   command: z.object({ data: z.object({ groups: z.array(grp) }) }).nullish(),
 })
-const BAD_JSON = 'Unexpected /usage JSON output from agy'
-export function parseUsage(stdout: string) {
-  let p: z.infer<typeof groupsSchema>
+
+export function usageWindows(stdout: string) {
+  let p: z.infer<typeof envSchema>
   try {
-    p = groupsSchema.parse(JSON.parse(stdout))
+    p = envSchema.parse(JSON.parse(stdout))
   } catch (cause) {
     throw new Error(BAD_JSON, { cause })
   }
@@ -52,46 +64,36 @@ export function parseUsage(stdout: string) {
     )
   }
   if (!p.command) throw new Error(BAD_JSON)
-  return p.command.data.groups.map(({ name, buckets }) => ({
-    name,
-    buckets: buckets.flatMap((b) => {
-      const w = b.window?.trim() ?? ''
-      const id = b.id?.trim() || w
-      if (b.disabled === true || !id) return []
-      return [
-        {
-          id,
-          name: b.name?.trim() || w || id,
-          window: w,
-          remainingFraction: b.remaining_fraction ?? undefined,
-          resetTime: b.reset_time?.trim() ?? '',
-        },
-      ]
-    }),
-  }))
-}
-const clampPct = (r?: number) =>
-  r === undefined ? null : Math.round(Math.max(0, Math.min(1, 1 - r)) * 100)
-const ORD: Record<string, number> = { '5h': 0, weekly: 1 }
-export function usageWindows(stdout: string) {
-  return parseUsage(stdout).flatMap(({ name, buckets }) => {
-    const id = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_|_$/g, '')
-    const scope = { id, label: SCOPE_LBL[name] ?? name }
+  return p.command.data.groups.flatMap(({ name, buckets }) => {
+    const scope = {
+      id: name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, ''),
+      label: SCOPE_LBL.get(name) ?? name,
+    }
     return buckets
-      .toSorted((a, b) => (ORD[a.window] ?? 2) - (ORD[b.window] ?? 2))
-      .map((b) => {
-        const pct = clampPct(b.remainingFraction)
-        const resetsAt =
-          !b.resetTime || Date.parse(b.resetTime) <= 0 ? null : b.resetTime
+      .flatMap((b) => {
+        const w = b.window?.trim() ?? '',
+          id = b.id?.trim() || w
+        return b.disabled === true || !id ? [] : [{ b, w, id }]
+      })
+      .toSorted((a, b) => (ORD.get(a.w) ?? 2) - (ORD.get(b.w) ?? 2))
+      .map(({ b, w, id }) => {
+        const r = b.remaining_fraction
+        const pct =
+          r == null ? null : Math.round(Math.max(0, Math.min(1, 1 - r)) * 100)
+        const rt = b.reset_time?.trim() ?? ''
         return u.windowFromReportedDuration({
-          durationSeconds: DUR[b.window] ?? null,
+          durationSeconds: DUR.get(w) ?? null,
           scope,
-          unknown: { id: b.id, label: b.name, shortLabel: b.window || b.id },
+          unknown: {
+            id,
+            label: b.name?.trim() || w || id,
+            shortLabel: w || id,
+          },
           utilizationPct: pct,
-          resetsAt,
+          resetsAt: !rt || Date.parse(rt) <= 0 ? null : rt,
           summary: true,
           tone: u.toneFromUsedPct(pct),
         })
@@ -105,18 +107,18 @@ const realDir = async (d: string) =>
 export async function readLoggedEmail(dataDir: string) {
   const base = await realDir(dataDir)
   if (!base) return
-  const logDir = join(base, 'log')
-  const list: [string, number][] = []
+  const logDir = join(base, 'log'),
+    list: [string, number][] = []
   if ((await lstat(logDir))?.isDirectory())
     for (const n of await fs.readdir(logDir))
       if (/^(?:cli|acp-server)-.*\.log$/.test(n)) {
-        const p = join(logDir, n)
-        const s = await lstat(p)
+        const p = join(logDir, n),
+          s = await lstat(p)
         if (s?.isFile()) list.push([p, s.mtimeMs])
       }
   list.sort((a, b) => b[1] - a[1]).splice(10)
-  const cli = join(base, 'cli.log')
-  const ms = await fs.stat(cli).catch(() => undefined)
+  const cli = join(base, 'cli.log'),
+    ms = await fs.stat(cli).catch(() => undefined)
   if (ms?.isFile()) list.push([cli, ms.mtimeMs])
   const seen = new Map<string, number>()
   for (const [p, mt] of list) {
@@ -145,15 +147,15 @@ export async function readLoggedEmail(dataDir: string) {
 }
 const hasToken = async (dir: string) => {
   const b = await realDir(dir)
-  const s = b && (await lstat(join(b, 'antigravity-oauth-token')))
-  return Boolean(s && s.isFile() && s.size > 0)
+  const s = b ? await lstat(join(b, 'antigravity-oauth-token')) : undefined
+  return Boolean(s?.isFile() && s.size > 0)
 }
 function usageArgs(args: readonly string[]) {
   const out: string[] = []
   let droppedAcp = false
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
-    if (pre.DATA_DIR_FLAGS.has(a)) {
+    if (pre.DATA_DIR_FLAG_RE.test(a)) {
       out.push(a)
       if (args[i + 1] && !args[i + 1].startsWith('-')) out.push(args[++i])
     } else if (!droppedAcp && a === 'acp') droppedAcp = true
@@ -182,7 +184,6 @@ function runUsageCommand(cmd: string, args: string[], env: Env, cwd?: string) {
   return new Promise<RunRes>((resolve) => {
     let [done, stdout, stderr] = [false, '', '']
     const pipes = [child.stdout, child.stderr]
-    const closePipes = () => pipes.forEach((s) => s?.destroy())
     pipes.forEach((s) => s?.setEncoding('utf8').on('error', () => {}))
     const exited = new Promise((r) =>
       child.exitCode !== null || child.signalCode !== null
@@ -190,20 +191,21 @@ function runUsageCommand(cmd: string, args: string[], env: Env, cwd?: string) {
         : child.once('exit', r).once('error', r),
     )
     const claim = () => (done ? false : ((done = true), clearTimeout(t), true))
-    const finish = (r: RunRes) => claim() && resolve(r)
+    const kill = async () => {
+      if (process.platform === 'win32' || !child.pid)
+        return void (await terminateProcess(child).catch(() => {}))
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        try {
+          child.kill('SIGKILL')
+        } catch {}
+      }
+    }
     const abort = async (error: string) => {
       if (!claim()) return
-      if (process.platform === 'win32' || !child.pid)
-        await terminateProcess(child).catch(() => {})
-      else
-        try {
-          process.kill(-child.pid, 'SIGKILL')
-        } catch {
-          try {
-            child.kill('SIGKILL')
-          } catch {}
-        }
-      closePipes()
+      await kill()
+      pipes.forEach((s) => s?.destroy())
       await Promise.race([
         exited,
         new Promise((r) => setTimeout(r, 250).unref()),
@@ -226,17 +228,20 @@ function runUsageCommand(cmd: string, args: string[], env: Env, cwd?: string) {
         void abort('Authentication required; run agy to sign in')
     })
     child.once('error', (e) => {
-      closePipes()
-      finish({ ok: false, error: c.formatErrorMessage(e) })
+      pipes.forEach((s) => s?.destroy())
+      if (claim()) resolve({ ok: false, error: c.formatErrorMessage(e) })
     })
     child.once('close', (code, sig) => {
-      if (code === 0 && !sig) return finish({ ok: true, stdout })
+      if (!claim()) return
+      if (code === 0 && !sig) return resolve({ ok: true, stdout })
       const st = code !== null ? `code ${code}` : `signal ${sig ?? 'unknown'}`
       const d = stderr.trim()
-      const noQuota =
-        code === 2 && !sig ? extractNoQuota(stdout, stderr) : undefined
-      const error = `${cmd} exited (${st})${d ? `: ${d}` : ''}`
-      finish({ ok: false, error, noQuota })
+      resolve({
+        ok: false,
+        error: `${cmd} exited (${st})${d ? `: ${d}` : ''}`,
+        noQuota:
+          code === 2 && !sig ? extractNoQuota(stdout, stderr) : undefined,
+      })
     })
   })
 }
@@ -251,15 +256,16 @@ export class AgyUsageSource {
     this.envOverride = opts?.env
   }
   private baseEnv = () =>
-    this.envOverride ? { ...this.envOverride } : c.definedProcessEnv()
+    this.envOverride
+      ? { ...this.envOverride }
+      : c.mergeEnv(process.env, undefined, false)
   tier = (dir: string) => this.tiers.get(dir)
   rememberTier = (dir: string, tier?: string) =>
     void (tier === undefined
       ? this.tiers.delete(dir)
       : c.setBounded(this.tiers, dir, tier, 100))
   remember(launch?: ProviderLaunch, env: Env = {}, cwd?: string) {
-    const home = pre.resolveHome(this.baseEnv())
-    const dir = pre.dataDirectory(launch, env, cwd, home)
+    const dir = pre.dataDirectory(launch, env, cwd, this.baseEnv())
     this.discovered.delete(dir)
     c.setBounded(this.remembered, dir, { launch, env: { ...env }, cwd }, 100)
     return dir
@@ -267,13 +273,13 @@ export class AgyUsageSource {
   async discover(scope: u.UsageScope): Promise<u.UsageAccount[]> {
     if (scope.kind === 'session' && !AGY_IDS.includes(scope.provider)) return []
     const sEnv = scope.kind === 'session' ? scope.env : undefined
-    const home = pre.resolveHome(this.baseEnv())
-    const dirOf = (l?: ProviderLaunch, e: c.EnvMap = {}, cwd?: string) =>
-      pre.dataDirectory(l, e, cwd, home)
+    const base = this.baseEnv()
+    const dirOf = (l?: ProviderLaunch, e?: c.EnvMap, cwd?: string) =>
+      pre.dataDirectory(l, e, cwd, base)
     const sDir = scope.launch ? dirOf(scope.launch, sEnv) : undefined
     const remHit = () =>
       [...this.remembered]
-        .reverse()
+        .toReversed()
         .find(([d, v]) => dirOf(v.launch, sEnv, v.cwd) === d)?.[0]
     const dirs = sEnv
       ? [sDir ?? remHit() ?? dirOf(undefined, sEnv)]
@@ -281,13 +287,17 @@ export class AgyUsageSource {
     const out: u.UsageAccount[] = []
     for (const dir of new Set(dirs)) {
       const email = await readLoggedEmail(dir)
-      const rem = this.remembered.has(dir)
       const inScope = scope.launch !== undefined && dir === sDir
-      if (!email && !rem && !inScope && !(await hasToken(dir))) {
+      if (
+        !email &&
+        !this.remembered.has(dir) &&
+        !inScope &&
+        !(await hasToken(dir))
+      ) {
         this.discovered.delete(dir)
         continue
       }
-      if (!rem) {
+      if (!this.remembered.has(dir)) {
         const launch = inScope ? scope.launch : this.discovered.get(dir)?.launch
         const env = sEnv ? { ...sEnv } : undefined
         launch || env
@@ -309,25 +319,24 @@ export class AgyUsageSource {
     const noQ = (detail: string) => u.unavailable({ kind: 'no_quota', detail })
     const { dataDir: dir } = usageInputSchema.parse(raw)
     const base = this.baseEnv()
-    const home = pre.resolveHome(base)
     const entry = this.remembered.get(dir) ?? this.discovered.get(dir)
-    if (!entry && dir !== pre.dataDirectory(undefined, {}, undefined, home))
-      return err(
-        'Account launch context is not available; open a session or refresh discovery first',
-      )
+    if (
+      !entry &&
+      dir !== pre.dataDirectory(undefined, undefined, undefined, base)
+    )
+      return err(NO_CTX)
     const { launch, env: eEnv, cwd: eCwd } = entry ?? {}
     const [cmd, args0] = [launch?.command ?? 'agy', launch?.args ?? []]
     const env = c.mergeEnv(launch?.env ?? base, eEnv)
     try {
-      let cwd = eCwd
-      if (cwd && !(await pre.isExistingDir(cwd))) {
-        const ctx = { command: cmd, args: args0, env }
-        if (!pre.isCwdIndependentLaunch(cwd, home, ctx, {}, home))
-          throw new Error(
-            'Remembered workspace is missing and the usage launch depends on relative paths',
-          )
-        cwd = home
-      }
+      const l = { command: cmd, args: args0, env }
+      const cwd = eCwd
+        ? await pre
+            .resolveSpawnCwd(eCwd, l, { baseEnv: base, allowMissingCwd: true })
+            .catch(() => {
+              throw new Error(MISSING_WS)
+            })
+        : undefined
       const run = await runUsageCommand(cmd, usageArgs(args0), env, cwd)
       if (!run.ok) return run.noQuota ? noQ(run.noQuota) : err(run.error)
       const windows = usageWindows(run.stdout)

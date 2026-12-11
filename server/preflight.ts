@@ -10,15 +10,21 @@ import * as c from './common.ts'
 
 type Launch = p.ProviderLaunch
 type Env = c.EnvMap
-const GEMINI_DIR_FLAGS = ['--gemini-dir', '--gemini_dir']
-const APP_DATA_FLAGS = ['--app-data-dir', '--app_data_dir']
-export const DATA_DIR_FLAGS = new Set([...GEMINI_DIR_FLAGS, ...APP_DATA_FLAGS])
+export const DATA_DIR_FLAG_RE =
+  /^--(?:gemini-dir|gemini_dir|app-data-dir|app_data_dir)$/
 const statusCache = new Map<string, number>()
 const pending = new Map<string, Promise<p.ProviderStatus>>()
 const verRe = /v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?/
 const verOutRe = new RegExp(`\\b${verRe.source}\\b`)
 const parseVer = (o: { stdout: string; stderr: string }) =>
   `${o.stdout}\n${o.stderr}`.match(verOutRe)?.[0]
+const runVer = (cmd: string, env?: Env, signal?: AbortSignal) =>
+  execCommand(cmd, ['--version'], {
+    env: env ? { ...env } : undefined,
+    timeout: 5000,
+    maxBuffer: 8192,
+    signal,
+  })
 
 export function agyVersionDiagnostic(version?: string) {
   const m = version?.match(verRe)
@@ -33,25 +39,23 @@ const readEnv = (e: Env | undefined, k: string) =>
   Object.entries(e ?? {}).find(
     ([n, v]) => v && n.toLowerCase() === k.toLowerCase(),
   )?.[1]
-export const resolveHome = (env?: Env, lEnv?: Env, fb?: string) =>
-  [env, lEnv]
+export const resolveHome = (...envs: (Env | undefined)[]) =>
+  envs
     .flatMap((e) => [readEnv(e, 'HOME'), readEnv(e, 'USERPROFILE')])
-    .find(Boolean) ??
-  (fb || homedir())
-type FpOpts = { platform?: NodeJS.Platform; fallbackHome?: string; env?: Env }
-export async function binaryFingerprint(launch?: Launch, opts?: FpOpts) {
-  const isWin = (opts?.platform ?? process.platform) === 'win32'
-  const env = c.mergeEnv(launch?.env ?? process.env, opts?.env, isWin)
-  const pe = `.exe;${readEnv(env, 'PATHEXT') ?? '.exe;.cmd;.bat;.com'}`
+    .find(Boolean) ?? homedir()
+
+async function binaryFingerprint(launch?: Launch, platform?: NodeJS.Platform) {
+  const isWin = (platform ?? process.platform) === 'win32'
+  const env = c.mergeEnv(launch?.env ?? process.env, undefined, isWin)
   const exts = isWin
     ? [
         ...new Set(
-          pe
+          `.exe;${readEnv(env, 'PATHEXT') ?? '.exe;.cmd;.bat;.com'}`
             .toLowerCase()
             .split(';')
-            .flatMap((s) =>
-              (s = s.trim()) ? [s[0] === '.' ? s : `.${s}`] : [],
-            ),
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((s) => (s[0] === '.' ? s : `.${s}`)),
         ),
       ]
     : []
@@ -59,10 +63,10 @@ export async function binaryFingerprint(launch?: Launch, opts?: FpOpts) {
     for (const f of xs)
       try {
         if (!isWin) await fs.access(f, constants.X_OK)
-        const real = await fs.realpath(f)
-        const st = await fs.stat(real, { bigint: true })
+        const r = await fs.realpath(f),
+          st = await fs.stat(r, { bigint: true })
         if (st.isFile())
-          return `${real}:${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`
+          return `${r}:${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`
       } catch {}
   }
   const probe = (b: string) =>
@@ -73,31 +77,32 @@ export async function binaryFingerprint(launch?: Launch, opts?: FpOpts) {
     )
   const cmd = launch?.command ?? 'agy'
   if (isAbsolute(cmd) || /[/\\]/.test(cmd)) return probe(cmd)
-  const delim = opts?.platform ? (isWin ? ';' : ':') : delimiter
+  const delim = platform ? (isWin ? ';' : ':') : delimiter
   for (const raw of (readEnv(env, 'PATH') ?? '').split(delim)) {
     const dir = (isWin ? raw.trim() : raw).replace(/^"|"$/g, '')
     const hit = dir && (await probe(join(dir, cmd)))
     if (hit) return hit
   }
   if (cmd !== 'agy' && !(isWin && /^agy(?:\.exe)?$/i.test(cmd))) return
-  const home = resolveHome(env, undefined, opts?.fallbackHome)
-  const local = readEnv(env, 'LOCALAPPDATA')
-  const wb = join('agy', 'bin', 'agy.exe')
-  const fbs = isWin
-    ? [...(local ? [join(local, wb)] : []), join(home, 'AppData', 'Local', wb)]
-    : [join(home, '.local', 'bin', 'agy')]
-  return first(new Set(fbs))
+  const home = resolveHome(env),
+    local = readEnv(env, 'LOCALAPPDATA'),
+    wb = join('agy', 'bin', 'agy.exe')
+  return first(
+    new Set(
+      isWin
+        ? [
+            ...(local ? [join(local, wb)] : []),
+            join(home, 'AppData', 'Local', wb),
+          ]
+        : [join(home, '.local', 'bin', 'agy')],
+    ),
+  )
 }
 export async function inspectInstallation(
   ctx: p.ProviderInstallationContext,
 ): Promise<p.ProviderInspection> {
   if (!ctx.launch?.resolved) return { status: 'not_installed' }
-  const out = await execCommand(ctx.launch.command, ['--version'], {
-    env: ctx.launch.env,
-    timeout: 5000,
-    maxBuffer: 8192,
-    signal: ctx.signal,
-  })
+  const out = await runVer(ctx.launch.command, ctx.launch.env, ctx.signal)
   const v = parseVer(out) ?? out.stdout.trim().split('\n')[0]?.trim()
   return v ? { status: 'installed', version: v } : { status: 'installed' }
 }
@@ -120,7 +125,7 @@ export async function providerStatus(launch?: Launch) {
     statusCache.delete(key),
     withNote({ available: false, diagnostic })
   )
-  const probe = execCommand(cmd, ['--version'], { env, timeout: 5000 }).then(
+  const probe = runVer(cmd, env).then(
     (out) => {
       const d = agyVersionDiagnostic(parseVer(out))
       if (d) return fail(d)
@@ -136,54 +141,59 @@ export async function providerStatus(launch?: Launch) {
   void probe.finally(() => pending.get(key) === probe && pending.delete(key))
   return probe
 }
-
-function hashLaunchKey(launch?: Launch, env: Env = {}, fp?: string) {
-  const sorted = Object.entries(
-    c.mergeEnv(launch?.env ?? process.env, env),
-  ).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-  const json = JSON.stringify([
-    launch?.command ?? 'agy',
-    launch?.args ?? ['acp'],
-    sorted,
-    ...(fp !== undefined ? [fp] : []),
-  ])
-  return createHash('sha256').update(json).digest('hex')
+export async function resolveCatalogCacheKey(
+  launch?: Launch,
+  platform?: NodeJS.Platform,
+) {
+  const fp = await binaryFingerprint(launch, platform)
+  const env = Object.entries(c.mergeEnv(launch?.env ?? process.env)).sort(
+    ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+  )
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        launch?.command ?? 'agy',
+        launch?.args ?? ['acp'],
+        env,
+        ...(fp ? [fp] : []),
+      ]),
+    )
+    .digest('hex')
 }
-export const catalogCacheKey = (launch?: Launch, fp?: string) =>
-  hashLaunchKey(launch, {}, fp || undefined)
-export const resolveCatalogCacheKey = async (launch?: Launch, opts?: FpOpts) =>
-  catalogCacheKey(launch, await binaryFingerprint(launch, opts))
-
-function cliFlag(args: readonly string[], names: string[], def: string) {
+function cliFlag(args: readonly string[], re: RegExp, def: string) {
   let val = def
   args.forEach((a, i) => {
     const eq = a.indexOf('=')
-    if (eq > 0 && names.includes(a.slice(0, eq)) && eq + 1 < a.length)
+    if (eq > 0 && re.test(a.slice(0, eq)) && eq + 1 < a.length)
       val = a.slice(eq + 1)
-    else if (names.includes(a) && args[i + 1] && !args[i + 1].startsWith('-'))
+    else if (re.test(a) && args[i + 1] && !args[i + 1].startsWith('-'))
       val = args[i + 1]
   })
   return val
 }
-const geminiDir = (l?: Launch, e: Env = {}, fb?: string) =>
+const geminiDir = (l?: Launch, e?: Env, base?: Env) =>
   cliFlag(
     l?.args ?? [],
-    GEMINI_DIR_FLAGS,
-    join(resolveHome(e, l?.env, fb), '.gemini'),
+    /^--gemini[-_]dir$/,
+    join(resolveHome(e, l?.env, base), '.gemini'),
   )
-export const isExistingDir = (dir: string) =>
-  fs.stat(dir).then(
+const isDir = (d: string) =>
+  fs.stat(d).then(
     (s) => s.isDirectory(),
     () => false,
   )
 export function dataDirectory(
   l?: Launch,
-  e: Env = {},
+  e?: Env,
   cwd = process.cwd(),
-  fb?: string,
+  base?: Env,
 ) {
-  const g = geminiDir(l, e, fb)
-  const app = cliFlag(l?.args ?? [], APP_DATA_FLAGS, 'antigravity-cli')
+  const g = geminiDir(l, e, base)
+  const app = cliFlag(
+    l?.args ?? [],
+    /^--(?:app-data-dir|app_data_dir)$/,
+    'antigravity-cli',
+  )
   if (isAbsolute(g)) return resolve(g, app)
   try {
     return resolve(realpathSync.native(cwd), g, app)
@@ -191,31 +201,16 @@ export function dataDirectory(
     return resolve(cwd, g, app)
   }
 }
-export function isCwdIndependentLaunch(
-  cwd: string,
-  fbCwd: string,
-  l?: Launch,
-  e: Env = {},
-  fb?: string,
-) {
-  const cmd = l?.command ?? 'agy'
-  return (
-    (isAbsolute(cmd) || !/[/\\]/.test(cmd)) &&
-    (cwd === fbCwd || isAbsolute(geminiDir(l, e, fb)))
-  )
-}
-type CwdOpts = { env?: Env; fallbackHome?: string; allowMissingCwd?: boolean }
+type CwdOpts = { env?: Env; baseEnv?: Env; allowMissingCwd?: boolean }
 export async function resolveSpawnCwd(cwd?: string, l?: Launch, o?: CwdOpts) {
-  const env = o?.env ?? {}
-  const fb = resolveHome(env, l?.env, o?.fallbackHome)
-  const target = cwd ?? fb
-  if (await isExistingDir(target)) return target
-  if (
-    o?.allowMissingCwd &&
-    cwd !== undefined &&
-    (await isExistingDir(fb)) &&
-    isCwdIndependentLaunch(cwd, fb, l, env, o.fallbackHome)
-  )
+  const fb = resolveHome(o?.env, l?.env, o?.baseEnv),
+    target = cwd ?? fb
+  if (await isDir(target)) return target
+  const cmd = l?.command ?? 'agy'
+  const indep =
+    (isAbsolute(cmd) || !/[/\\]/.test(cmd)) &&
+    (cwd === fb || isAbsolute(geminiDir(l, o?.env, o?.baseEnv)))
+  if (o?.allowMissingCwd && cwd !== undefined && indep && (await isDir(fb)))
     return fb
   throw new Error(`Working directory does not exist: ${target}`)
 }
@@ -231,8 +226,8 @@ export async function removeSessionArtifacts(appData: string, id: string) {
     const dir = join(appData, sub)
     if (!(await stat(dir))?.isDirectory()) continue
     for (const name of names) {
-      const path = join(dir, name)
-      const info = await stat(path)
+      const path = join(dir, name),
+        info = await stat(path)
       if (!info) continue
       if (info.isSymbolicLink())
         throw new Error(`Refusing to remove symlink: ${path}`)

@@ -1,1225 +1,720 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import type * as acp from '@agentclientprotocol/sdk/unstable'
+import type { ProviderEvent } from '@getpaseo/plugin/server/provider'
+import { readSubagents, TranscriptReader } from '../server/brain-store.ts'
 import {
-  PROVIDER_CAPABILITIES,
-  type ProviderConfigChanges,
-  type ProviderEvent,
-  type ProviderInput,
-} from '@getpaseo/plugin/server/provider'
-import { readSubagents, TranscriptReader } from '../server/brain-io.ts'
-import { createProvider } from '../server/provider.ts'
-import { SessionManager } from '../server/session.ts'
-import { AgyUsageSource } from '../server/usage.ts'
+  appendTranscript as app,
+  genericStep as gen,
+  plannerStep as pln,
+  systemStep as sys,
+  userStep as usr,
+  writeInbox as wrInbox,
+  writeSubagent as wrSub,
+  writeTranscript as wr,
+} from './brain-fixtures.ts'
 import {
-  collectProviderEvents,
-  createEventCollector,
-  createSignalGate,
-  isolatedEnv,
+  acpMsg as msg,
+  acpUser as uMsg,
+  createFakeAcp,
+  createProviderHarness,
+  createSessionHarness,
+  defaultConfigOptions,
+  deferred,
+  deq,
+  END,
+  eq,
+  eventsOf,
+  promptText,
+  type FakeAcpHarness,
+  type FakeAcpRuntime,
 } from './helpers.ts'
 
-const createReloadGate = (dir: string) => createSignalGate(dir, 'reload.sock')
+const NATIVE = '33333333-3333-4333-8333-333333333333'
+const STALE = '44444444-4444-4444-8444-444444444444'
+const PERS = { version: 1 as const, data: { sessionId: NATIVE } }
+type PH = Awaited<ReturnType<typeof createProviderHarness>>
+type MgrOpts = NonNullable<
+  Parameters<typeof createSessionHarness>[1]
+>['managerOptions']
 
-/** Connect a provider to interrupt-acp.ts and record its events. */
-async function connect(
-  home: string,
-  timeoutMs = 5000,
-  extraEnv: Record<string, string> = {},
-) {
-  const env = isolatedEnv(home, extraEnv)
-  const provider = await createProvider(new AgyUsageSource({ env })).connect({
-    versions: [1],
-    capabilities: PROVIDER_CAPABILITIES,
-    launch: {
-      command: process.execPath,
-      args: [fileURLToPath(new URL('./interrupt-acp.ts', import.meta.url))],
-      env,
-    },
+const baseCfg = () =>
+  defaultConfigOptions({
+    model: 'small',
+    models: [
+      ['small', 'small'],
+      ['large', 'large'],
+    ],
   })
-  const { events, wait } = collectProviderEvents(provider)
-  const until = (predicate: (event: ProviderEvent) => boolean) =>
-    wait(predicate, timeoutMs)
-  /** Runtime start and exit records written by interrupt-acp.ts. */
-  const log = async () =>
-    (await readFile(join(home, 'runtime.jsonl'), 'utf8'))
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line))
-  return { provider, events, until, log }
-}
-
-function assistantMessages(events: readonly ProviderEvent[]): string[] {
-  return events
-    .filter(
-      (event): event is Extract<ProviderEvent, { type: 'timeline.item' }> =>
-        event.type === 'timeline.item',
-    )
-    .map((event) => event.item)
-    .filter(
-      (
-        item,
-      ): item is Extract<
-        Extract<ProviderEvent, { type: 'timeline.item' }>['item'],
-        { type: 'assistant_message' }
-      > => item.type === 'assistant_message',
-    )
-    .map((item) => item.text)
-}
-
-async function terminateLoggedProcesses(
-  log: () => Promise<Array<{ event?: string; pid?: number }>>,
-) {
-  for (const row of (await log()).filter((row) => row.event === 'start')) {
-    if (typeof row.pid !== 'number') continue
-    try {
-      process.kill(row.pid, 'SIGTERM')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
-    }
-  }
-}
-
-async function assertInterruptStopsBackground(opts: {
-  mode: 'plan' | 'full-access'
-  expectedNativeMode: 'plan' | 'accept-edits'
-  expectedFullAccess: boolean
-}) {
-  const home = await mkdtemp(join(tmpdir(), 'agy-interrupt-'))
-  const { provider, events, until } = await connect(home, 5000)
-  const prompt = (text: string) =>
-    provider.send({
-      type: 'session.prompt',
-      sessionId: 's',
-      prompt: {
-        clientMessageId: text,
-        delivery: 'auto',
-        input: { type: 'message', content: [{ type: 'text', text }] },
-      },
-    })
-  try {
-    await provider.send({
-      type: 'session.open',
-      requestId: 'open',
-      sessionId: 's',
-      history: 'replay',
-      config: {
-        cwd: home,
-        env: {},
-        mcpServers: {
-          test: { type: 'stdio', command: 'test-mcp', args: ['preserve'] },
-        },
-        settings: {},
-        persist: true,
-        model: 'large',
-        thinkingOption: 'high',
-        mode: opts.mode,
-        systemPrompt: 'preserve system prompt',
-      },
-    })
-    await until((event) => event.type === 'session.ready')
-    await prompt('background')
-    await until(
-      (event) =>
-        event.type === 'timeline.item' &&
-        event.item.type === 'assistant_message' &&
-        event.item.text === 'WAITING',
-    )
-    await provider.send({
-      type: 'session.interrupt',
-      requestId: 'interrupt',
-      sessionId: 's',
-    })
-    await until(
-      (event) =>
-        event.type === 'request.completed' && event.requestId === 'interrupt',
-    )
-    await until(
-      (event) => event.type === 'session.turn' && event.state === 'canceled',
-    )
-    await prompt('next')
-    await until(
-      (event) => event.type === 'session.turn' && event.state === 'completed',
-    )
-    const log = (await readFile(join(home, 'runtime.jsonl'), 'utf8'))
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line))
-    const created = log.find((row) => row.event === 'new')
-    const loaded = log.find((row) => row.event === 'load')
-    assert.ok(created)
-    assert.ok(loaded)
-    assert.equal(log.filter((row) => row.event === 'new').length, 1)
-    assert.equal(log.filter((row) => row.event === 'load').length, 1)
-    assert.notEqual(
-      loaded.pid,
-      created.pid,
-      'interrupt must replace the runtime that owns background tasks',
-    )
-    assertPidExited(log, created.pid)
-    assert.equal(
-      log.some((row) => row.event === 'exit' && row.pid === loaded.pid),
-      false,
-    )
-    const createdStart = log.find(
-      (row) => row.event === 'start' && row.pid === created.pid,
-    )
-    const loadedStart = log.find(
-      (row) => row.event === 'start' && row.pid === loaded.pid,
-    )
-    assert.ok(createdStart)
-    assert.ok(loadedStart)
-    assert.equal(createdStart.fullAccess, opts.expectedFullAccess)
-    assert.equal(loadedStart.fullAccess, opts.expectedFullAccess)
-    assert.equal(loaded.nativeId, created.nativeId)
-    const { sessionId: _sessionId, ...loadParams } = loaded.params
-    assert.deepEqual(
-      loadParams,
-      created.params,
-      'reload must preserve MCP and system prompt configuration',
-    )
-    const prompts = log.filter((row) => row.event === 'prompt')
-    assert.equal(prompts.length, 2)
-    assert.equal(prompts[0].pid, created.pid)
-    assert.equal(prompts[1].pid, loaded.pid)
-    assert.deepEqual(prompts[1].config, prompts[0].config)
-    assert.deepEqual(prompts[1].config, {
-      model: 'large',
-      thought_level: 'high',
-      mode: opts.expectedNativeMode,
-    })
-    assert.equal(prompts[0].fullAccess, opts.expectedFullAccess)
-    assert.equal(prompts[1].fullAccess, opts.expectedFullAccess)
-    assert.deepEqual(assistantMessages(events), ['WAITING', 'NEW_REPLY'])
-    assert.equal(
-      events.some(
-        (event) =>
-          event.type === 'session.runtime_failed' ||
-          event.type === 'request.failed' ||
-          (event.type === 'session.turn' && event.state === 'failed'),
-      ),
-      false,
-    )
-    assert.ok(
-      events.some(
-        (event) =>
-          event.type === 'timeline.item' &&
-          event.item.type === 'tool_call' &&
-          event.item.callId === 'call-background' &&
-          event.item.status === 'canceled',
-      ),
-    )
-    return log
-  } finally {
-    await provider.close()
-    await rm(home, { recursive: true, force: true })
-  }
-}
-
-test('interrupt stops native background owner and restores plan session without history replay', async () => {
-  await assertInterruptStopsBackground({
-    mode: 'plan',
-    expectedNativeMode: 'plan',
-    expectedFullAccess: false,
-  })
-})
-
-test('interrupt stops native background owner and restores full-access session without history replay', async () => {
-  const log = await assertInterruptStopsBackground({
-    mode: 'full-access',
-    expectedNativeMode: 'accept-edits',
-    expectedFullAccess: true,
-  })
-  assert.deepEqual(log.find((row) => row.event === 'permission').outcome, {
-    outcome: 'selected',
-    optionId: 'allow',
-  })
-})
-
-test(
-  'closing during interruption cannot start a replacement runtime after session.closed',
-  { timeout: 10_000 },
-  async () => {
-    const home = await mkdtemp(join(tmpdir(), 'agy-interrupt-close-'))
-    const { provider, until, log } = await connect(home)
-    try {
-      await provider.send({
-        type: 'session.open',
-        requestId: 'open',
-        sessionId: 's',
-        history: 'skip',
-        config: {
-          cwd: home,
-          env: {},
-          mcpServers: {},
-          settings: {},
-          persist: true,
-        },
-      })
-      await until((event) => event.type === 'session.ready')
-      await provider.send({
-        type: 'session.prompt',
-        sessionId: 's',
-        prompt: {
-          clientMessageId: 'background',
-          delivery: 'auto',
-          input: {
-            type: 'message',
-            content: [{ type: 'text', text: 'background' }],
-          },
-        },
-      })
-      await until(
-        (event) =>
-          event.type === 'timeline.item' &&
-          event.item.type === 'assistant_message' &&
-          event.item.text === 'WAITING',
-      )
-      await provider.send({
-        type: 'session.interrupt',
-        requestId: 'interrupt',
-        sessionId: 's',
-      })
-      await provider.send({
-        type: 'session.close',
-        requestId: 'close',
-        sessionId: 's',
-      })
-      await until((event) => event.type === 'session.closed')
-      const closedLog = await log()
-      await until(
-        (event) =>
-          event.type === 'request.completed' && event.requestId === 'interrupt',
-      )
-      const finalLog = await log()
-      const created = finalLog.find((row) => row.event === 'new')
-      assert.ok(created)
-      assert.equal(finalLog.filter((row) => row.event === 'new').length, 1)
-      assert.equal(
-        finalLog.some((row) => row.event === 'load' || row.event === 'resume'),
-        false,
-        'a closed session must not reload into a replacement runtime',
-      )
-      assert.deepEqual(
-        finalLog.filter((row) => row.event !== 'start'),
-        closedLog.filter((row) => row.event !== 'start'),
-        'a closed session must not launch another runtime',
-      )
-      assertPidExited(finalLog, created.pid)
-    } finally {
-      try {
-        await provider.close()
-      } finally {
-        await terminateLoggedProcesses(log)
-        await rm(home, { recursive: true, force: true })
-      }
-    }
-  },
-)
-
-test('interrupt without active background work uses native session/cancel fast path without relaunching', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-interrupt-fast-'))
-  const { provider, until } = await connect(home)
-  try {
-    await provider.send({
-      type: 'session.open',
-      requestId: 'open',
-      sessionId: 's',
-      history: 'skip',
-      config: {
-        cwd: home,
-        env: {},
-        mcpServers: {},
-        settings: {},
-        persist: true,
-      },
-    })
-    await until((event) => event.type === 'session.ready')
-    await provider.send({
-      type: 'session.interrupt',
-      requestId: 'interrupt',
-      sessionId: 's',
-    })
-    await until(
-      (event) =>
-        event.type === 'request.completed' && event.requestId === 'interrupt',
-    )
-    await until(
-      (event) =>
-        event.type === 'session.commands' &&
-        event.commands.some((command) => command.name === 'cancel-ack'),
-    )
-    const log = (await readFile(join(home, 'runtime.jsonl'), 'utf8'))
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line))
-    const created = log.find((row) => row.event === 'new')
-    assert.ok(created)
-    assert.equal(log.filter((row) => row.event === 'new').length, 1)
-    assert.equal(
-      log.some((row) => row.event === 'cancel' && row.pid === created.pid),
-      true,
-    )
-    assert.equal(
-      log.some((row) => row.event === 'exit' && row.pid === created.pid),
-      false,
-    )
-    assert.equal(
-      log.some((row) => row.event === 'load' || row.event === 'resume'),
-      false,
-    )
-  } finally {
-    await provider.close()
-    await rm(home, { recursive: true, force: true })
-  }
-})
-
-function openReq(
-  sessionId: string,
-  cwd: string,
-  opts?: {
-    requestId?: string
-    history?: 'skip' | 'replay'
-    nativeId?: string
-    mode?: 'default' | 'accept-edits' | 'plan' | 'full-access'
-    model?: string
-    thinkingOption?: string
-  },
-): Extract<ProviderInput, { type: 'session.open' }> {
-  return {
-    type: 'session.open',
-    requestId: opts?.requestId ?? `open-${sessionId}`,
-    sessionId,
-    history: opts?.history ?? 'skip',
-    ...(opts?.nativeId
-      ? {
-          persistence: {
-            version: 1 as const,
-            data: { sessionId: opts.nativeId },
-          },
-        }
-      : {}),
-    config: {
-      cwd,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-      ...(opts?.model ? { model: opts.model } : {}),
-      ...(opts?.thinkingOption ? { thinkingOption: opts.thinkingOption } : {}),
-      ...(opts?.mode ? { mode: opts.mode } : {}),
-    },
-  }
-}
-
-function promptReq(
-  sessionId: string,
-  text: string,
-  clientMessageId = text,
-): Extract<ProviderInput, { type: 'session.prompt' }> {
-  return {
-    type: 'session.prompt',
-    sessionId,
-    prompt: {
-      clientMessageId,
-      delivery: 'auto',
-      input: { type: 'message', content: [{ type: 'text', text }] },
-    },
-  }
-}
-
-const interruptReq = (sessionId: string, requestId: string) => ({
-  type: 'session.interrupt' as const,
-  requestId,
-  sessionId,
-})
-
-const configureReq = (
-  sessionId: string,
-  requestId: string,
-  changes: ProviderConfigChanges,
-) => ({
-  type: 'session.configure' as const,
-  requestId,
-  sessionId,
-  changes,
-})
-
-const closeReq = (sessionId: string, requestId: string) => ({
-  type: 'session.close' as const,
-  requestId,
-  sessionId,
-})
-
-const assistantText = (text: string) => (event: ProviderEvent) =>
-  event.type === 'timeline.item' &&
-  event.item.type === 'assistant_message' &&
-  event.item.text === text
-
-const turnEvent =
-  (
-    sessionId: string,
-    state: 'started' | 'completed' | 'canceled' | 'failed',
-    nth = 1,
-    events?: readonly ProviderEvent[],
-  ) =>
-  (event: ProviderEvent) =>
-    event.type === 'session.turn' &&
-    event.sessionId === sessionId &&
-    event.state === state &&
-    (!events ||
-      events.filter(
-        (e) =>
-          e.type === 'session.turn' &&
-          e.sessionId === sessionId &&
-          e.state === state,
-      ).length === nth)
-
-async function assertCanStop(
-  conn: {
-    provider: { send: (input: ProviderInput) => Promise<void> }
-    until: (
-      predicate: (event: ProviderEvent) => boolean,
-    ) => Promise<ProviderEvent>
-  },
-  sessionId: string,
-  requestId: string,
-  canStop: boolean,
-) {
-  await conn.provider.send({
-    type: 'session.can_stop_runtime',
-    requestId,
-    sessionId,
-  })
-  assert.deepEqual(
-    await conn.until(
-      (event) =>
-        event.type === 'session.can_stop_runtime' &&
-        event.requestId === requestId,
-    ),
-    { type: 'session.can_stop_runtime', requestId, sessionId, canStop },
+const bgStep = (i: number, tid: string) =>
+  gen(i, `Tool is running as a background task with task id: ${tid}`, 'RUNNING')
+const waitA = (h: PH, text: string) =>
+  h.waitForEvent(
+    (e) =>
+      e.type === 'timeline.item' &&
+      e.item.type === 'assistant_message' &&
+      e.item.text === text,
   )
-}
-
-function assertPidExited(
-  entries: ReadonlyArray<{ event?: string; pid?: number }>,
-  pid: number,
-) {
-  assert.ok(entries.some((row) => row.event === 'exit' && row.pid === pid))
-  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
-}
-
-function assertNoFailures(events: readonly ProviderEvent[]) {
-  assert.equal(
-    events.some(
-      (event) =>
-        event.type === 'session.runtime_failed' ||
-        event.type === 'request.failed' ||
-        (event.type === 'session.turn' && event.state === 'failed'),
+const turnIs =
+  (sid: string, state: string, nth = 1, evs?: readonly ProviderEvent[]) =>
+  (e: ProviderEvent) =>
+    e.type === 'session.turn' &&
+    e.sessionId === sid &&
+    e.state === state &&
+    (!evs ||
+      eventsOf(evs, 'session.turn', sid).filter((x) => x.state === state)
+        .length === nth)
+const reqDone = (id: string) => (e: ProviderEvent) =>
+  e.type === 'request.completed' && e.requestId === id
+const hasM = (a: FakeAcpHarness, ...ms: string[]) =>
+  a.calls.some((c) => ms.includes(c.method))
+const cntM = (a: FakeAcpHarness, ...ms: string[]) =>
+  a.calls.filter((c) => ms.includes(c.method)).length
+const rtSt = (a: FakeAcpHarness) =>
+  a.runtimes.map((r) => [r.closed, r.fullAccess])
+const noFail = (evs: readonly ProviderEvent[]) =>
+  eq(
+    evs.some(
+      (e) =>
+        e.type === 'session.runtime_failed' ||
+        e.type === 'request.failed' ||
+        (e.type === 'session.turn' && e.state === 'failed'),
     ),
     false,
   )
-}
 
-async function tempHome(prefix: string) {
-  return mkdtemp(join(tmpdir(), prefix))
-}
-
-test('interrupt returns while reload is gated, serializes queued configure and prompt, fences stale artifacts, and uses in-place cancel afterwards', async (t) => {
-  const home = await tempHome('agy-interrupt-gate-')
-  const gate = await createReloadGate(home)
-  const conn = await connect(home, 5000, { AGY_RELOAD_GATE: gate.socketPath })
-  t.after(async () => {
-    gate.release()
-    await gate.close()
-    await conn.provider.close()
-    await rm(home, { recursive: true, force: true })
+async function canStop(h: PH, sid: string, rid: string, want: boolean) {
+  await h.send({
+    type: 'session.can_stop_runtime',
+    requestId: rid,
+    sessionId: sid,
   })
-  await conn.provider.send(
-    openReq('s', home, {
-      requestId: 'open',
-      model: 'small',
-      thinkingOption: 'low',
-      mode: 'plan',
-    }),
+  const ev = await h.waitForEvent(
+    (e) => e.type === 'session.can_stop_runtime' && e.requestId === rid,
   )
-  await conn.until((event) => event.type === 'session.ready')
-  await conn.provider.send(promptReq('s', 'stale-everything'))
-  await conn.until(assistantText('WAITING_STALE'))
-  await conn.provider.send(interruptReq('s', 'interrupt'))
-  await conn.until(
-    (event) =>
-      event.type === 'request.completed' && event.requestId === 'interrupt',
-  )
-  await conn.until(turnEvent('s', 'canceled'))
-  assert.equal(await gate.entered, 'load')
+  deq(ev, {
+    type: 'session.can_stop_runtime',
+    requestId: rid,
+    sessionId: sid,
+    canStop: want,
+  })
+}
 
-  await conn.provider.send(
-    configureReq('s', 'cfg', {
-      mode: 'full-access',
+async function seedBg(
+  root: string,
+  text: string,
+  id: string | undefined,
+  cmd: string,
+  tid: string,
+  reply: string,
+) {
+  const call = {
+    ...(id ? { id } : {}),
+    name: 'run_command',
+    args: { CommandLine: cmd },
+  }
+  await wr(root, NATIVE, [
+    usr(0, text),
+    pln(1, { toolCalls: [call] }),
+    bgStep(2, tid),
+    pln(3, reply),
+  ])
+}
+
+async function seedStale(root: string) {
+  await wrSub(root, NATIVE, STALE, {
+    spawnStepIndex: 1,
+    spawnCallId: 'inv-stale',
+    initRead: false,
+  })
+  await wr(root, STALE, [
+    sys(0, NATIVE, 'stale'),
+    pln(1, { status: 'RUNNING' }),
+  ])
+  await wrInbox(root, NATIVE, {
+    id: 'm1',
+    sender: STALE,
+    content: 'unread',
+    read: false,
+  })
+  await wrInbox(root, NATIVE, {
+    id: 'm2',
+    sender: STALE,
+    content: 'deficit',
+    read: true,
+  })
+  const calls = [
+    { id: 'bg-stale', name: 'run_command', args: { CommandLine: 'bg' } },
+    {
+      id: 'cron-stale',
+      name: 'schedule',
+      args: { CronExpression: '0 * * * *', IsDaemon: true, Prompt: 't' },
+    },
+    { id: 'inv-stale', name: 'invoke_subagent', args: { Role: 'R' } },
+  ]
+  await wr(root, NATIVE, [
+    usr(0, 'stale-everything'),
+    pln(1, { toolCalls: calls }),
+    bgStep(2, `${NATIVE}/task-stale\n`),
+    bgStep(3, `${NATIVE}/cron-stale\n`),
+    gen(4, `Launched subagent conversationId=${STALE}`),
+    pln(5, 'WAITING_STALE'),
+  ])
+}
+
+type AcpOpts = {
+  loadSession?: boolean
+  resume?: boolean
+  failReload?: boolean
+  reloadGate?: { entered: (k: string) => void; wait: Promise<void> }
+  onPerm?: (r: acp.RequestPermissionResponse) => void
+}
+
+function makeAcp(getRoot: () => string, opts: AcpOpts = {}) {
+  let seq = 10
+  const cancels = new Map<number, () => void>()
+  const prompts: Array<{
+    runtimeId: number
+    text: string
+    fullAccess: boolean
+    config: Record<string, string>
+  }> = []
+  const snap = (rt: FakeAcpRuntime) =>
+    Object.fromEntries(
+      rt.configOptions.map((o) => [
+        o.id,
+        o.type === 'select' ? o.currentValue : '',
+      ]),
+    )
+  const reload =
+    (kind: 'load' | 'resume') => async (_p: unknown, rt: FakeAcpRuntime) => {
+      opts.reloadGate?.entered(kind)
+      if (opts.reloadGate) await opts.reloadGate.wait
+      if (opts.failReload) throw new Error('Simulated reload failure')
+      if (kind === 'load') {
+        await rt.emitUpdate(uMsg('old'))
+        await rt.emitUpdate(msg('HISTORY_REPLAY'))
+      }
+      rt.emitCommands([])
+      return { configOptions: structuredClone(rt.configOptions) }
+    }
+  const acp = createFakeAcp({
+    nativeId: NATIVE,
+    loadSession: opts.loadSession ?? true,
+    resume: opts.resume ?? false,
+    configOptions: baseCfg,
+    availableCommands: [],
+    loadSessionHandler: reload('load'),
+    resumeSession: reload('resume'),
+    cancel: async (_p, rt) => {
+      cancels.get(rt.id)?.()
+      cancels.delete(rt.id)
+      await rt.emitUpdate({
+        sessionUpdate: 'available_commands_update',
+        availableCommands: [{ name: 'cancel-ack', description: 'ack' }],
+      })
+    },
+    prompt: async (params, rt) => {
+      const text = promptText(params)
+      const root = getRoot()
+      prompts.push({
+        runtimeId: rt.id,
+        text,
+        fullAccess: rt.fullAccess,
+        config: snap(rt),
+      })
+      await rt.emitUpdate(uMsg(text))
+      if (text === 'background' || text === 'settle-bg') {
+        const s = text === 'settle-bg'
+        const reply = s ? 'WAITING_SETTLE' : 'WAITING'
+        await seedBg(
+          root,
+          text,
+          s ? 'call-settle' : undefined,
+          'bg',
+          s ? 'task-settle' : 'task-1',
+          reply,
+        )
+        await rt.emitUpdate({
+          sessionUpdate: 'tool_call',
+          toolCallId: s ? 'call-settle' : 'call-background',
+          title: 'bg',
+          rawInput: { CommandLine: 'bg' },
+          status: 'in_progress',
+        })
+        await rt.emitUpdate(msg(reply))
+      } else if (text === 'stale-everything') {
+        await seedStale(root)
+        await rt.emitUpdate(msg('WAITING_STALE'))
+      } else if (text === 'enter-plan-bg') {
+        const m = rt.configOptions.find((o) => o.id === 'mode')!
+        if (m.type === 'select') m.currentValue = 'plan'
+        await rt.emitUpdate({
+          sessionUpdate: 'config_option_update',
+          configOptions: structuredClone(rt.configOptions),
+        })
+        await seedBg(
+          root,
+          text,
+          'bg-plan',
+          'bg plan',
+          `${NATIVE}/task-plan\n`,
+          'ENTERED_PLAN_BG',
+        )
+        await rt.emitUpdate(msg('ENTERED_PLAN_BG'))
+      } else if (text === 'ignore-cancel' || text === 'hang') {
+        await app(root, NATIVE, [usr(seq++, text)])
+        await rt.emitUpdate(msg(text === 'hang' ? 'HANGING' : 'IGNORE_CANCEL'))
+        if (text === 'ignore-cancel') await new Promise<void>(() => {})
+        await new Promise<void>((r) => cancels.set(rt.id, r))
+        return { stopReason: 'cancelled' as const }
+      } else {
+        if (rt.fullAccess) {
+          const optsP = [
+            { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+          ]
+          opts.onPerm?.(
+            await rt.requestPermission({
+              toolCall: { toolCallId: 'p', title: 'probe', rawInput: {} },
+              options: optsP,
+            }),
+          )
+        }
+        await app(root, NATIVE, [usr(seq, text), pln(seq + 1, 'NEW_REPLY')])
+        seq += 2
+        await rt.emitUpdate(msg('NEW_REPLY'))
+      }
+      return END
+    },
+  })
+  return { acp, prompts }
+}
+
+async function setupP(t: TestContext, opts: AcpOpts = {}) {
+  let root = ''
+  const { acp, prompts } = makeAcp(() => root, opts)
+  const h = await createProviderHarness(t, { acp })
+  root = h.brainRoot
+  return { h, acp, prompts }
+}
+
+async function setupS(t: TestContext, opts: AcpOpts = {}, mgr?: MgrOpts) {
+  let root = ''
+  const { acp, prompts } = makeAcp(() => root, opts)
+  const h = await createSessionHarness(t, { acp, managerOptions: mgr })
+  root = h.brainRoot
+  return { h, acp, prompts }
+}
+
+async function intCancel(h: PH, sid: string, rid: string, nth = 1) {
+  await h.interrupt({ sessionId: sid, requestId: rid })
+  await h.waitForEvent(reqDone(rid))
+  await h.waitForEvent(turnIs(sid, 'canceled', nth, h.events))
+}
+
+async function startGated(
+  t: TestContext,
+  opts: AcpOpts & {
+    sid?: string
+    config?: Record<string, unknown>
+    wantKind: string
+  },
+) {
+  const ent = deferred<string>()
+  const rel = deferred<void>()
+  t.after(() => rel.resolve())
+  const sid = opts.sid ?? 's'
+  const res = await setupP(t, {
+    ...opts,
+    reloadGate: { entered: ent.resolve, wait: rel.promise },
+  })
+  await res.h.openReady({ sessionId: sid, config: opts.config })
+  await res.h.prompt('stale-everything', { sessionId: sid })
+  await waitA(res.h, 'WAITING_STALE')
+  await intCancel(res.h, sid, 'int-1')
+  eq(await ent.promise, opts.wantKind)
+  return { ...res, release: rel }
+}
+
+function makeGate<A extends unknown[], R>(
+  t: TestContext,
+  fb: (...a: A) => Promise<R>,
+  gated: () => Promise<R>,
+) {
+  let armed = false
+  const ent = deferred<void>()
+  const gate = deferred<void>()
+  t.after(() => gate.resolve())
+  return {
+    arm: () => (armed = true),
+    entered: ent.promise,
+    release: () => gate.resolve(),
+    fn: async (...a: A): Promise<R> => {
+      if (!armed) return fb(...a)
+      armed = false
+      ent.resolve()
+      await gate.promise
+      return gated()
+    },
+  }
+}
+
+class GatedReader extends TranscriptReader {
+  private readonly match: string
+  private readonly onMatch: () => Promise<void>
+  constructor(match: string, onMatch: () => Promise<void>) {
+    super()
+    this.match = match
+    this.onMatch = onMatch
+  }
+  override async read(root: string, id: string) {
+    const res = await super.read(root, id)
+    if (res.rows.some((r) => r.content === this.match)) await this.onMatch()
+    return res
+  }
+}
+
+async function assertStopsBg(
+  t: TestContext,
+  mode: 'plan' | 'full-access',
+  nativeMode: 'plan' | 'accept-edits',
+  full: boolean,
+) {
+  let perm: acp.RequestPermissionResponse | undefined
+  const { h, acp, prompts } = await setupP(t, { onPerm: (r) => (perm = r) })
+  await h.openReady({
+    history: 'replay',
+    config: {
+      mcpServers: { test: { type: 'stdio', command: 'test-mcp', args: ['p'] } },
       model: 'large',
       thinkingOption: 'high',
-    }),
+      mode,
+      systemPrompt: 'preserve system prompt',
+    },
+  })
+  await h.prompt('background')
+  await waitA(h, 'WAITING')
+  await intCancel(h, 's', 'interrupt')
+  await h.prompt('next')
+  await h.waitForEvent(turnIs('s', 'completed'))
+  deq(rtSt(acp), [
+    [true, full],
+    [false, full],
+  ])
+  const newCall = acp.calls.find((c) => c.method === 'newSession')!
+  const loadParams = acp.calls.find((c) => c.method === 'loadSession')!
+    .params as Record<string, unknown>
+  const { sessionId, ...loadRest } = loadParams
+  eq(sessionId, acp.runtimes[0].sessionId)
+  deq(loadRest, newCall.params)
+  deq(
+    prompts.map((p) => p.runtimeId),
+    [1, 2],
   )
-  await conn.provider.send(promptReq('s', 'next'))
-  await conn.until(turnEvent('s', 'started', 2, conn.events))
-  assert.equal(
-    conn.events.some(
-      (event) =>
-        event.type === 'request.completed' && event.requestId === 'cfg',
-    ),
-    false,
+  deq(prompts[1].config, {
+    model: 'large',
+    thought_level: 'high',
+    mode: nativeMode,
+  })
+  deq(h.assistantTexts(), ['WAITING', 'NEW_REPLY'])
+  noFail(h.events)
+  assert.ok(
+    h
+      .tools()
+      .some((x) => x.callId === 'call-background' && x.status === 'canceled'),
   )
+  return perm
+}
 
-  gate.release()
-  await conn.until(
-    (event) => event.type === 'request.completed' && event.requestId === 'cfg',
-  )
-  await conn.until(turnEvent('s', 'completed'))
+test('interrupt stops native background owner and restores plan and full-access sessions without history replay', async (t) => {
+  await assertStopsBg(t, 'plan', 'plan', false)
+  const perm = await assertStopsBg(t, 'full-access', 'accept-edits', true)
+  deq(perm?.outcome, { outcome: 'selected', optionId: 'allow' })
+})
 
-  const entries = await conn.log()
-  const prompts = entries.filter((row) => row.event === 'prompt')
-  assert.equal(prompts.length, 2)
-  assert.equal(prompts[1].text, 'next')
-  assert.equal(prompts[1].fullAccess, true)
-  assert.deepEqual(prompts[1].config, {
+test('closing during interruption or epoch update never spawns a replacement runtime', async (t) => {
+  const { h, acp } = await setupP(t)
+  await h.openReady()
+  await h.prompt('background')
+  await waitA(h, 'WAITING')
+  await h.interrupt({ requestId: 'int' })
+  await h.closeSession('s', 'close')
+  await h.waitForEvent((e) => e.type === 'session.closed')
+  await h.waitForEvent(reqDone('int'))
+  deq(rtSt(acp), [[true, false]])
+  eq(hasM(acp, 'loadSession', 'resumeSession'), false)
+
+  const epGate = makeGate(t, readSubagents, async () => [])
+  const ep = await setupS(
+    t,
+    {},
+    { hasActiveBackgroundWork: async () => true, readSubagents: epGate.fn },
+  )
+  await ep.h.open({ sessionId: 's-ep' })
+  epGate.arm()
+  const intP = ep.h.interrupt({ sessionId: 's-ep' })
+  await epGate.entered
+  await ep.h.closeSession('s-ep')
+  epGate.release()
+  await intP
+  eq(eventsOf(ep.h.events, 'session.closed', 's-ep').length, 1)
+  deq(rtSt(ep.acp), [[true, false]])
+})
+
+test('interrupt without active background work uses native session/cancel fast path without relaunching', async (t) => {
+  const { h, acp } = await setupP(t)
+  await h.openReady()
+  await h.interrupt({ requestId: 'int' })
+  await h.waitForEvent(reqDone('int'))
+  await h.waitForEvent(
+    (e) =>
+      e.type === 'session.commands' &&
+      e.commands.some((c) => c.name === 'cancel-ack'),
+  )
+  deq(rtSt(acp), [[false, false]])
+  eq(hasM(acp, 'cancel'), true)
+  eq(hasM(acp, 'loadSession', 'resumeSession'), false)
+})
+
+test('interrupt returns while reload is gated, serializes queued configure/prompt, fences stale artifacts, and uses in-place cancel afterwards', async (t) => {
+  const { h, acp, prompts, release } = await startGated(t, {
+    config: { model: 'small', thinkingOption: 'low', mode: 'plan' },
+    wantKind: 'load',
+  })
+  await h.configure(
+    { mode: 'full-access', model: 'large', thinkingOption: 'high' },
+    { requestId: 'cfg' },
+  )
+  await h.prompt('next')
+  await h.waitForEvent(turnIs('s', 'started', 2, h.events))
+  eq(h.events.some(reqDone('cfg')), false)
+
+  release.resolve()
+  await h.waitForEvent(reqDone('cfg'))
+  await h.waitForEvent(turnIs('s', 'completed'))
+  eq(prompts[1].text, 'next')
+  eq(prompts[1].fullAccess, true)
+  deq(prompts[1].config, {
     model: 'large',
     thought_level: 'high',
     mode: 'accept-edits',
   })
+  await canStop(h, 's', 'can-stop', true)
 
-  await assertCanStop(conn, 's', 'can-stop', true)
-
-  const activePid = prompts[1].pid
-  const preHangLifecycleCount = entries.filter(
-    (row) =>
-      row.event === 'new' || row.event === 'load' || row.event === 'resume',
-  ).length
-  const preHangFullAccessStarts = entries.filter(
-    (row) => row.event === 'start' && row.fullAccess === true,
-  ).length
-  await conn.provider.send(promptReq('s', 'hang'))
-  await conn.until(assistantText('HANGING'))
-  await conn.provider.send(interruptReq('s', 'interrupt-hang'))
-  await conn.until(
-    (event) =>
-      event.type === 'request.completed' &&
-      event.requestId === 'interrupt-hang',
-  )
-  await conn.until(turnEvent('s', 'canceled', 2, conn.events))
-  const afterHangEntries = await conn.log()
-  const hangPrompt = afterHangEntries.find(
-    (row) => row.event === 'prompt' && row.text === 'hang',
-  )
-  assert.ok(hangPrompt)
-  assert.equal(hangPrompt.pid, activePid)
-  assert.equal(
-    afterHangEntries.some(
-      (row) => row.event === 'cancel' && row.pid === activePid,
-    ),
-    true,
-  )
-  assert.equal(
-    afterHangEntries.some(
-      (row) => row.event === 'exit' && row.pid === activePid,
-    ),
-    false,
-  )
-  assert.equal(
-    afterHangEntries.filter(
-      (row) =>
-        row.event === 'new' || row.event === 'load' || row.event === 'resume',
-    ).length,
-    preHangLifecycleCount,
-  )
-  assert.equal(
-    afterHangEntries.filter(
-      (row) => row.event === 'start' && row.fullAccess === true,
-    ).length,
-    preHangFullAccessStarts,
+  const rtId = prompts[1].runtimeId
+  const rtCount = acp.runtimes.length
+  await h.prompt('hang')
+  await waitA(h, 'HANGING')
+  await intCancel(h, 's', 'int-hang', 2)
+  eq(acp.runtimes.length, rtCount)
+  eq(acp.runtimes[rtId - 1].closed, false)
+  assert.ok(
+    acp.calls.some((c) => c.method === 'cancel' && c.runtimeId === rtId),
   )
 })
 
 test('interrupt prefers session/resume, cancels queued prompt before reload finishes, and reopen fences stale Brain state', async (t) => {
-  const home = await tempHome('agy-interrupt-resume-')
-  const gate = await createReloadGate(home)
-  const first = await connect(home, 5000, {
-    AGY_RESUME_CAP: '1',
-    AGY_RELOAD_GATE: gate.socketPath,
+  const {
+    h: first,
+    acp: acp1,
+    prompts,
+    release,
+  } = await startGated(t, {
+    sid: 's1',
+    resume: true,
+    wantKind: 'resume',
   })
-  let second: Awaited<ReturnType<typeof connect>> | undefined
-  let third: Awaited<ReturnType<typeof connect>> | undefined
-  t.after(async () => {
-    gate.release()
-    await gate.close()
-    await first.provider.close()
-    await second?.provider.close()
-    await third?.provider.close()
-    await rm(home, { recursive: true, force: true })
-  })
-  await first.provider.send(openReq('s1', home, { requestId: 'open-1' }))
-  await first.until((event) => event.type === 'session.ready')
-  await first.provider.send(promptReq('s1', 'stale-everything'))
-  await first.until(assistantText('WAITING_STALE'))
-  await first.provider.send(interruptReq('s1', 'interrupt-1'))
-  await first.until(
-    (event) =>
-      event.type === 'request.completed' && event.requestId === 'interrupt-1',
-  )
-  await first.until(turnEvent('s1', 'canceled'))
-  assert.equal(await gate.entered, 'resume')
+  await first.prompt('aborted-queued', { sessionId: 's1' })
+  await first.waitForEvent(turnIs('s1', 'started', 2, first.events))
+  await intCancel(first, 's1', 'int-2', 2)
 
-  await first.provider.send(promptReq('s1', 'aborted-queued'))
-  await first.until(turnEvent('s1', 'started', 2, first.events))
-  await first.provider.send(interruptReq('s1', 'interrupt-2'))
-  await first.until(
-    (event) =>
-      event.type === 'request.completed' && event.requestId === 'interrupt-2',
-  )
-  await first.until(turnEvent('s1', 'canceled', 2, first.events))
-
-  gate.release()
-  await first.provider.send(promptReq('s1', 'after-resume'))
-  await first.until(turnEvent('s1', 'completed'))
-
-  const entries = await first.log()
-  assert.equal(
-    entries.some((row) => row.event === 'resume'),
-    true,
-  )
-  assert.equal(
-    entries.some((row) => row.event === 'load'),
+  release.resolve()
+  await first.prompt('after-resume', { sessionId: 's1' })
+  await first.waitForEvent(turnIs('s1', 'completed'))
+  eq(hasM(acp1, 'resumeSession'), true)
+  eq(hasM(acp1, 'loadSession'), false)
+  eq(
+    prompts.some((p) => p.text === 'aborted-queued'),
     false,
   )
-  assert.equal(
-    entries.some(
-      (row) => row.event === 'prompt' && row.text === 'aborted-queued',
-    ),
-    false,
-  )
-  assert.equal(
-    entries.some(
-      (row) => row.event === 'prompt' && row.text === 'after-resume',
-    ),
+  eq(
+    prompts.some((p) => p.text === 'after-resume'),
     true,
   )
+  await first.close()
 
-  await first.provider.close()
-  second = await connect(home, 5000, { AGY_RESUME_CAP: '1' })
-  await second.provider.send(
-    openReq('s2', home, {
-      requestId: 'open-2',
-      nativeId: '33333333-3333-4333-8333-333333333333',
-    }),
-  )
-  await second.until((event) => event.type === 'session.ready')
-  await assertCanStop(second, 's2', 'can-stop-reopen', true)
-  await second.provider.send(promptReq('s2', 'reopened-next'))
-  await second.until(turnEvent('s2', 'completed'))
-  await second.provider.close()
+  const env = { HOME: first.home }
+  const second = await createProviderHarness(t, {
+    cwd: first.home,
+    env,
+    acp: makeAcp(() => first.brainRoot, { resume: true }).acp,
+  })
+  await second.openReady({ sessionId: 's2', persistence: PERS })
+  await canStop(second, 's2', 'cs-reopen', true)
+  await second.prompt('reopened-next', { sessionId: 's2' })
+  await second.waitForEvent(turnIs('s2', 'completed'))
+  await second.close()
 
-  third = await connect(home, 5000)
-  await third.provider.send(
-    openReq('s3', home, {
-      requestId: 'open-3',
-      history: 'replay',
-      nativeId: '33333333-3333-4333-8333-333333333333',
-    }),
-  )
-  await third.until(
-    (event) => event.type === 'session.ready' && event.sessionId === 's3',
-  )
-  assert.equal(
-    third.events.some(
-      turnEvent('s3:child:44444444-4444-4444-8444-444444444444', 'canceled'),
-    ),
-    true,
-  )
-  await assertCanStop(third, 's3', 'can-stop-replay', true)
-
-  const beforeHangLogs = await third.log()
-  const loadCountBeforeHang = beforeHangLogs.filter(
-    (row) => row.event === 'load' || row.event === 'resume',
-  ).length
-  const cancelCountBeforeHang = beforeHangLogs.filter(
-    (row) => row.event === 'cancel',
-  ).length
-  await third.provider.send(promptReq('s3', 'hang'))
-  await third.until(assistantText('HANGING'))
-  await third.provider.send(interruptReq('s3', 'interrupt-hang'))
-  await third.until(
-    (event) =>
-      event.type === 'request.completed' &&
-      event.requestId === 'interrupt-hang',
-  )
-  await third.until(turnEvent('s3', 'canceled'))
-  const afterHangLogs = await third.log()
-  assert.equal(
-    afterHangLogs.filter(
-      (row) => row.event === 'load' || row.event === 'resume',
-    ).length,
-    loadCountBeforeHang,
-  )
-  assert.equal(
-    afterHangLogs.filter((row) => row.event === 'cancel').length,
-    cancelCountBeforeHang + 1,
-  )
+  const { acp: acp3 } = makeAcp(() => first.brainRoot)
+  const third = await createProviderHarness(t, {
+    cwd: first.home,
+    env,
+    acp: acp3,
+  })
+  await third.openReady({
+    sessionId: 's3',
+    history: 'replay',
+    persistence: PERS,
+  })
+  assert.ok(third.events.some(turnIs(`s3:child:${STALE}`, 'canceled')))
+  await canStop(third, 's3', 'cs-replay', true)
+  const loads = cntM(acp3, 'loadSession', 'resumeSession')
+  const cancels = cntM(acp3, 'cancel')
+  await third.prompt('hang', { sessionId: 's3' })
+  await waitA(third, 'HANGING')
+  await intCancel(third, 's3', 'int-hang')
+  eq(cntM(acp3, 'loadSession', 'resumeSession'), loads)
+  eq(cntM(acp3, 'cancel'), cancels + 1)
 })
 
 test('ignore-cancel fast-path timeout falls back to retire and reload, and non-reloadable ignore-cancel fails cleanly', async (t) => {
-  const homeA = await tempHome('agy-ignore-cancel-reload-')
-  const homeB = await tempHome('agy-ignore-cancel-no-reload-')
-  const reloadable = await connect(homeA, 5000)
-  const nonReloadable = await connect(homeB, 5000, { AGY_NO_RELOAD: '1' })
-  t.after(async () => {
-    await reloadable.provider.close()
-    await nonReloadable.provider.close()
-    await rm(homeA, { recursive: true, force: true })
-    await rm(homeB, { recursive: true, force: true })
-  })
+  const { h: ok, acp } = await setupP(t)
+  await ok.openReady({ sessionId: 's-ok' })
+  await ok.prompt('ignore-cancel', { sessionId: 's-ok' })
+  await waitA(ok, 'IGNORE_CANCEL')
+  await intCancel(ok, 's-ok', 'int-1')
+  await ok.prompt('after-ignore', { sessionId: 's-ok' })
+  await ok.waitForEvent(turnIs('s-ok', 'completed'))
+  await canStop(ok, 's-ok', 'cs-1', true)
+  eq(hasM(acp, 'loadSession'), true)
 
-  await reloadable.provider.send(
-    openReq('s-reload', homeA, { requestId: 'open-reloadable' }),
+  const { h: nr } = await setupP(t, { loadSession: false })
+  await nr.openReady({ sessionId: 's-nr' })
+  await nr.prompt('ignore-cancel', { sessionId: 's-nr' })
+  await waitA(nr, 'IGNORE_CANCEL')
+  await nr.interrupt({ sessionId: 's-nr', requestId: 'int-2' })
+  await nr.waitForEvent(
+    (e) => e.type === 'request.failed' && e.requestId === 'int-2',
   )
-  await reloadable.until((event) => event.type === 'session.ready')
-  await reloadable.provider.send(
-    promptReq('s-reload', 'ignore-cancel', 'ignore-1'),
-  )
-  await reloadable.until(assistantText('IGNORE_CANCEL'))
-  await reloadable.provider.send(interruptReq('s-reload', 'int-ignore-1'))
-  await reloadable.until(
-    (event) =>
-      event.type === 'request.completed' && event.requestId === 'int-ignore-1',
-  )
-  await reloadable.until(turnEvent('s-reload', 'canceled'))
-  await reloadable.provider.send(promptReq('s-reload', 'after-ignore-cancel'))
-  await reloadable.until(turnEvent('s-reload', 'completed'))
-  await assertCanStop(reloadable, 's-reload', 'can-stop-reloadable', true)
-  assert.equal(
-    (await reloadable.log()).some((row) => row.event === 'load'),
-    true,
-  )
-
-  await nonReloadable.provider.send(
-    openReq('s-no-reload', homeB, { requestId: 'open-no-reload' }),
-  )
-  await nonReloadable.until((event) => event.type === 'session.ready')
-  await nonReloadable.provider.send(
-    promptReq('s-no-reload', 'ignore-cancel', 'ignore-2'),
-  )
-  await nonReloadable.until(assistantText('IGNORE_CANCEL'))
-  await nonReloadable.provider.send(interruptReq('s-no-reload', 'int-ignore-2'))
-  await nonReloadable.until(
-    (event) =>
-      event.type === 'request.failed' && event.requestId === 'int-ignore-2',
-  )
-  await nonReloadable.until(
-    (event) =>
-      event.type === 'session.runtime_failed' &&
-      event.sessionId === 's-no-reload',
-  )
-  await nonReloadable.until(turnEvent('s-no-reload', 'failed'))
-  await assertCanStop(nonReloadable, 's-no-reload', 'can-stop-no-reload', true)
+  await nr.waitForEvent((e) => e.type === 'session.runtime_failed')
+  await nr.waitForEvent(turnIs('s-nr', 'failed'))
+  await canStop(nr, 's-nr', 'cs-2', true)
 })
 
 test('reload failure fails queued configure and prompt with root-cause diagnostic once', async (t) => {
-  const home = await tempHome('agy-reload-fail-')
-  const gate = await createReloadGate(home)
-  const conn = await connect(home, 5000, {
-    AGY_RELOAD_GATE: gate.socketPath,
-    AGY_FAIL_RELOAD: '1',
+  const { h, release } = await startGated(t, {
+    sid: 's-fail',
+    failReload: true,
+    wantKind: 'load',
   })
-  t.after(async () => {
-    gate.release()
-    await gate.close()
-    await conn.provider.close()
-    await rm(home, { recursive: true, force: true })
-  })
-  await conn.provider.send(openReq('s-fail', home, { requestId: 'open-fail' }))
-  await conn.until((event) => event.type === 'session.ready')
-  await conn.provider.send(
-    promptReq('s-fail', 'stale-everything', 'stale-fail'),
+  await h.configure(
+    { model: 'large' },
+    { sessionId: 's-fail', requestId: 'cfg-q' },
   )
-  await conn.until(assistantText('WAITING_STALE'))
-  await conn.provider.send(interruptReq('s-fail', 'int-fail-1'))
-  await conn.until(
-    (event) =>
-      event.type === 'request.completed' && event.requestId === 'int-fail-1',
-  )
-  await conn.until(turnEvent('s-fail', 'canceled'))
-  assert.equal(await gate.entered, 'load')
+  await h.prompt('prompt-q', { sessionId: 's-fail' })
+  await h.waitForEvent(turnIs('s-fail', 'started', 2, h.events))
 
-  await conn.provider.send(
-    configureReq('s-fail', 'cfg-queued', { model: 'large' }),
+  release.resolve()
+  const rtF = await h.waitForEvent((e) => e.type === 'session.runtime_failed')
+  const cfgF = await h.waitForEvent(
+    (e) => e.type === 'request.failed' && e.requestId === 'cfg-q',
   )
-  await conn.provider.send(promptReq('s-fail', 'prompt-queued'))
-  await conn.until(turnEvent('s-fail', 'started', 2, conn.events))
-
-  gate.release()
-  const runtimeFailed = await conn.until(
-    (event) => event.type === 'session.runtime_failed',
-  )
-  const cfgFailed = await conn.until(
-    (event) =>
-      event.type === 'request.failed' && event.requestId === 'cfg-queued',
-  )
-  const turnFailed = await conn.until(turnEvent('s-fail', 'failed'))
-  assert.equal(
-    conn.events.filter((event) => event.type === 'session.runtime_failed')
-      .length,
-    1,
-  )
-  assert.ok(runtimeFailed.type === 'session.runtime_failed')
-  assert.match(runtimeFailed.error.message, /Simulated reload failure/)
-  assert.ok(cfgFailed.type === 'request.failed')
+  const turnF = await h.waitForEvent(turnIs('s-fail', 'failed'))
+  eq(eventsOf(h.events, 'session.runtime_failed').length, 1)
+  assert.ok(rtF.type === 'session.runtime_failed')
+  assert.match(rtF.error.message, /Simulated reload failure/)
+  assert.ok(cfgF.type === 'request.failed')
   assert.match(
-    cfgFailed.error.message,
+    cfgF.error.message,
     /ACP runtime has exited; reopen the session.*Simulated reload failure/,
   )
-  assert.ok(turnFailed.type === 'session.turn' && turnFailed.state === 'failed')
-  assert.ok(turnFailed.error)
-  assert.match(turnFailed.error.message, /Simulated reload failure/)
+  assert.ok(turnF.type === 'session.turn' && turnF.state === 'failed')
+  assert.match(turnF.error?.message ?? '', /Simulated reload failure/)
 })
 
 test('retireAndRecover after native plan switch does not resurrect full-access skipPermissions', async (t) => {
-  const home = await tempHome('agy-native-plan-')
-  const conn = await connect(home, 5000)
-  t.after(async () => {
-    await conn.provider.close()
-    await rm(home, { recursive: true, force: true })
-  })
-  await conn.provider.send(
-    openReq('s-plan', home, { requestId: 'open-plan', mode: 'full-access' }),
-  )
-  await conn.until((event) => event.type === 'session.ready')
-  await conn.provider.send(promptReq('s-plan', 'enter-plan-bg'))
-  await conn.until(assistantText('ENTERED_PLAN_BG'))
-  await conn.provider.send(interruptReq('s-plan', 'int-plan'))
-  await conn.until(
-    (event) =>
-      event.type === 'request.completed' && event.requestId === 'int-plan',
-  )
-  await conn.until(turnEvent('s-plan', 'canceled'))
-  await conn.provider.send(promptReq('s-plan', 'after-plan-switch'))
-  await conn.until(turnEvent('s-plan', 'completed'))
-
-  const entries = await conn.log()
-  const created = entries.find((row) => row.event === 'new')
-  const loaded = entries.find((row) => row.event === 'load')
-  assert.ok(created)
-  assert.ok(loaded)
-  assert.notEqual(loaded.pid, created.pid)
-  assertPidExited(entries, created.pid)
-  const createdStart = entries.find(
-    (row) => row.event === 'start' && row.pid === created.pid,
-  )
-  const loadedStart = entries.find(
-    (row) => row.event === 'start' && row.pid === loaded.pid,
-  )
-  assert.ok(createdStart)
-  assert.ok(loadedStart)
-  assert.equal(createdStart.fullAccess, true)
-  assert.equal(loadedStart.fullAccess, false)
-  assert.equal(
-    entries.filter((row) => row.event === 'start' && row.fullAccess === true)
-      .length,
-    1,
-  )
-  const afterPrompt = entries.find(
-    (row) => row.event === 'prompt' && row.text === 'after-plan-switch',
-  )
-  assert.ok(afterPrompt)
-  assert.equal(afterPrompt.pid, loaded.pid)
-  assert.equal(afterPrompt.fullAccess, false)
-  assert.equal(afterPrompt.config.mode, 'plan')
+  const { h, acp, prompts } = await setupP(t)
+  await h.openReady({ sessionId: 's-plan', config: { mode: 'full-access' } })
+  await h.prompt('enter-plan-bg', { sessionId: 's-plan' })
+  await waitA(h, 'ENTERED_PLAN_BG')
+  await intCancel(h, 's-plan', 'int-plan')
+  await h.prompt('after-plan', { sessionId: 's-plan' })
+  await h.waitForEvent(turnIs('s-plan', 'completed'))
+  deq(rtSt(acp), [
+    [true, true],
+    [false, false],
+  ])
+  const after = prompts.find((p) => p.text === 'after-plan')!
+  eq(after.runtimeId, 2)
+  eq(after.fullAccess, false)
+  eq(after.config.mode, 'plan')
 })
 
-function createBooleanGate<TArgs extends unknown[], TReturn>(
-  fallback: (...args: TArgs) => Promise<TReturn>,
-  gatedResult: () => Promise<TReturn>,
-) {
-  let armed = false
-  let resolveEntered!: () => void
-  const entered = new Promise<void>((resolve) => {
-    resolveEntered = resolve
-  })
-  let releaseGate!: () => void
-  const gate = new Promise<void>((resolve) => {
-    releaseGate = resolve
-  })
-  return {
-    arm() {
-      armed = true
-    },
-    entered,
-    release() {
-      releaseGate()
-    },
-    fn: async (...args: TArgs): Promise<TReturn> => {
-      if (!armed) return fallback(...args)
-      armed = false
-      resolveEntered()
-      await gate
-      return gatedResult()
-    },
-  }
-}
+test('concurrent idle interrupt and full-access configure serialize cleanly across fast-path cancel and background-probe relaunch', async (t) => {
+  const fast = await setupS(t)
+  await fast.h.open({ sessionId: 's-f', config: { mode: 'plan' } })
+  await Promise.all([
+    fast.h.interrupt({ sessionId: 's-f' }),
+    fast.h.configure({ mode: 'full-access' }, { sessionId: 's-f' }),
+  ])
+  await fast.h.prompt('after-fast', { sessionId: 's-f' })
+  deq(rtSt(fast.acp), [
+    [true, false],
+    [false, true],
+  ])
+  eq(fast.prompts.find((p) => p.text === 'after-fast')?.fullAccess, true)
+  noFail(fast.h.events)
 
-class GatedSettleReader extends TranscriptReader {
-  private readonly onRead: (
-    rows: Awaited<ReturnType<TranscriptReader['read']>>['rows'],
-  ) => Promise<void>
+  const pGate = makeGate(
+    t,
+    async () => false,
+    async () => true,
+  )
+  const probe = await setupS(t, {}, { hasActiveBackgroundWork: pGate.fn })
+  await probe.h.open({ sessionId: 's-p', config: { mode: 'plan' } })
+  pGate.arm()
+  const intP = probe.h.interrupt({ sessionId: 's-p' })
+  await pGate.entered
+  const cfgP = probe.h.configure({ mode: 'full-access' }, { sessionId: 's-p' })
+  const prmP = probe.h.prompt('after-probe', { sessionId: 's-p' })
+  pGate.release()
+  await Promise.all([intP, cfgP, prmP])
+  deq(rtSt(probe.acp), [
+    [true, false],
+    [true, false],
+    [false, true],
+  ])
+  eq(probe.prompts.find((p) => p.text === 'after-probe')?.fullAccess, true)
+  noFail(probe.h.events)
+})
 
-  constructor(
-    onRead: (
-      rows: Awaited<ReturnType<TranscriptReader['read']>>['rows'],
-    ) => Promise<void>,
-  ) {
-    super()
-    this.onRead = onRead
-  }
-
-  override async read(root: string, nativeId: string) {
-    const result = await super.read(root, nativeId)
-    await this.onRead(result.rows)
-    return result
-  }
-}
-
-function createSettleReadGate() {
-  let armed = false
-  let resolveEntered!: () => void
-  const entered = new Promise<void>((resolve) => {
-    resolveEntered = resolve
-  })
-  let releaseGate!: () => void
-  const gate = new Promise<void>((resolve) => {
-    releaseGate = resolve
-  })
-  return {
-    arm() {
-      armed = true
-    },
-    entered,
-    release() {
-      releaseGate()
-    },
-    createTranscriptReader(): TranscriptReader {
-      return new GatedSettleReader(async (rows) => {
-        if (armed && rows.some((row) => row.content === 'WAITING_SETTLE')) {
-          armed = false
-          resolveEntered()
-          await gate
-        }
-      })
-    },
-  }
-}
-
-async function createSessionManagerHarness(
-  t: TestContext,
-  prefix: string,
-  opts?: {
-    extraEnv?: Record<string, string>
-    managerOptions?: Partial<ConstructorParameters<typeof SessionManager>[0]>
-  },
-) {
-  const home = await mkdtemp(join(tmpdir(), prefix))
-  const env = isolatedEnv(home, opts?.extraEnv)
-  const collector = createEventCollector()
-  const manager = new SessionManager({
-    launch: {
-      command: process.execPath,
-      args: [fileURLToPath(new URL('./interrupt-acp.ts', import.meta.url))],
-      env,
-    },
-    usage: new AgyUsageSource({ env }),
-    capabilities: PROVIDER_CAPABILITIES,
-    emit: collector.emit,
-    ...opts?.managerOptions,
-  })
-  t.after(async () => {
-    await manager.close()
-    await rm(home, { recursive: true, force: true })
-  })
-  const log = async () =>
-    (await readFile(join(home, 'runtime.jsonl'), 'utf8'))
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line))
-  return { home, collector, manager, log }
-}
-
-test(
-  'concurrent idle interrupt and full-access configure serialize cleanly across fast-path cancel and background-probe relaunch',
-  { timeout: 15_000 },
-  async (t) => {
-    const fast = await createSessionManagerHarness(t, 'agy-race-fast-')
-    await fast.manager.handle(
-      openReq('s-fast', fast.home, { requestId: 'open-fast', mode: 'plan' }),
-    )
-    await Promise.all([
-      fast.manager.handle(interruptReq('s-fast', 'int-fast-race')),
-      fast.manager.handle(
-        configureReq('s-fast', 'cfg-fast-race', { mode: 'full-access' }),
-      ),
-    ])
-    await fast.manager.handle(promptReq('s-fast', 'after-fast-race'))
-
-    const fastLog = await fast.log()
-    const fastStarts = fastLog.filter((row) => row.event === 'start')
-    assert.equal(fastStarts.length, 2)
-    assert.equal(fastStarts[0].fullAccess, false)
-    assert.equal(fastStarts[1].fullAccess, true)
-    assertPidExited(fastLog, fastStarts[0].pid)
-    const afterFastPrompt = fastLog.find(
-      (row) => row.event === 'prompt' && row.text === 'after-fast-race',
-    )
-    assert.ok(afterFastPrompt)
-    assert.equal(afterFastPrompt.fullAccess, true)
-    assertNoFailures(fast.collector.events)
-
-    const probeGate = createBooleanGate(
-      async () => false,
-      async () => true,
-    )
-    t.after(() => probeGate.release())
-    const probe = await createSessionManagerHarness(t, 'agy-race-probe-', {
-      managerOptions: { hasActiveBackgroundWork: probeGate.fn },
-    })
-    await probe.manager.handle(
-      openReq('s-probe', probe.home, { requestId: 'open-probe', mode: 'plan' }),
-    )
-    probeGate.arm()
-    const interrupting = probe.manager.handle(
-      interruptReq('s-probe', 'int-probe-race'),
-    )
-    await probeGate.entered
-    const configuring = probe.manager.handle(
-      configureReq('s-probe', 'cfg-probe-race', { mode: 'full-access' }),
-    )
-    const prompting = probe.manager.handle(
-      promptReq('s-probe', 'after-probe-race'),
-    )
-    probeGate.release()
-    await Promise.all([interrupting, configuring, prompting])
-
-    const probeLog = await probe.log()
-    const probeStarts = probeLog.filter((row) => row.event === 'start')
-    assert.equal(probeStarts.length, 3)
-    assert.equal(probeStarts[0].fullAccess, false)
-    assert.equal(probeStarts[1].fullAccess, false)
-    assert.equal(probeStarts[2].fullAccess, true)
-    assertPidExited(probeLog, probeStarts[0].pid)
-    assertPidExited(probeLog, probeStarts[1].pid)
-    const afterProbePrompt = probeLog.find(
-      (row) => row.event === 'prompt' && row.text === 'after-probe-race',
-    )
-    assert.ok(afterProbePrompt)
-    assert.equal(afterProbePrompt.fullAccess, true)
-    assertNoFailures(probe.collector.events)
-  },
-)
-
-test(
-  'closing session while replaceRuntime awaits updateRuntimeEpoch does not spawn a replacement runtime',
-  { timeout: 5000 },
-  async (t) => {
-    const epochGate = createBooleanGate(readSubagents, async () => [])
-    t.after(() => epochGate.release())
-    const { home, collector, manager, log } = await createSessionManagerHarness(
-      t,
-      'agy-close-epoch-',
-      {
-        managerOptions: {
-          hasActiveBackgroundWork: async () => true,
-          readSubagents: epochGate.fn,
-        },
-      },
-    )
-    await manager.handle(
-      openReq('s-epoch-close', home, { requestId: 'open-epoch-close' }),
-    )
-
-    epochGate.arm()
-    const interrupting = manager.handle(
-      interruptReq('s-epoch-close', 'int-epoch-close'),
-    )
-    await epochGate.entered
-    await manager.handle(closeReq('s-epoch-close', 'close-epoch'))
-    epochGate.release()
-    await interrupting
-
-    assert.equal(
-      collector.events.some(
-        (event) =>
-          event.type === 'session.closed' &&
-          event.sessionId === 's-epoch-close',
-      ),
-      true,
-    )
-    const entries = await log()
-    const starts = entries.filter((row) => row.event === 'start')
-    assert.equal(starts.length, 1)
-    assertPidExited(entries, starts[0].pid)
-  },
-)
-
-test(
-  'failed interrupt relaunch during post-RPC settleBrainTurn emits failed turn instead of canceled',
-  { timeout: 10_000 },
-  async (t) => {
-    const settleGate = createSettleReadGate()
-    t.after(() => settleGate.release())
-    const { home, collector, manager } = await createSessionManagerHarness(
-      t,
-      'agy-settle-fail-',
-      {
-        extraEnv: { AGY_NO_RELOAD: '1' },
-        managerOptions: {
-          observationPollIntervalMs: 60_000,
-          createTranscriptReader: settleGate.createTranscriptReader,
-        },
-      },
-    )
-    await manager.handle(
-      openReq('s-settle-fail', home, { requestId: 'open-settle-fail' }),
-    )
-
-    settleGate.arm()
-    const prompting = manager.handle(promptReq('s-settle-fail', 'settle-bg'))
-    await settleGate.entered
-    await assert.rejects(
-      manager.handle(interruptReq('s-settle-fail', 'int-settle-fail')),
-      /cannot reload after interruption/,
-    )
-    settleGate.release()
-    await prompting
-
-    assert.equal(
-      collector.events.some(
-        (event) =>
-          event.type === 'session.runtime_failed' &&
-          event.sessionId === 's-settle-fail',
-      ),
-      true,
-    )
-    const turnEnd = collector.events.find(
-      (event) =>
-        event.type === 'session.turn' &&
-        event.sessionId === 's-settle-fail' &&
-        event.state !== 'started',
-    )
-    assert.ok(
-      turnEnd && turnEnd.type === 'session.turn' && turnEnd.state === 'failed',
-    )
-    assert.ok(turnEnd.error)
-    assert.match(turnEnd.error.message, /cannot reload after interruption/)
-    assert.equal(
-      collector.events.some(turnEvent('s-settle-fail', 'canceled')),
-      false,
-    )
-  },
-)
+test('failed interrupt relaunch during post-RPC settleBrainTurn emits failed turn instead of canceled', async (t) => {
+  const gate = makeGate(
+    t,
+    async () => {},
+    async () => {},
+  )
+  const reader = () => new GatedReader('WAITING_SETTLE', gate.fn)
+  const { h } = await setupS(
+    t,
+    { loadSession: false },
+    { observationPollIntervalMs: 60_000, createTranscriptReader: reader },
+  )
+  await h.open({ sessionId: 's-settle' })
+  gate.arm()
+  const prompting = h.prompt('settle-bg', { sessionId: 's-settle' })
+  await gate.entered
+  await assert.rejects(
+    h.interrupt({ sessionId: 's-settle' }),
+    /cannot reload after interruption/,
+  )
+  gate.release()
+  await prompting
+  eq(eventsOf(h.events, 'session.runtime_failed', 's-settle').length, 1)
+  const turnEnd = eventsOf(h.events, 'session.turn', 's-settle').find(
+    (e) => e.state !== 'started',
+  )
+  assert.ok(turnEnd?.state === 'failed')
+  assert.match(turnEnd.error?.message ?? '', /cannot reload after interruption/)
+  eq(h.events.some(turnIs('s-settle', 'canceled')), false)
+})

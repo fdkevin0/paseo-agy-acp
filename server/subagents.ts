@@ -7,7 +7,7 @@ import {
   readSubagents,
   type SubagentRecord,
   type TranscriptReader,
-} from './brain-io.ts'
+} from './brain-store.ts'
 import { watchBrain, type BrainWatchHandle } from './brain.ts'
 
 export const isSubagentMessage = (name: string) => isTool(name, 'send_message')

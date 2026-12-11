@@ -5,6 +5,24 @@ import * as c from './common.ts'
 type ToolId = { name?: unknown; title?: string | null; rawInput?: unknown }
 type Strs = readonly string[]
 
+const m = z.record(z.string(), z.unknown()).nullish()
+const s = z.string().min(1)
+const K = z.enum(['allow_once', 'allow_always', 'reject_once', 'reject_always'])
+const opt = z.object({ optionId: s, name: z.string(), kind: K, _meta: m })
+const tc = z.object({
+  toolCallId: s,
+  title: z.string().nullish(),
+  rawInput: z.json().optional(),
+})
+export const RequestPermissionRequestSchema = z
+  .object({
+    sessionId: s,
+    toolCall: tc.passthrough(),
+    options: z.array(opt.passthrough()).min(1),
+    _meta: m,
+  })
+  .passthrough()
+
 /** Resolve protocol MCP identities only; display labels must never become permission keys. */
 export function resolveMcpToolIdentity(call: ToolId, servers: Strs = []) {
   const name = c.normalizeToolCandidate(c.str(call.name), call.title)
@@ -29,23 +47,6 @@ export const toolDisplayName = (call: ToolId, servers: Strs = []) => {
     ? `${mcp.server}.${mcp.tool}`
     : c.cleanToolName(c.str(call.name) ?? call.title ?? 'Tool')
 }
-const m = z.record(z.string(), z.unknown()).nullish()
-const s = z.string().min(1)
-const K = z.enum(['allow_once', 'allow_always', 'reject_once', 'reject_always'])
-const opt = z.object({ optionId: s, name: z.string(), kind: K, _meta: m })
-const tc = z.object({
-  toolCallId: s,
-  title: z.string().nullish(),
-  rawInput: z.json().optional(),
-})
-export const RequestPermissionRequestSchema = z
-  .object({
-    sessionId: s,
-    toolCall: tc.passthrough(),
-    options: z.array(opt.passthrough()).min(1),
-    _meta: m,
-  })
-  .passthrough()
 export function pickPermissionOption<
   T extends { optionId: string; kind: string },
 >(options: readonly T[], behavior: 'allow' | 'deny', id?: string) {

@@ -13,40 +13,36 @@ Paseo compiles TypeScript directly; no separate build step is needed. Git/local 
 ## Architecture overview
 
 - `index.server.ts` registers provider `agy` and the shared `AgyUsageSource`.
-- `runControlTransport` runs short-lived `agy acp` processes for `catalog`/`sessions` probes (tracked by `TransportTracker`); each interactive session owns a dedicated `agy acp` process.
-- `SessionManager` bridges ACP stdio events, permissions, and elicitations with Paseo while `watchForegroundTranscript`, `settleBrainTurn`, and `SubagentRegistry` reconcile Brain logs and SQLite conversation state.
+- `withAcp` (`server/transport.ts`) runs short-lived `agy acp` processes for `catalog`/`sessions` probes (tracked via `pending` in `server/provider.ts`); each interactive session owns a dedicated `agy acp` process (tracked by `TransportTracker` in `SessionManager`).
+- `SessionManager` bridges ACP stdio events, permissions, and elicitations with Paseo while `openBrainTurn`, `watchBrain`, and `SubagentRegistry` reconcile Brain logs and SQLite conversation state.
 - Subscription quota queries run `agy -p /usage --output-format json` independently without starting a model turn.
 
 See [architecture](architecture.md) for state machines, `RuntimeEpoch` fencing, `O_TRUNC` transcript recovery, and replay alignment.
 
 ## Source layout
 
-| File                                                                        | Responsibility                                                                                                                  |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `index.server.ts`                                                           | Register provider `agy` and shared usage source.                                                                                |
-| `server/common.ts`                                                          | Shared primitives, tool normalization, path/errno guards, bounded maps, env.                                                    |
-| `server/provider.ts`                                                        | Provider contract, capability negotiation, catalog dedupe, shutdown.                                                            |
-| `server/runtime.ts`                                                         | ACP init/version guard (`initializeAcp`), `TransportTracker`, `runControlTransport`, `raceAbort`, `closeDisposableSession`.     |
-| `server/session.ts`                                                         | Session lifecycle and `activeTurn` state machine (`SessionManager`), prompts, permissions, elicitations, interrupt recovery.    |
-| `server/subagents.ts`                                                       | Subagent ownership, multi-level subsession links, child Brain watchers.                                                         |
-| `server/questions.ts`                                                       | Normalize `elicitation/create` schemas and `ask_question` `QuestionCard`s.                                                      |
-| `server/permissions.ts`                                                     | MCP identity resolution (`call_mcp_tool`, `mcp_<server>_<tool>`, `mcp_paseo_*`), permission validation, warnings, `toolPolicy`. |
-| `server/transport.ts`                                                       | ACP stdio child process, elicitation schema patch, process-group shutdown.                                                      |
-| `server/mapping.ts`                                                         | Timeline state machine, models/modes/thinking, attachments, context usage.                                                      |
-| `server/history.ts`                                                         | Replay tool alignment and verified compaction checkpoint insertion.                                                             |
-| `server/brain.ts`                                                           | `RuntimeEpoch`, `ModelUsageObserver`, `watchForegroundTranscript`, background checks, child turn floors, turn settling.         |
-| `server/brain-projector.ts`                                                 | Brain transcript row projection, unified tasks/daemons, inbox matching.                                                         |
-| `server/brain-io.ts`                                                        | Symlink-safe Brain readers, `O_TRUNC` `TranscriptReader`, `StepDedupe`.                                                         |
-| `server/conversation-db.ts`                                                 | Read-only SQLite reader (`gen_metadata` compaction window, `steps` error classification).                                       |
-| `server/preflight.ts`                                                       | Version probes, catalog cache fingerprints, data dir, artifact cleanup.                                                         |
-| `server/usage.ts`                                                           | Account discovery, bounded login-log reads, subscription quota queries.                                                         |
-| `tests/helpers.ts`, `tests/brain-fixtures.ts`                               | Event collectors, `deferred`, `waitForPidExit`, signal gates, `HarnessSessionManager`, `wrapConnectAcp`, Brain/SQLite fixtures. |
-| `tests/mock-acp.ts`, `tests/mock-usage.ts`                                  | Offline stdio ACP and `/usage` CLI substitutes.                                                                                 |
-| `tests/*-acp.ts` (`compat`, `interrupt`, `transport`, `compaction-history`) | Focused native `agy` models for correlation, interrupts, shutdown, replay.                                                      |
-| `tests/index.test.ts`, `tests/*.test.ts`                                    | Tier 1 (`test:unit`) offline tests using Node's native TypeScript runner.                                                       |
-| `tests/live/*.test.ts`                                                      | Tier 2 (`test:live`) real local `agy` CLI boundary checks in temp homes.                                                        |
-| `tests/workflows.test.ts`                                                   | Runs `.github/workflows/release.yml` shell blocks against local stubs.                                                          |
-| `.github/workflows/`                                                        | CI (`npm run verify`) and tagged npm/GitHub release automation.                                                                 |
+| File                                            | Responsibility                                                                                                                      |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `index.server.ts`                               | Register provider `agy` and shared usage source.                                                                                    |
+| `server/common.ts`                              | Shared primitives, tool normalization, path/errno guards, bounded maps, env.                                                        |
+| `server/provider.ts`                            | Provider contract, capability negotiation, catalog dedupe, shutdown.                                                                |
+| `server/session.ts`                             | Session lifecycle and `activeTurn` state machine (`SessionManager`), prompts, permissions, elicitations, interrupt recovery.        |
+| `server/subagents.ts`                           | Subagent ownership, multi-level subsession links, child Brain watchers.                                                             |
+| `server/questions.ts`                           | Normalize `elicitation/create` schemas and `ask_question` `QuestionCard`s.                                                          |
+| `server/permissions.ts`                         | MCP identity resolution (`call_mcp_tool`, `mcp_<server>_<tool>`, `mcp_paseo_*`), permission validation, warnings, `toolPolicy`.     |
+| `server/transport.ts`                           | ACP stdio child process, `initializeAcp`/`withAcp`/`TransportTracker`, elicitation schema patch, process-group shutdown.            |
+| `server/mapping.ts`                             | Timeline state machine, models/modes/thinking, attachments, context usage.                                                          |
+| `server/history.ts`                             | Replay tool alignment and verified compaction checkpoint insertion.                                                                 |
+| `server/brain.ts`                               | Unified `BrainNode` projection, tasks/daemons, `RuntimeEpoch`, `ModelUsageObserver`, `openBrainTurn`, `watchBrain`, `bindAcpTools`. |
+| `server/brain-store.ts`                         | Symlink-safe Brain readers (`TranscriptReader`, `StepDedupe`) and read-only SQLite compaction/error readers.                        |
+| `server/preflight.ts`                           | Version probes, catalog cache fingerprints, data dir, artifact cleanup.                                                             |
+| `server/usage.ts`                               | Account discovery, bounded login-log reads, subscription quota queries.                                                             |
+| `tests/helpers.ts`, `tests/brain-fixtures.ts`   | In-process `FakeAcpHarness`, provider/session harnesses, event collectors, `deferred`, `waitForPidExit`, Brain/SQLite fixtures.     |
+| `tests/transport-acp.ts`, `tests/mock-usage.ts` | Real-stdio ACP shutdown/wire-intercept substitute and offline `/usage` CLI substitute.                                              |
+| `tests/index.test.ts`, `tests/*.test.ts`        | Tier 1 (`test:unit`) offline tests using Node's native TypeScript runner.                                                           |
+| `tests/live/*.test.ts`                          | Tier 2 (`test:live`) real local `agy` CLI boundary checks in temp homes.                                                            |
+| `tests/workflows.test.ts`                       | Runs `.github/workflows/release.yml` shell blocks against local stubs.                                                              |
+| `.github/workflows/`                            | CI (`npm run verify`) and tagged npm/GitHub release automation.                                                                     |
 
 ## Verification
 

@@ -1,1755 +1,502 @@
-import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { fileURLToPath } from 'node:url'
+import { test, type TestContext as TCtx } from 'node:test'
 import {
-  extractStepUsage,
-  readLastStepIndex,
-  readLatestStepUsage,
-} from '../server/brain-io.ts'
-import { readConversationCompactionWindow } from '../server/conversation-db.ts'
-import { promptUsage } from '../server/mapping.ts'
-import { SessionManager } from '../server/session.ts'
-import { AgyUsageSource } from '../server/usage.ts'
+  extractStepUsage as extU,
+  readConversationCompactionWindow as readWin,
+  readLastStepIndex as lastIdx,
+  readLatestStepUsage as latestU,
+} from '../server/brain-store.ts'
+import { promptUsage as pu } from '../server/mapping.ts'
 import {
-  encodeGenMetadataContextUsage,
-  encodeGenMetadataMaxContext,
-  encodeProtoField,
+  appendTranscript as app,
+  encodeGenMetadataContextUsage as encCtx,
+  encodeGenMetadataMaxContext as encMax,
+  encodeProtoField as encF,
+  genericStep as gen,
+  plannerStep as pln,
+  systemStep as sys,
+  userStep as usr,
+  writeConversationDb as wrDb,
+  writeTranscript as wr,
+  type Row,
 } from './brain-fixtures.ts'
-import { createEventCollector, isolatedEnv, writeTimedDb } from './helpers.ts'
+import {
+  CAN,
+  createSessionHarness as mkH,
+  defaultConfigOptions as defCfg,
+  deq,
+  END,
+  eq,
+  sequenceDouble as seqD,
+  tmpDir,
+  type FakeAcpHandlers as AcpH,
+  type FakeAcpRuntime as AcpRt,
+} from './helpers.ts'
 
-let dbWriteEpochSeconds = 1_700_000_000
+type H = Awaited<ReturnType<typeof mkH>>
+type PFn = NonNullable<AcpH['prompt']>
+type GR = NonNullable<Parameters<typeof wrDb>[2]['gen']>
+type SnapFn = (r: string, id: string) => Promise<unknown>
 
-function writeConversationDb(
-  home: string,
-  nativeId: string,
-  entries: {
-    gen?: Array<{ idx: number; data: Uint8Array }>
-  },
-) {
-  const dbPath = join(
-    home,
-    '.gemini/antigravity-cli/conversations',
-    `${nativeId}.db`,
-  )
-  writeTimedDb(
-    dbPath,
-    (db) => {
-      db.exec(
-        'CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)',
-      )
-      const insGen = db.prepare(
-        'INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)',
-      )
-      ;(entries.gen ?? []).forEach((row) => insGen.run(row.idx, row.data))
-    },
-    ++dbWriteEpochSeconds,
-  )
-}
-
-test('latest usage respects the turn boundary, incomplete rows and cache-only counters', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-usage-reader-'))
-  const id = '11111111-1111-4111-8111-111111111111'
-  try {
-    assert.deepEqual(await readLatestStepUsage(root, id), { lastStepIndex: -1 })
-    const dir = join(root, id, '.system_generated/logs')
-    await mkdir(dir, { recursive: true })
-    const rows = [
-      {
-        step_index: 28,
-        type: 'PLANNER_RESPONSE',
-        input_tokens: 70207,
-        output_tokens: 256,
-      },
-      { step_index: 29, type: 'USER_INPUT' },
-      { step_index: 30, type: 'PLANNER_RESPONSE', thinking: 'No usage yet' },
-    ]
-    await writeFile(
-      join(dir, 'transcript_full.jsonl'),
-      rows.map((row) => JSON.stringify(row) + '\n').join(''),
-    )
-    const { lastStepUsage: lastStep } = await readLatestStepUsage(root, id)
-    assert.equal(
-      promptUsage(
-        { inputTokens: 600000, outputTokens: 4405, totalTokens: 604405 },
-        { lastStep },
-      ).contextWindowUsedTokens,
-      70463,
-    )
-    assert.deepEqual(await readLatestStepUsage(root, id, 28), {
-      lastStepIndex: 30,
-    })
-    assert.deepEqual(await readLatestStepUsage(root, id, 29), {
-      lastStepIndex: 30,
-    })
-    const cache = extractStepUsage({
-      type: 'PLANNER_RESPONSE',
-      cache_read_tokens: 90,
-      cache_write_tokens: 10,
-    })
-    assert.equal(
-      promptUsage(null, { lastStep: cache }).contextWindowUsedTokens,
-      100,
-    )
-    assert.equal(
-      extractStepUsage({
-        type: 'PLANNER_RESPONSE',
-        input_tokens: -1,
-        output_tokens: NaN,
-      }),
-      undefined,
-    )
-    assert.equal(
-      extractStepUsage({ type: 'GENERIC', input_tokens: 10 }),
-      undefined,
-    )
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
+const seqP = (fns: readonly PFn[]): PFn => seqD(fns)
+const uid = (d: string) => `88888888-8888-4888-8888-8888888888${d}`
+const NATIVE = '11111111-1111-4111-8111-111111111111'
+const BIG = { inputTokens: 600_000, outputTokens: 4405, totalTokens: 604_405 }
+const bill = (i: number, o: number) => ({
+  inputTokens: i,
+  outputTokens: o,
+  totalTokens: i + o,
 })
-
-test('tail snapshots accept complete JSON without LF but skip torn records and UTF-8', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'agy-usage-eof-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const id = '11111111-1111-4111-8111-111111111111'
-  const dir = join(root, id, '.system_generated/logs')
-  await mkdir(dir, { recursive: true })
-  const previous = JSON.stringify({
-    step_index: 1,
-    type: 'PLANNER_RESPONSE',
-    input_tokens: 10,
-  })
-  const latest = JSON.stringify({
-    step_index: 2,
-    type: 'PLANNER_RESPONSE',
-    input_tokens: 70,
-    output_tokens: 3,
-    content: '中'.repeat(30000),
-  })
-  const tornUtf8 = Buffer.from(latest).subarray(
-    0,
-    Buffer.from(latest).indexOf(Buffer.from('中')) + 1,
-  )
-  const checkTail = async (
-    name: string,
-    bytes: Buffer,
-    expectedStep: number,
-    expectedInputTokens: number | undefined,
-  ) =>
-    t.test(name, async () => {
-      await writeFile(join(dir, 'transcript_full.jsonl'), bytes)
-      assert.equal(await readLastStepIndex(root, id), expectedStep)
-      const result = await readLatestStepUsage(root, id)
-      assert.equal(result.lastStepIndex, expectedStep)
-      assert.equal(result.lastStepUsage?.inputTokens, expectedInputTokens)
-      assert.deepEqual(await readLatestStepUsage(root, id, expectedStep), {
-        lastStepIndex: expectedStep,
-      })
-    })
-  await checkTail('LF', Buffer.from(`${previous}\n${latest}\n`), 2, 70)
-  await checkTail('no LF', Buffer.from(`${previous}\n${latest}`), 2, 70)
-  await checkTail('single row', Buffer.from(latest), 2, 70)
-  await checkTail(
-    'partial JSON',
-    Buffer.from(`${previous}\n{"step_index":2`),
-    1,
-    10,
-  )
-  await checkTail(
-    'torn UTF-8',
-    Buffer.concat([Buffer.from(`${previous}\n`), tornUtf8]),
-    1,
-    10,
-  )
-  await checkTail('only partial', Buffer.from('{"step_index":2'), -1, undefined)
-})
-
-function setupUsageManager(
-  t: TestContext,
-  home: string,
-  options?: {
-    hasActiveBackgroundWork?: ConstructorParameters<
-      typeof SessionManager
-    >[0]['hasActiveBackgroundWork']
-    backgroundProbeTimeoutMs?: number
-  },
-) {
-  const { events, emit, wait } = createEventCollector()
-  const env = isolatedEnv(home)
-  const manager = new SessionManager({
-    launch: {
-      command: process.execPath,
-      args: [fileURLToPath(new URL('./mock-acp.ts', import.meta.url))],
-      env,
-    },
-    usage: new AgyUsageSource({ env }),
-    capabilities: ['prompt.message', 'session.configure', 'permission'],
-    emit,
-    hasActiveBackgroundWork: options?.hasActiveBackgroundWork,
-    backgroundProbeTimeoutMs: options?.backgroundProbeTimeoutMs,
-  })
-  t.after(async () => {
-    await manager.close()
-    await rm(home, { recursive: true, force: true })
-  })
-  const latestUsage = () => {
-    const event = events.findLast((e) => e.type === 'session.usage')
-    assert.ok(event?.type === 'session.usage')
-    return event.usage
-  }
-  return { events, wait, manager, latestUsage }
-}
-
-test('restoration publishes context only after applying the selected model', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-restore-'))
-  const native = '11111111-1111-4111-8111-111111111111'
-  const dir = join(
-    home,
-    '.gemini/antigravity-cli/brain',
-    native,
-    '.system_generated/logs',
-  )
-  await mkdir(dir, { recursive: true })
-  await writeFile(
-    join(dir, 'transcript_full.jsonl'),
-    JSON.stringify({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      input_tokens: 70,
-      output_tokens: 3,
-    }) + '\n',
-  )
-  const { wait, manager, latestUsage } = setupUsageManager(t, home)
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open',
-    sessionId: 's',
-    history: 'skip',
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-      model: 'gpt-oss-120b-medium',
-    },
-    persistence: { version: 1, data: { sessionId: native } },
-  })
-  await wait((e) => e.type === 'session.usage')
-  assert.equal(latestUsage().contextWindowUsedTokens, 73)
-  assert.equal(latestUsage().contextWindowMaxTokens, undefined)
-  assert.equal(latestUsage().inputTokens, undefined)
-  assert.equal(latestUsage().outputTokens, undefined)
-})
-
-test('persisted session restoration reads SQLite compaction window for persisted model without leaking to a switched model', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-restore-db-'))
-  const native = '11111111-1111-4111-8111-111111111111'
-  const dir = join(
-    home,
-    '.gemini/antigravity-cli/brain',
-    native,
-    '.system_generated/logs',
-  )
-  await mkdir(dir, { recursive: true })
-  await writeFile(
-    join(dir, 'transcript_full.jsonl'),
-    JSON.stringify({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      input_tokens: 70,
-      output_tokens: 3,
-    }) + '\n',
-  )
-  writeConversationDb(home, native, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(512_000) }],
-  })
-  const { events, wait, manager, latestUsage } = setupUsageManager(t, home)
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open-same-model',
-    sessionId: 's1',
-    history: 'skip',
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-      model: 'test',
-    },
-    persistence: { version: 1, data: { sessionId: native } },
-  })
-  await wait((e) => e.type === 'session.usage' && e.sessionId === 's1')
-  assert.equal(latestUsage().contextWindowUsedTokens, 73)
-  assert.equal(latestUsage().contextWindowMaxTokens, 512_000)
-
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open-switched-model',
-    sessionId: 's2',
-    history: 'skip',
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-      model: 'gpt-oss-120b-medium',
-    },
-    persistence: { version: 1, data: { sessionId: native } },
-  })
-  await wait((e) => e.type === 'session.usage' && e.sessionId === 's2')
-  const s2Usage = events.findLast(
-    (e) => e.type === 'session.usage' && e.sessionId === 's2',
-  )
-  assert.ok(s2Usage?.type === 'session.usage')
-  assert.equal(s2Usage.usage.contextWindowUsedTokens, 73)
-  assert.equal(
-    s2Usage.usage.contextWindowMaxTokens,
-    undefined,
-    'persisted model compaction window must not leak to a different requested model',
-  )
-})
-
-test('SQLite compaction window resolves live on usage_update, syncs on model switch, and isolates models', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-two-stage-'))
-  const { events, manager, latestUsage } = setupUsageManager(t, home)
-  await openFreshUsageSession(manager, home)
-  const opened = events.find((e) => e.type === 'session.opened')
-  assert.ok(opened?.type === 'session.opened' && opened.persistence)
-  const nativeId = (opened.persistence.data as { sessionId: string }).sessionId
-
-  writeConversationDb(home, nativeId, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(512_000) }],
-  })
-
-  // Turn 1: live usage_update resolves SQLite max_context_tokens (512,000) immediately instead of raw interface size (1,048,576).
-  const turn1Start = events.length
-  await sendUsagePrompt(manager, 'p1', 'usage-stream:15000:1048576')
-  const turn1Windows = events
-    .slice(turn1Start)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(turn1Windows, [512_000, 512_000])
-  assert.equal(latestUsage().contextWindowUsedTokens, 15_000)
-
-  // Turn 2: same model keeps learned 512,000 from streaming through settlement despite native size staying 1,048,576.
-  const turn2Start = events.length
-  await sendUsagePrompt(manager, 'p2', 'usage-stream:28000:1048576')
-  const turn2Windows = events
-    .slice(turn2Start)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(turn2Windows, [512_000, 512_000])
-  assert.equal(latestUsage().contextWindowUsedTokens, 28_000)
-
-  // Switch to model-b before any new SQLite row is written: clears test's 512,000 immediately and falls back to model-b's interface size.
-  const switchToBStart = events.length
-  await manager.handle({
-    type: 'session.configure',
-    requestId: 'model-b',
-    sessionId: 's',
-    changes: { model: 'model-b' },
-  })
-  const switchToBWindows = events
-    .slice(switchToBStart)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(switchToBWindows, [undefined])
-
-  const turn3Start = events.length
-  await sendUsagePrompt(manager, 'p3', 'usage-stream:30000:1000000')
-  const turn3Windows = events
-    .slice(turn3Start)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(turn3Windows, [1_000_000, 1_000_000])
-
-  // New SQLite row from model-b (idx=1 > cursor 0) updates model-b immediately on streaming usage_update to 256,000.
-  writeConversationDb(home, nativeId, {
-    gen: [{ idx: 1, data: encodeGenMetadataMaxContext(256_000) }],
-  })
-  const turn4Start = events.length
-  await sendUsagePrompt(manager, 'p4', 'usage-stream:35000:1000000')
-  const turn4Windows = events
-    .slice(turn4Start)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(turn4Windows, [256_000, 256_000])
-
-  // Switching back to test publishes test's 512,000 immediately and retains it on streaming.
-  const switchBackStart = events.length
-  await manager.handle({
-    type: 'session.configure',
-    requestId: 'model-test-back',
-    sessionId: 's',
-    changes: { model: 'test' },
-  })
-  const switchBackWindows = events
-    .slice(switchBackStart)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(switchBackWindows, [512_000])
-
-  const turn5Start = events.length
-  await sendUsagePrompt(manager, 'p5', 'usage-stream:40000:1048576')
-  const turn5Windows = events
-    .slice(turn5Start)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(turn5Windows, [512_000, 512_000])
-})
-
-test('turn settlement upgrades compaction window when SQLite flushes after streaming usage_update', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-settle-upgrade-'))
-  const { events, wait, manager, latestUsage } = setupUsageManager(t, home)
-  await openFreshUsageSession(manager, home)
-  const opened = events.find((e) => e.type === 'session.opened')
-  assert.ok(opened?.type === 'session.opened' && opened.persistence)
-  const nativeId = (opened.persistence.data as { sessionId: string }).sessionId
-
-  const turnStart = events.length
-  const running = sendUsagePrompt(
-    manager,
-    'p1',
-    'usage-stream-wait:15000:1048576',
-  )
-  await wait((e) => e.type === 'session.usage')
-  const permission = await wait((e) => e.type === 'session.permission')
-  assert.equal(permission.type, 'session.permission')
-  assert.equal(latestUsage().contextWindowMaxTokens, 1_048_576)
-
-  // SQLite flushes only after streaming usage_update already published native interface size.
-  writeConversationDb(home, nativeId, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(512_000) }],
-  })
-  await manager.handle({
-    type: 'session.permission',
-    sessionId: 's',
-    permissionId: permission.request.id,
-    response: { behavior: 'allow', selectedActionId: 'yes' },
-  })
-  await running
-
-  const turnWindows = events
-    .slice(turnStart)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(turnWindows, [1_048_576, 512_000])
-  assert.equal(latestUsage().contextWindowUsedTokens, 15_000)
-})
-
-test('persisted history replay clears prior-model compaction window when opened with a different model', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-replay-switch-'))
-  const archivedNative = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
-  writeConversationDb(home, archivedNative, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(200_000) }],
-  })
-  const { events, manager } = setupUsageManager(t, home)
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open-replay-switched',
-    sessionId: 'replayed-switched',
-    history: 'replay',
-    config: {
-      cwd: home,
-      env: { AGY_TEST_LOAD_USAGE: '1' },
-      mcpServers: {},
-      settings: {},
-      persist: true,
-      model: 'gpt-oss-120b-medium',
-    },
-    persistence: { version: 1, data: { sessionId: archivedNative } },
-  })
-  const switchedUsage = events
-    .filter((e) => e.type === 'session.usage')
-    .filter((e) => e.sessionId === 'replayed-switched')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(switchedUsage, [200_000, 200_000, undefined])
-})
-
-test('unsolicited config_option_update model switch advances SQLite cursor and syncs live capacity', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-native-switch-'))
-  const { events, manager } = setupUsageManager(t, home)
-  await openFreshUsageSession(manager, home)
-  const opened = events.find((e) => e.type === 'session.opened')
-  assert.ok(opened?.type === 'session.opened' && opened.persistence)
-  const nativeId = (opened.persistence.data as { sessionId: string }).sessionId
-
-  // Run a turn on default model `test` with native size 1,048,576 (no DB row yet).
-  await sendUsagePrompt(manager, 'p1', 'usage-stream:12000:1048576')
-  // Now DB row idx=0 is written for `test` before an unsolicited native config_option_update switches to `model-b`.
-  writeConversationDb(home, nativeId, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(512_000) }],
-  })
-  const switchStart = events.length
-  await sendUsagePrompt(manager, 'p2', 'usage-switch-model:model-b')
-  const switchWindows = events
-    .slice(switchStart)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.equal(switchWindows.at(-1), undefined)
-
-  // Subsequent turn on `model-b` must not inherit `test`'s idx=0 row (512,000); falls back to `model-b`'s native size.
-  const modelBStart = events.length
-  await sendUsagePrompt(manager, 'p3', 'usage-stream:20000:1000000')
-  const modelBWindows = events
-    .slice(modelBStart)
-    .filter((e) => e.type === 'session.usage')
-    .map((e) => e.usage.contextWindowMaxTokens)
-  assert.deepEqual(modelBWindows, [1_000_000, 1_000_000])
-})
-
-test('SQLite compaction reader orders strictly by idx DESC across large payloads and trailing incomplete rows', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-sqlite-order-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const brainRoot = join(home, '.gemini/antigravity-cli/brain')
-  await mkdir(brainRoot, { recursive: true })
-  const idOrder = '77777777-7777-4777-8777-777777777777'
-  writeConversationDb(home, idOrder, {
-    gen: [
-      { idx: 0, data: encodeGenMetadataMaxContext(1_000_000) },
-      {
-        idx: 1,
-        data: Buffer.concat([
-          encodeProtoField(99, Buffer.alloc(40_000, 0x41)),
-          encodeGenMetadataMaxContext(512_000),
-        ]),
-      },
-      { idx: 2, data: encodeProtoField(1, encodeProtoField(2, 1)) },
-      { idx: 3, data: encodeProtoField(1, encodeProtoField(2, 2)) },
+const pT = (s: number, i: number, o = 0, content?: string) =>
+  pln(s, { inputTokens: i, outputTokens: o, ...(content ? { content } : {}) })
+const mods = () =>
+  defCfg({
+    models: [
+      ['test', 'Test'],
+      ['gpt-oss-120b-medium', 'GPT-OSS 120B'],
+      ['model-b', 'Model B'],
     ],
   })
-  assert.deepEqual(await readConversationCompactionWindow(brainRoot, idOrder), {
-    maxTokens: 512_000,
-    genIdx: 3,
-  })
+const db = (h: H, id: string, g: GR) => wrDb(h.conversationsDir, id, { gen: g })
+const gR = (idx: number, maxTokens?: number, estimatedTokens?: number) => ({
+  idx,
+  maxTokens,
+  estimatedTokens,
 })
-
-test('SQLite compaction reader handles missing/corrupt DBs and rejects symlink escapes', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-sqlite-reader-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const brainRoot = join(home, '.gemini/antigravity-cli/brain')
-  await mkdir(brainRoot, { recursive: true })
-  const idMissing = '22222222-2222-4222-8222-222222222222'
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idMissing),
-    { genIdx: -1 },
-  )
-
-  const convDir = join(home, '.gemini/antigravity-cli/conversations')
-  await mkdir(convDir, { recursive: true })
-  const idCorrupt = '99999999-9999-4999-8999-999999999999'
-  await writeFile(join(convDir, `${idCorrupt}.db`), 'not-sqlite')
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idCorrupt),
-    { genIdx: -1 },
-  )
-
-  const escapedTarget = join(home, 'outside.db')
-  await writeFile(escapedTarget, 'not-a-session-db')
-  const idSymlinkDb = '44444444-4444-4444-8444-444444444444'
-  await symlink(escapedTarget, join(convDir, `${idSymlinkDb}.db`))
-  await assert.rejects(
-    readConversationCompactionWindow(brainRoot, idSymlinkDb),
-    { name: 'BrainEscapeError' },
-  )
-
-  const idSymlinkWal = '55555555-5555-4555-8555-555555555555'
-  writeConversationDb(home, idSymlinkWal, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(512_000) }],
-  })
-  await symlink(escapedTarget, join(convDir, `${idSymlinkWal}.db-wal`))
-  await assert.rejects(
-    readConversationCompactionWindow(brainRoot, idSymlinkWal),
-    { name: 'BrainEscapeError' },
-  )
-
-  const idSymlinkShm = '66666666-6666-4666-8666-666666666666'
-  writeConversationDb(home, idSymlinkShm, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(512_000) }],
-  })
-  await symlink(escapedTarget, join(convDir, `${idSymlinkShm}.db-shm`))
-  await assert.rejects(
-    readConversationCompactionWindow(brainRoot, idSymlinkShm),
-    { name: 'BrainEscapeError' },
-  )
-
-  const escapedConvHome = await mkdtemp(join(tmpdir(), 'agy-sqlite-dir-esc-'))
-  t.after(() => rm(escapedConvHome, { recursive: true, force: true }))
-  const escapedConvBrain = join(
-    escapedConvHome,
-    '.gemini/antigravity-cli/brain',
-  )
-  await mkdir(escapedConvBrain, { recursive: true })
-  const outsideConvDir = join(escapedConvHome, 'outside-conversations')
-  await mkdir(outsideConvDir, { recursive: true })
-  await symlink(
-    outsideConvDir,
-    join(escapedConvHome, '.gemini/antigravity-cli/conversations'),
-  )
-  await assert.rejects(
-    readConversationCompactionWindow(escapedConvBrain, idMissing),
-    { name: 'BrainEscapeError' },
-  )
+const wE = (genIdx: number, maxTokens?: number, estimatedTokens?: number) => ({
+  ...(maxTokens !== undefined && { maxTokens }),
+  ...(estimatedTokens !== undefined && { estimatedTokens }),
+  genIdx,
 })
-
-test('native capacity survives a later same-model transcript fallback', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-cap-'))
-  const { manager, latestUsage } = setupUsageManager(t, home)
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open',
-    sessionId: 's',
-    history: 'skip',
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-    },
+const uUp = (rt: AcpRt, sid: string, used: number, size: number) =>
+  rt.emitUpdate({ sessionUpdate: 'usage_update', used, size }, sid)
+const stT = (u: number, s: number, b = true): PFn => {
+  const res = { ...END, ...(b ? { usage: BIG } : {}) }
+  return async (p, rt) => (await uUp(rt, p.sessionId, u, s), res)
+}
+const wins = (h: H, n = 0, sid?: string) =>
+  h
+    .eventsOf('session.usage', sid)
+    .slice(n)
+    .map((e) => e.usage.contextWindowMaxTokens)
+const stepW = async (h: H, fn: () => Promise<unknown>, sid?: string) => {
+  const m = h.eventsOf('session.usage', sid).length
+  await fn()
+  return wins(h, m, sid)
+}
+const uV = (h: H, sid?: string) => {
+  const u = h.latestUsage(sid)
+  return [
+    u.contextWindowUsedTokens,
+    u.contextWindowMaxTokens,
+    u.inputTokens,
+    u.outputTokens,
+  ]
+}
+const openP = (
+  h: H,
+  sid: string,
+  id: string,
+  model = 'test',
+  history?: 'replay' | 'skip',
+) =>
+  h.open({
+    sessionId: sid,
+    requestId: `o-${sid}`,
+    history,
+    persistence: { version: 1, data: { sessionId: id } },
+    config: { model },
   })
-  const sendPrompt = (id: string, text: string) =>
-    manager.handle({
-      type: 'session.prompt',
-      sessionId: 's',
-      prompt: {
-        clientMessageId: id,
-        delivery: 'auto',
-        input: { type: 'message', content: [{ type: 'text', text }] },
-      },
-    })
-  await sendPrompt('p1', 'usage-native')
-  await sendPrompt('p2', 'usage-cancel')
-  assert.equal(latestUsage().contextWindowMaxTokens, 128000)
-  await manager.handle({
-    type: 'session.configure',
-    requestId: 'model',
-    sessionId: 's',
-    changes: { model: 'gpt-oss-120b-medium' },
-  })
-  await sendPrompt('p3', 'usage-cancel')
-  assert.equal(
-    latestUsage().contextWindowMaxTokens,
-    undefined,
-    'native capacity from another model must not leak',
-  )
-  await manager.handle({
-    type: 'session.configure',
-    requestId: 'model-back',
-    sessionId: 's',
-    changes: { model: 'test' },
-  })
-  await sendPrompt('p4', 'usage-cancel')
-  assert.equal(
-    latestUsage().contextWindowMaxTokens,
-    128000,
-    'the observed capacity is remembered by model',
-  )
-})
+const mk = (t: TCtx, prompt?: PFn, acp: AcpH = {}) =>
+  mkH(t, { prefix: 'agy-cu-', acp: { configOptions: mods, prompt, ...acp } })
+const ext = (r: Record<string, unknown>) =>
+  extU({ type: 'PLANNER_RESPONSE', ...r })
+const appP =
+  (getH: () => H, rows: () => Row[], res: Awaited<ReturnType<PFn>>): PFn =>
+  async (p) => (await app(getH().brainRoot, p.sessionId, rows()), res)
 
-test('all-zero planner counters are not an occupancy measurement', () => {
-  assert.equal(
-    extractStepUsage({
-      type: 'PLANNER_RESPONSE',
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_tokens: 0,
-      cache_write_tokens: 0,
-    }),
-    undefined,
-  )
-})
+const chkSym = async (
+  br: string,
+  cd: string,
+  out: string,
+  id: string,
+  suf: '' | '-wal' | '-shm',
+) => {
+  wrDb(cd, id, { gen: [gR(0, 512e3)] })
+  await readWin(br, id)
+  if (!suf) await rm(join(cd, `${id}.db`))
+  await symlink(out, join(cd, `${id}.db${suf}`))
+  await assert.rejects(readWin(br, id), { name: 'BrainEscapeError' })
+}
 
-test('latest snapshot tail-read avoids unrelated large history and preserves complete UTF-8 rows', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-tail-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const native = '11111111-1111-4111-8111-111111111111'
-  const dir = join(home, native, '.system_generated/logs')
-  await mkdir(dir, { recursive: true })
-  const snapshot = {
-    step_index: 21,
-    type: 'PLANNER_RESPONSE',
-    input_tokens: 70,
-    output_tokens: 3,
-    content: '中'.repeat(30000),
+test('latest usage respects turn boundaries, incomplete/zero/cache rows, and no-LF/torn tails', async (t) => {
+  const root = await tmpDir(t, 'agy-cu-r-')
+  deq(await latestU(root, NATIVE), { lastStepIndex: -1 })
+  await wr(root, NATIVE, [
+    pT(28, 70207, 256),
+    usr(29, ''),
+    pln(30, { thinking: 'none' }),
+  ])
+  const ls = (await latestU(root, NATIVE)).lastStepUsage
+  eq(pu(BIG, { lastStep: ls }).contextWindowUsedTokens, 70463)
+  deq(await latestU(root, NATIVE, 28), { lastStepIndex: 30 })
+  deq(await latestU(root, NATIVE, 29), { lastStepIndex: 30 })
+  const cU = ext({ cache_read_tokens: 90, cache_write_tokens: 10 })
+  eq(pu(null, { lastStep: cU }).contextWindowUsedTokens, 100)
+  const z = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0 }
+  eq(ext({ ...z, cache_write_tokens: 0 }), undefined)
+  eq(ext({ input_tokens: -1, output_tokens: NaN }), undefined)
+  eq(extU({ type: 'GENERIC', input_tokens: 10 }), undefined)
+
+  const file = join(
+    root,
+    NATIVE,
+    '.system_generated/logs/transcript_full.jsonl',
+  )
+  const prev = JSON.stringify(pT(1, 10))
+  const lat = JSON.stringify(pT(2, 70, 3, '中'.repeat(30000)))
+  const latB = Buffer.from(lat)
+  const torn = latB.subarray(0, latB.indexOf(Buffer.from('中')) + 1)
+  const ck = async (d: string | Buffer, s: number, i?: number) => {
+    await writeFile(file, d)
+    const r = await latestU(root, NATIVE)
+    eq(await lastIdx(root, NATIVE), s)
+    deq([r.lastStepIndex, r.lastStepUsage?.inputTokens], [s, i])
+    deq(await latestU(root, NATIVE, s), { lastStepIndex: s })
   }
-  await writeFile(
-    join(dir, 'transcript_full.jsonl'),
-    'unrelated old history'.repeat(100000) +
-      '\n' +
-      JSON.stringify(snapshot) +
-      '\n' +
-      JSON.stringify({ step_index: 22, type: 'GENERIC' }) +
-      '\n' +
-      '{"step_index":23',
-  )
-  const result = await readLatestStepUsage(home, native, 20)
-  assert.deepEqual(result, {
-    lastStepUsage: { inputTokens: 70, outputTokens: 3, cachedReadTokens: 0 },
+  await ck(`${prev}\n${lat}\n`, 2, 70)
+  await ck(`${prev}\n${lat}`, 2, 70)
+  await ck(`${prev}\n{"step_index":2`, 1, 10)
+  await ck(Buffer.concat([Buffer.from(`${prev}\n`), torn]), 1, 10)
+  await ck('{"step_index":2', -1)
+  const big = [
+    'old'.repeat(100000),
+    JSON.stringify(pT(21, 70, 3, '中'.repeat(30000))),
+    JSON.stringify(gen(22)),
+    '{"step_index":23',
+  ].join('\n')
+  await writeFile(file, big)
+  const exp = { inputTokens: 70, outputTokens: 3, cachedReadTokens: 0 }
+  deq(await latestU(root, NATIVE, 20), {
+    lastStepUsage: exp,
     lastStepIndex: 22,
   })
 })
 
-function openFreshUsageSession(
-  manager: SessionManager,
-  home: string,
-  sessionId = 's',
-) {
-  return manager.handle({
-    type: 'session.open',
-    requestId: `open-${sessionId}`,
-    sessionId,
-    history: 'skip',
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-    },
-  })
-}
+test('persisted restore, live compaction window, model switches, settlement upgrade, and unsolicited config updates', async (t) => {
+  const ps = [stT(15e3, 1_048_576), stT(30e3, 1e6), stT(35e3, 1e6)]
+  const h = await mk(t, seqP(ps))
+  await wr(h.brainRoot, NATIVE, [pT(1, 70, 3)])
+  db(h, NATIVE, [gR(0, 512e3)])
+  await openP(h, 's1', NATIVE)
+  deq(uV(h, 's1'), [73, 512e3, undefined, undefined])
+  await openP(h, 's2', NATIVE, 'gpt-oss-120b-medium')
+  deq(uV(h, 's2'), [73, undefined, undefined, undefined])
 
-function sendUsagePrompt(
-  manager: SessionManager,
-  clientMessageId: string,
-  text: string,
-  sessionId = 's',
-) {
-  return manager.handle({
-    type: 'session.prompt',
-    sessionId,
-    prompt: {
-      clientMessageId,
-      delivery: 'auto',
-      input: { type: 'message', content: [{ type: 'text', text }] },
-    },
-  })
-}
+  const { nativeId } = await h.open()
+  const sw = (fn: () => Promise<unknown>) => stepW(h, fn)
+  db(h, nativeId, [gR(0, 512e3)])
+  deq(await sw(() => h.prompt('t1')), [512e3, 512e3])
+  eq(uV(h)[0], 15e3)
+  deq(await sw(() => h.configure({ model: 'model-b' })), [undefined])
+  deq(await sw(() => h.prompt('t2')), [1e6, 1e6])
+  db(h, nativeId, [gR(1, 256e3)])
+  deq(await sw(() => h.prompt('t3')), [256e3, 256e3])
+  deq(await sw(() => h.configure({ model: 'test' })), [512e3])
 
-async function runCancelSnapshotFollowsInterruptTest(
-  t: TestContext,
-  promptText: 'hold:cancel-usage' | 'hold:cancel-throw-usage',
-  expectedInputTokens: number | undefined,
-) {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-interrupt-'))
-  const flushed = [
-    { step_index: 1, type: 'USER_INPUT', content: promptText },
-    {
-      step_index: 2,
-      type: 'PLANNER_RESPONSE',
-      input_tokens: 70207,
-      output_tokens: 256,
-    },
-    { step_index: 3, type: 'GENERIC', status: 'CANCELED' },
-  ]
-  const { events, wait, manager, latestUsage } = setupUsageManager(t, home, {
-    backgroundProbeTimeoutMs: 2000,
-    hasActiveBackgroundWork: async (brainRoot, nativeId) => {
-      await writeFile(
-        join(
-          brainRoot,
-          nativeId,
-          '.system_generated/logs/transcript_full.jsonl',
-        ),
-        flushed.map((row) => JSON.stringify(row) + '\n').join(''),
-      )
-      return false
-    },
+  const opt = [{ optionId: 'y', name: 'Allow', kind: 'allow_once' as const }]
+  const h2 = await mk(t, async (p, rt) => {
+    await uUp(rt, p.sessionId, 15e3, 1_048_576)
+    await rt.requestPermission({
+      toolCall: { toolCallId: 'b', title: 'b' },
+      options: opt,
+    })
+    return { ...END, usage: BIG }
   })
-  await openFreshUsageSession(manager, home)
-  const opened = events.find((e) => e.type === 'session.opened')
-  assert.ok(opened?.type === 'session.opened' && opened.persistence)
-  const nativeId = (opened.persistence.data as { sessionId: string }).sessionId
-  const transcriptPath = join(
-    home,
-    '.gemini/antigravity-cli/brain',
-    nativeId,
-    '.system_generated/logs/transcript_full.jsonl',
-  )
-  const commandsBefore = events.filter(
-    (e) => e.type === 'session.commands',
-  ).length
-  const running = sendUsagePrompt(manager, 'p1', promptText)
-  await wait(
-    () =>
-      events.filter((e) => e.type === 'session.commands').length >
-      commandsBefore,
-  )
-  await manager.handle({
-    type: 'session.interrupt',
-    requestId: 'interrupt',
-    sessionId: 's',
+  const { nativeId: nid2 } = await h2.open()
+  const run2 = h2.prompt('wait')
+  const perm = await h2.waitForEvent((e) => e.type === 'session.permission')
+  assert.ok(perm.type === 'session.permission')
+  eq(uV(h2)[1], 1_048_576)
+  db(h2, nid2, [gR(0, 512e3)])
+  await h2.respondPermission(perm.request.id, {
+    behavior: 'allow',
+    selectedActionId: 'y',
   })
-  await running
-  assert.equal(latestUsage().contextWindowUsedTokens, 70463)
-  assert.equal(latestUsage().inputTokens, expectedInputTokens)
-  await writeFile(transcriptPath, '')
-  const usageCount = events.filter((e) => e.type === 'session.usage').length
-  await sendUsagePrompt(manager, 'p2', 'flushed-cancel')
-  assert.equal(
-    events.filter((e) => e.type === 'session.usage').length,
-    usageCount,
-    'an empty next-turn baseline cannot republish the canceled turn as new usage',
-  )
-}
+  await run2
+  deq(wins(h2), [1_048_576, 512e3])
+  eq(uV(h2)[0], 15e3)
 
-test('cancel snapshot follows interrupt work and advances cross-turn boundary (cancelled)', async (t) => {
-  await runCancelSnapshotFollowsInterruptTest(t, 'hold:cancel-usage', 600000)
-})
-
-test('cancel snapshot follows interrupt work and advances cross-turn boundary (throw)', async (t) => {
-  await runCancelSnapshotFollowsInterruptTest(
+  const arch = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const swP: PFn = async (p, rt) => {
+    const opts = mods()
+    opts[0].currentValue = 'model-b'
+    rt.configOptions = opts
+    const u = {
+      sessionUpdate: 'config_option_update' as const,
+      configOptions: opts,
+    }
+    await rt.emitUpdate(u, p.sessionId)
+    return END
+  }
+  const loadH: AcpH['loadSessionHandler'] = async (p, rt) => {
+    await uUp(rt, p.sessionId, 300, 256e3)
+    await uUp(rt, p.sessionId, 900, 256e3)
+    rt.emitCommands(undefined, p.sessionId)
+    return { configOptions: structuredClone(rt.configOptions) }
+  }
+  const h3 = await mk(
     t,
-    'hold:cancel-throw-usage',
-    undefined,
+    seqP([stT(12e3, 1_048_576, false), swP, stT(20e3, 1e6)]),
+    { loadSessionHandler: loadH },
   )
+  db(h3, arch, [gR(0, 200e3)])
+  await openP(h3, 'rep', arch, 'gpt-oss-120b-medium', 'replay')
+  deq(wins(h3, 0, 'rep'), [200e3, 200e3, undefined])
+  const { nativeId: nid3 } = await h3.open({ sessionId: 's', requestId: 'o-s' })
+  await h3.prompt('p1')
+  db(h3, nid3, [gR(0, 512e3)])
+  eq((await stepW(h3, () => h3.prompt('p2'), 's')).at(-1), undefined)
+  deq(await stepW(h3, () => h3.prompt('p3'), 's'), [1e6, 1e6])
 })
 
-test('snapshot-only cancellation preserves consumption without modifying the next bill', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-snapshot-cancel-'))
-  const { manager, latestUsage } = setupUsageManager(t, home)
-  await openFreshUsageSession(manager, home)
-  await sendUsagePrompt(manager, 'p1', 'seed-wakeup-usage')
-  assert.equal(latestUsage().inputTokens, 140)
-  assert.equal(latestUsage().outputTokens, 14)
-
-  await sendUsagePrompt(manager, 'p2', 'snapshot-only-cancel')
-  assert.equal(latestUsage().contextWindowUsedTokens, 22)
-  assert.equal(latestUsage().inputTokens, 140)
-  assert.equal(latestUsage().outputTokens, 14)
-
-  await sendUsagePrompt(manager, 'p3', 'cancelled-positive-usage')
-  assert.equal(latestUsage().inputTokens, 100)
-  assert.equal(latestUsage().outputTokens, 10)
-})
-
-test('foreground native context does not freeze later wakeup occupancy or lose its size', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-fg-wakeup-'))
-  const { manager, latestUsage } = setupUsageManager(t, home)
-  await openFreshUsageSession(manager, home)
-  await sendUsagePrompt(manager, 'p1', 'native-context-then-wakeup')
-  assert.equal(latestUsage().contextWindowUsedTokens, 90000)
-  assert.equal(latestUsage().contextWindowMaxTokens, 128000)
-})
-
-test('late historical counters stay outside the next turn but remain recoverable on restore', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-late-history-'))
-  const { events, wait, manager, latestUsage } = setupUsageManager(t, home)
-  await openFreshUsageSession(manager, home)
-  const opened = events.find((e) => e.type === 'session.opened')
-  assert.ok(opened?.type === 'session.opened' && opened.persistence)
-  const nativeId = (opened.persistence.data as { sessionId: string }).sessionId
-  const transcriptPath = join(
-    home,
-    '.gemini/antigravity-cli/brain',
-    nativeId,
-    '.system_generated/logs/transcript_full.jsonl',
+test('SQLite compaction reader handles idx DESC, WAL, cursors, estimatedTokens, and symlink escapes', async (t) => {
+  const home = await tmpDir(t, 'agy-sql-r-')
+  const [br, cd, eBr] = ['a/brain', 'a/conversations', 'e/brain'].map((p) =>
+    join(home, p),
   )
-  await sendUsagePrompt(manager, 'p1', 'late-history-initial')
-  assert.equal(latestUsage().contextWindowUsedTokens, 73)
-  await writeFile(
-    transcriptPath,
-    [
-      {
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        input_tokens: 700,
-        output_tokens: 30,
-      },
-      { step_index: 2, type: 'GENERIC', status: 'CANCELED' },
-    ]
-      .map((row) => JSON.stringify(row) + '\n')
-      .join(''),
-  )
-  const usageCount = events.filter((e) => e.type === 'session.usage').length
-  await sendUsagePrompt(manager, 'p2', 'cancel-only')
-  assert.equal(
-    events.filter((e) => e.type === 'session.usage').length,
-    usageCount,
-    'late previous-turn data must not become a new-turn bill or snapshot',
-  )
-  await manager.handle({
-    type: 'session.close',
-    requestId: 'close',
-    sessionId: 's',
-  })
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'restore',
-    sessionId: 'restored',
-    history: 'skip',
-    persistence: opened.persistence,
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-    },
-  })
-  await wait((e) => e.type === 'session.usage' && e.sessionId === 'restored')
-  assert.equal(latestUsage().contextWindowUsedTokens, 730)
-  assert.equal(
-    latestUsage().inputTokens,
-    undefined,
-    'restoring late history does not create a consumption bill',
-  )
-})
-
-async function runNoLfSnapshotSurvivesTest(
-  t: TestContext,
-  promptText: 'no-lf-snapshot-cancel' | 'no-lf-snapshot-error',
-) {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-nolf-restore-'))
-  const { events, wait, manager, latestUsage } = setupUsageManager(t, home)
-  await openFreshUsageSession(manager, home)
-  const opened = events.find((e) => e.type === 'session.opened')
-  assert.ok(opened?.type === 'session.opened' && opened.persistence)
-  await sendUsagePrompt(manager, 'p1', promptText)
-  assert.equal(latestUsage().contextWindowUsedTokens, 70463)
-  const usageCount = events.filter((e) => e.type === 'session.usage').length
-  await sendUsagePrompt(manager, 'p2', 'cancel-only')
-  assert.equal(
-    events.filter((e) => e.type === 'session.usage').length,
-    usageCount,
-    'the complete previous-turn EOF record is not republished as this turn',
-  )
-  await manager.handle({
-    type: 'session.close',
-    requestId: 'close',
-    sessionId: 's',
-  })
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'restore',
-    sessionId: 'restored',
-    history: 'skip',
-    persistence: opened.persistence,
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-    },
-  })
-  await wait((e) => e.type === 'session.usage' && e.sessionId === 'restored')
-  assert.equal(latestUsage().contextWindowUsedTokens, 70463)
-  assert.equal(latestUsage().inputTokens, undefined)
-}
-
-test('newline-less snapshot survives cancel, next-turn baseline and restore', async (t) => {
-  await runNoLfSnapshotSurvivesTest(t, 'no-lf-snapshot-cancel')
-})
-
-test('newline-less snapshot survives error, next-turn baseline and restore', async (t) => {
-  await runNoLfSnapshotSurvivesTest(t, 'no-lf-snapshot-error')
-})
-
-test('SQLite gen_metadata reader extracts estimated_tokens_used alongside max_context_tokens without stale leakage', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-sqlite-estimated-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const brainRoot = join(home, '.gemini/antigravity-cli/brain')
-  await mkdir(brainRoot, { recursive: true })
-
-  const idBoth = '88888888-8888-4888-8888-888888888881'
-  writeConversationDb(home, idBoth, {
-    gen: [
-      {
-        idx: 0,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 1_000_000,
-          estimatedTokens: 5_000,
-        }),
-      },
-      {
-        idx: 1,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 18_500,
-        }),
-      },
-    ],
-  })
-  assert.deepEqual(await readConversationCompactionWindow(brainRoot, idBoth), {
-    maxTokens: 512_000,
-    estimatedTokens: 18_500,
-    genIdx: 1,
-  })
-
-  // Zero estimated_tokens_used is ignored and older row estimated_tokens_used is not leaked when newer row has maxTokens.
-  const idNoLeak = '88888888-8888-4888-8888-888888888882'
-  writeConversationDb(home, idNoLeak, {
-    gen: [
-      {
-        idx: 0,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 1_000_000,
-          estimatedTokens: 9_000,
-        }),
-      },
-      {
-        idx: 1,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 0,
-        }),
-      },
-    ],
-  })
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idNoLeak),
-    {
-      maxTokens: 512_000,
-      genIdx: 1,
-    },
-  )
-
-  // Newer estimated-only row pairs with older maxTokens row, and estimated-only DB returns estimatedTokens without maxTokens.
-  const idSplit = '88888888-8888-4888-8888-888888888883'
-  writeConversationDb(home, idSplit, {
-    gen: [
-      {
-        idx: 0,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 10_000,
-        }),
-      },
-      {
-        idx: 1,
-        data: encodeGenMetadataContextUsage({ estimatedTokens: 22_000 }),
-      },
-    ],
-  })
-  assert.deepEqual(await readConversationCompactionWindow(brainRoot, idSplit), {
-    maxTokens: 512_000,
-    estimatedTokens: 22_000,
-    genIdx: 1,
-  })
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idSplit, 0),
-    {
-      estimatedTokens: 22_000,
-      genIdx: 1,
-    },
-  )
-})
-
-test('SQLite estimated_tokens_used acts as last-resort context fallback without overriding usage_update or transcript counts', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-estimated-fallback-'))
-  const { events, wait, manager, latestUsage } = setupUsageManager(t, home)
-  await openFreshUsageSession(manager, home)
-  const opened = events.find((e) => e.type === 'session.opened')
-  assert.ok(opened?.type === 'session.opened' && opened.persistence)
-  const nativeId = (opened.persistence.data as { sessionId: string }).sessionId
-
-  // 1. No usage_update and no transcript step tokens -> falls back to SQLite estimated_tokens_used + max_context_tokens.
-  writeConversationDb(home, nativeId, {
-    gen: [
-      {
-        idx: 0,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 18_500,
-        }),
-      },
-    ],
-  })
-  await sendUsagePrompt(manager, 'p1', 'usage-empty')
-  assert.equal(latestUsage().contextWindowUsedTokens, 18_500)
-  assert.equal(latestUsage().contextWindowMaxTokens, 512_000)
-  assert.equal(latestUsage().inputTokens, 600_000)
-
-  // 2. Empty subsequent turn with no new SQLite row does not republish stale estimatedTokens.
-  const usageCountAfterP1 = events.filter(
-    (e) => e.type === 'session.usage',
-  ).length
-  await sendUsagePrompt(manager, 'p2', 'cancel-only')
-  assert.equal(
-    events.filter((e) => e.type === 'session.usage').length,
-    usageCountAfterP1,
-  )
-
-  // 3. Cancelled turn without ACP usage or transcript recovers new SQLite estimatedTokens without fabricating turn billing.
-  writeConversationDb(home, nativeId, {
-    gen: [
-      {
-        idx: 1,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 24_000,
-        }),
-      },
-    ],
-  })
-  await sendUsagePrompt(manager, 'p3', 'cancel-only')
-  assert.equal(latestUsage().contextWindowUsedTokens, 24_000)
-  assert.equal(latestUsage().contextWindowMaxTokens, 512_000)
-  assert.equal(latestUsage().inputTokens, 600_000)
-
-  // 4. Live usage_update.used takes precedence over SQLite estimated_tokens_used.
-  writeConversationDb(home, nativeId, {
-    gen: [
-      {
-        idx: 2,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 99_999,
-        }),
-      },
-    ],
-  })
-  await sendUsagePrompt(manager, 'p4', 'usage-stream:15000:1048576')
-  assert.equal(latestUsage().contextWindowUsedTokens, 15_000)
-  assert.equal(latestUsage().contextWindowMaxTokens, 512_000)
-
-  // 5. Exact transcript_full.jsonl step tokens take precedence over SQLite estimated_tokens_used.
-  writeConversationDb(home, nativeId, {
-    gen: [
-      {
-        idx: 3,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 88_888,
-        }),
-      },
-    ],
-  })
-  await sendUsagePrompt(manager, 'p5', 'usage-cancel')
-  assert.equal(latestUsage().contextWindowUsedTokens, 70_463)
-  assert.equal(latestUsage().contextWindowMaxTokens, 512_000)
-
-  // 6. Persisted session restore uses SQLite estimatedTokens only when transcript has no step counts.
-  const restoreNoTranscriptId = '88888888-8888-4888-8888-888888888889'
-  writeConversationDb(home, restoreNoTranscriptId, {
-    gen: [
-      {
-        idx: 0,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 256_000,
-          estimatedTokens: 31_400,
-        }),
-      },
-    ],
-  })
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open-restore-estimated',
-    sessionId: 'restored-est',
-    history: 'skip',
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-      model: 'test',
-    },
-    persistence: { version: 1, data: { sessionId: restoreNoTranscriptId } },
-  })
-  await wait(
-    (e) => e.type === 'session.usage' && e.sessionId === 'restored-est',
-  )
-  const restoredEstUsage = events.findLast(
-    (e) => e.type === 'session.usage' && e.sessionId === 'restored-est',
-  )
-  assert.ok(restoredEstUsage?.type === 'session.usage')
-  assert.equal(restoredEstUsage.usage.contextWindowUsedTokens, 31_400)
-  assert.equal(restoredEstUsage.usage.contextWindowMaxTokens, 256_000)
-  assert.equal(restoredEstUsage.usage.inputTokens, undefined)
-
-  // 7. Persisted session restore prefers exact transcript_full.jsonl counts over SQLite estimatedTokens.
-  const restoreWithTranscriptId = '88888888-8888-4888-8888-888888888890'
-  const transcriptDir = join(
-    home,
-    '.gemini/antigravity-cli/brain',
-    restoreWithTranscriptId,
-    '.system_generated/logs',
-  )
-  await mkdir(transcriptDir, { recursive: true })
-  await writeFile(
-    join(transcriptDir, 'transcript_full.jsonl'),
-    JSON.stringify({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      input_tokens: 70,
-      output_tokens: 3,
-    }) + '\n',
-  )
-  writeConversationDb(home, restoreWithTranscriptId, {
-    gen: [
-      {
-        idx: 0,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 256_000,
-          estimatedTokens: 99_999,
-        }),
-      },
-    ],
-  })
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open-restore-transcript',
-    sessionId: 'restored-tx',
-    history: 'skip',
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-      model: 'test',
-    },
-    persistence: { version: 1, data: { sessionId: restoreWithTranscriptId } },
-  })
-  await wait((e) => e.type === 'session.usage' && e.sessionId === 'restored-tx')
-  const restoredTxUsage = events.findLast(
-    (e) => e.type === 'session.usage' && e.sessionId === 'restored-tx',
-  )
-  assert.ok(restoredTxUsage?.type === 'session.usage')
-  assert.equal(restoredTxUsage.usage.contextWindowUsedTokens, 73)
-  assert.equal(restoredTxUsage.usage.contextWindowMaxTokens, 256_000)
-})
-
-test('SQLite compaction reader observes .db/.db-wal edits and lower minGenIdx cursors', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-sqlite-cache-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const brainRoot = join(home, '.gemini/antigravity-cli/brain')
-  await mkdir(brainRoot, { recursive: true })
-  const id = '33333333-3333-4333-8333-333333333331'
-
-  let openCount = 0
-  const openDb = (path: string) => {
-    openCount += 1
-    return new DatabaseSync(path, { readOnly: true, timeout: 50 })
+  await Promise.all([br, cd, eBr].map((d) => mkdir(d, { recursive: true })))
+  const chkW = async (id: string, g: GR, exp: unknown) => {
+    wrDb(cd, id, { gen: g })
+    deq(await readWin(br, id), exp)
   }
 
-  writeConversationDb(home, id, {
-    gen: [
-      {
-        idx: 0,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 12_000,
-        }),
-      },
-      {
-        idx: 1,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 512_000,
-          estimatedTokens: 19_000,
-        }),
-      },
-    ],
-  })
+  const big = Buffer.concat([encF(99, Buffer.alloc(40e3, 0x41)), encMax(512e3)])
+  const g0: GR = [
+    gR(0, 1e6),
+    { idx: 1, data: big },
+    { idx: 2, data: encF(1, encF(2, 1)) },
+    { idx: 3, data: encF(1, encF(2, 2)) },
+  ]
+  await chkW(uid('80'), g0, wE(3, 512e3))
+  await writeFile(join(cd, `${uid('89')}.db`), 'bad')
+  deq(
+    [await readWin(br, uid('8a')), await readWin(br, uid('89'))],
+    [wE(-1), wE(-1)],
+  )
+  await chkW(
+    uid('81'),
+    [gR(0, 1e6, 5e3), gR(1, 512e3, 18500)],
+    wE(1, 512e3, 18500),
+  )
+  await chkW(uid('82'), [gR(0, 1e6, 9e3), gR(1, 512e3, 0)], wE(1, 512e3))
+  await chkW(
+    uid('83'),
+    [gR(0, 512e3, 1e4), gR(1, undefined, 22e3)],
+    wE(1, 512e3, 22e3),
+  )
+  deq(await readWin(br, uid('83'), 0), wE(1, undefined, 22e3))
 
-  // First read opens SQLite once and populates cache.
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, id, -1, { openDb }),
-    { maxTokens: 512_000, estimatedTokens: 19_000, genIdx: 1 },
+  let opens = 0
+  const openDb = (p: string) => (
+    opens++,
+    new DatabaseSync(p, { readOnly: true, timeout: 50 })
   )
-  assert.equal(openCount, 1)
+  const wal = new DatabaseSync(join(cd, `${uid('84')}.db`))
+  t.after(() => wal.close())
+  wal.exec(
+    'PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)',
+  )
+  const ins = wal.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)')
+  ins.run(0, encCtx({ maxTokens: 512e3, estimatedTokens: 1e4 }))
+  const w0 = wE(0, 512e3, 1e4)
+  deq(await readWin(br, uid('84'), -1, { openDb }), w0)
+  eq(opens, 1)
+  deq(await readWin(br, uid('84'), 0, { openDb }), wE(0))
+  deq(await readWin(br, uid('84'), -1, { openDb }), w0)
+  ins.run(1, encCtx({ maxTokens: 256e3, estimatedTokens: 33e3 }))
+  deq(await readWin(br, uid('84'), 0, { openDb }), wE(1, 256e3, 33e3))
 
-  // Repeated read with identical cursor returns consistent values.
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, id, -1, { openDb }),
-    { maxTokens: 512_000, estimatedTokens: 19_000, genIdx: 1 },
-  )
-
-  // Advancing minGenIdx to >= genIdx returns no new metadata.
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, id, 1, { openDb }),
-    { genIdx: 1 },
-  )
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, id, 4, { openDb }),
-    { genIdx: 4 },
-  )
-
-  // Modifying .db invalidates the fingerprint and reopens SQLite for the new row.
-  writeConversationDb(home, id, {
-    gen: [
-      {
-        idx: 2,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 256_000,
-          estimatedTokens: 25_000,
-        }),
-      },
-    ],
-  })
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, id, 1, { openDb }),
-    { maxTokens: 256_000, estimatedTokens: 25_000, genIdx: 2 },
-  )
-
-  // Asking for a lower minGenIdx than the cached cursor reopens SQLite to scan full history.
-  const idLowerCursor = '33333333-3333-4333-8333-333333333332'
-  writeConversationDb(home, idLowerCursor, {
-    gen: [
-      {
-        idx: 0,
-        data: encodeGenMetadataContextUsage({
-          maxTokens: 1_000_000,
-          estimatedTokens: 42_000,
-        }),
-      },
-    ],
-  })
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idLowerCursor, 0, {
-      openDb,
-    }),
-    { genIdx: 0 },
-  )
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idLowerCursor, -1, {
-      openDb,
-    }),
-    { maxTokens: 1_000_000, estimatedTokens: 42_000, genIdx: 0 },
-  )
-
-  // Modifying .db-wal (while .db itself stays unchanged) updates the read.
-  const idWal = '33333333-3333-4333-8333-333333333333'
-  const convDir = join(home, '.gemini/antigravity-cli/conversations')
-  const walWriter = new DatabaseSync(join(convDir, `${idWal}.db`))
-  t.after(() => walWriter.close())
-  walWriter.exec('PRAGMA journal_mode = WAL')
-  walWriter.exec(
-    'CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)',
-  )
-  const insWal = walWriter.prepare(
-    'INSERT INTO gen_metadata (idx, data) VALUES (?, ?)',
-  )
-  insWal.run(
-    0,
-    encodeGenMetadataContextUsage({
-      maxTokens: 512_000,
-      estimatedTokens: 10_000,
-    }),
-  )
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idWal, -1, { openDb }),
-    { maxTokens: 512_000, estimatedTokens: 10_000, genIdx: 0 },
-  )
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idWal, -1, { openDb }),
-    { maxTokens: 512_000, estimatedTokens: 10_000, genIdx: 0 },
-  )
-  insWal.run(
-    1,
-    encodeGenMetadataContextUsage({
-      maxTokens: 256_000,
-      estimatedTokens: 33_000,
-    }),
-  )
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idWal, 0, { openDb }),
-    { maxTokens: 256_000, estimatedTokens: 33_000, genIdx: 1 },
-  )
+  const out = join(home, 'out.db')
+  await writeFile(out, 'out')
+  await chkSym(br, cd, out, uid('85'), '')
+  await chkSym(br, cd, out, uid('86'), '-wal')
+  await chkSym(br, cd, out, uid('87'), '-shm')
+  await symlink(home, join(home, 'e/conversations'))
+  await assert.rejects(readWin(eBr, uid('8a')), { name: 'BrainEscapeError' })
 })
 
-test('repeated SQLite compaction reads never bypass symlink validation on .db or .db-wal', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-sqlite-cache-symlink-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const brainRoot = join(home, '.gemini/antigravity-cli/brain')
-  const convDir = join(home, '.gemini/antigravity-cli/conversations')
-  await mkdir(brainRoot, { recursive: true })
-  const outsideTarget = join(home, 'outside.db')
-  await writeFile(outsideTarget, 'outside')
+test('native capacity isolation, snapshot-only cancel billing, and late/no-LF restore boundaries', async (t) => {
+  let step = 0
+  const wrS = (sid: string, l: string) =>
+    app(h.brainRoot, sid, [usr((step += 10), l), pT(step + 1, 70207, 256)])
+  const canS: PFn = async (p) => (await wrS(p.sessionId, 'cancel'), CAN)
+  const natS: PFn = async (p, rt) => (
+    await wrS(p.sessionId, 'native'),
+    await uUp(rt, p.sessionId, 1234, 128e3),
+    END
+  )
+  const h = await mk(t, seqP([natS, canS, canS, canS]))
+  await h.open()
+  await h.prompt('p1')
+  await h.prompt('p2')
+  eq(uV(h)[1], 128e3)
+  await h.configure({ model: 'gpt-oss-120b-medium' })
+  await h.prompt('p3')
+  eq(uV(h)[1], undefined)
+  await h.configure({ model: 'test' })
+  await h.prompt('p4')
+  eq(uV(h)[1], 128e3)
 
-  const idReplaceDb = '33333333-3333-4333-8333-333333333334'
-  writeConversationDb(home, idReplaceDb, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(512_000) }],
-  })
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idReplaceDb),
-    { maxTokens: 512_000, genIdx: 0 },
+  const b1 = [
+    usr(10, 's'),
+    pT(11, 100, 10, 'F'),
+    sys(12, 'bg', 'r'),
+    pT(13, 40, 4, 'W'),
+  ]
+  const h2 = await mk(
+    t,
+    seqP([
+      async (p) => (
+        await wr(h2.brainRoot, p.sessionId, b1),
+        { ...END, usage: bill(100, 10) }
+      ),
+      appP(
+        () => h2,
+        () => [usr(20, 's'), pT(21, 20, 2)],
+        CAN,
+      ),
+      async () => ({ ...CAN, usage: bill(100, 10) }),
+    ]),
   )
-  await rm(join(convDir, `${idReplaceDb}.db`))
-  await symlink(outsideTarget, join(convDir, `${idReplaceDb}.db`))
-  await assert.rejects(
-    readConversationCompactionWindow(brainRoot, idReplaceDb),
-    { name: 'BrainEscapeError' },
-  )
+  await h2.open()
+  await h2.prompt('p1')
+  deq(uV(h2).slice(2), [140, 14])
+  await h2.prompt('p2')
+  deq([uV(h2)[0], uV(h2)[2]], [22, 140])
+  await h2.prompt('p3')
+  deq(uV(h2).slice(2), [100, 10])
 
-  const idAddWalSymlink = '33333333-3333-4333-8333-333333333335'
-  writeConversationDb(home, idAddWalSymlink, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(512_000) }],
-  })
-  assert.deepEqual(
-    await readConversationCompactionWindow(brainRoot, idAddWalSymlink),
-    { maxTokens: 512_000, genIdx: 0 },
-  )
-  await symlink(outsideTarget, join(convDir, `${idAddWalSymlink}.db-wal`))
-  await assert.rejects(
-    readConversationCompactionWindow(brainRoot, idAddWalSymlink),
-    { name: 'BrainEscapeError' },
-  )
-})
-
-test('mid-turn usage_update advancing sqlGenIdx preserves turnEstimatedTokens for wakeup end-of-turn fallback', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-sqlgen-est-cache-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const nativeId = '44444444-4444-4444-8444-444444444444'
-  const sender = '55555555-5555-4555-8555-555555555555'
-  const brainDir = join(
-    home,
-    '.gemini/antigravity-cli/brain',
-    nativeId,
-    '.system_generated/logs',
-  )
-  await mkdir(brainDir, { recursive: true })
-  const events: Array<
-    import('@getpaseo/plugin/server/provider').ProviderEvent
-  > = []
-  const env = isolatedEnv(home)
-  const manager = new SessionManager({
-    launch: { command: 'agy', args: ['acp'], env },
-    usage: new AgyUsageSource({ env }),
-    capabilities: [
-      'prompt.message',
-      'prompt.command',
-      'prompt.image',
-      'session.configure',
-      'session.list',
-      'session.persistence',
-      'session.can_stop_runtime',
-      'permission',
-      'permission.tool_policy',
-      'session.subsession',
-    ],
-    emit: (event) => events.push(event),
-    commandWaitTimeoutMs: 50,
-    connectAcp: (_l, _cwd, _e, client) => {
-      const closed = new Promise<void>(() => {})
-      const rpc = {
-        closed,
-        initialize: async () => ({
-          protocolVersion: 1,
-          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.16' },
-          agentCapabilities: { loadSession: true },
-        }),
-        newSession: async () => {
-          void client.sessionUpdate({
-            sessionId: nativeId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: [],
-            },
-          })
-          return {
-            sessionId: nativeId,
-            configOptions: [
-              {
-                id: 'model',
-                name: 'Model',
-                category: 'model',
-                type: 'select',
-                currentValue: 'model-a',
-                options: [{ value: 'model-a', name: 'Model A' }],
-              },
-            ],
-          }
-        },
-        closeSession: async () => ({}),
-        prompt: async () => {
-          writeConversationDb(home, nativeId, {
-            gen: [
-              {
-                idx: 0,
-                data: encodeGenMetadataContextUsage({
-                  maxTokens: 512_000,
-                  estimatedTokens: 88_000,
-                }),
-              },
-            ],
-          })
-          // Live usage_update advances sqlGenIdx to 0 while caching turnEstimatedTokens = 88_000.
-          await client.sessionUpdate({
-            sessionId: nativeId,
-            update: {
-              sessionUpdate: 'usage_update',
-              used: 40_000,
-              size: 1_000_000,
-            },
-          })
-          // Post-RPC wakeup completes without per-step token counters in transcript_full.jsonl,
-          // so end-of-turn settlement must fall back to the cached 88_000 estimatedTokens even
-          // though sqlGenIdx is already at 0 and no new gen_metadata row was written.
-          await writeFile(
-            join(brainDir, 'transcript_full.jsonl'),
-            [
-              { step_index: 1, type: 'USER_INPUT', content: 'run' },
-              {
-                step_index: 2,
-                type: 'PLANNER_RESPONSE',
-                status: 'DONE',
-                content: 'waiting',
-              },
-              {
-                step_index: 3,
-                type: 'SYSTEM_MESSAGE',
-                content: `<SYSTEM_MESSAGE>\n[Message] sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=done\n</SYSTEM_MESSAGE>`,
-              },
-              {
-                step_index: 4,
-                type: 'PLANNER_RESPONSE',
-                status: 'DONE',
-                content: 'wakeup reply without token fields',
-              },
-            ]
-              .map((row) => JSON.stringify(row) + '\n')
-              .join(''),
-          )
-          return { stopReason: 'end_turn' as const }
-        },
-        cancel: async () => {},
-      } as unknown as ReturnType<
-        typeof import('../server/transport.ts').connectAcp
-      >['rpc']
-      return {
-        rpc,
-        exited: closed,
-        stopped: Promise.resolve(),
-        close: async () => {},
-        request: async <T>(op: Promise<T>) => op,
-        get closed() {
-          return false
-        },
-        get tier() {
-          return undefined
-        },
-        get models() {
-          return undefined
-        },
-      }
-    },
-  })
-  t.after(() => manager.close())
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open',
-    sessionId: 's',
-    history: 'skip',
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-    },
-  })
-  await manager.handle({
-    type: 'session.prompt',
-    sessionId: 's',
-    prompt: {
-      clientMessageId: 'm1',
-      delivery: 'auto',
-      input: { type: 'message', content: [{ type: 'text', text: 'go' }] },
-    },
-  })
-  const usageEvents = events.filter(
-    (
-      e,
-    ): e is Extract<
-      import('@getpaseo/plugin/server/provider').ProviderEvent,
-      { type: 'session.usage' }
-    > => e.type === 'session.usage',
-  )
-  assert.equal(usageEvents.at(-1)?.usage.contextWindowMaxTokens, 512_000)
-  assert.equal(usageEvents.at(-1)?.usage.contextWindowUsedTokens, 88_000)
-})
-
-test('live usage_update refreshes SQLite max_context_tokens on the same model and skips DB opens when unchanged', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'agy-context-live-refresh-'))
-  t.after(() => rm(home, { recursive: true, force: true }))
-  const nativeId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
-  const brainRoot = join(home, '.gemini/antigravity-cli/brain')
-  const brainDir = join(brainRoot, nativeId, '.system_generated/logs')
-  await mkdir(brainDir, { recursive: true })
-  await writeFile(
-    join(brainDir, 'transcript_full.jsonl'),
-    JSON.stringify({
-      step_index: 1,
-      type: 'PLANNER_RESPONSE',
-      input_tokens: 100,
-      output_tokens: 10,
-    }) + '\n',
-  )
-  // Seed initial SQLite compaction window (e.g. from a prior TUI AGY_CLI_AUTO_COMPACT_OVERRIDE).
-  writeConversationDb(home, nativeId, {
-    gen: [{ idx: 0, data: encodeGenMetadataMaxContext(200_000) }],
-  })
-
-  // Direct stat-cache invariant: repeated unchanged reads perform zero additional SQLite opens.
-  let openCount = 0
-  const openDb = (path: string) => {
-    openCount++
-    return new DatabaseSync(path, { readOnly: true, timeout: 50 })
+  const cg = (r: string, id: string, i: number, o: number) =>
+    wr(r, id, [pT(1, i, o), gen(2, undefined, 'CANCELED')])
+  const chkSnap = async (t1: SnapFn, aft: SnapFn, e1: number, eR: number) => {
+    const p1: PFn = async (p) => (await t1(hs.brainRoot, p.sessionId), CAN)
+    const hs = await mk(t, seqP([p1, async () => CAN]))
+    const { nativeId, opened } = await hs.open()
+    await hs.prompt('p1')
+    eq(uV(hs)[0], e1)
+    await aft(hs.brainRoot, nativeId)
+    const n = hs.eventsOf('session.usage').length
+    await hs.prompt('p2')
+    eq(hs.eventsOf('session.usage').length, n)
+    await hs.closeSession('s')
+    await hs.open({
+      sessionId: 'r',
+      requestId: 'r',
+      persistence: opened!.persistence,
+    })
+    deq([uV(hs, 'r')[0], uV(hs, 'r')[2]], [eR, undefined])
   }
-  const firstRead = await readConversationCompactionWindow(
-    brainRoot,
-    nativeId,
-    -1,
-    { openDb },
+  await chkSnap(
+    (r, id) => cg(r, id, 70, 3),
+    (r, id) => cg(r, id, 700, 30),
+    73,
+    730,
   )
-  assert.equal(firstRead.maxTokens, 200_000)
-  assert.equal(firstRead.genIdx, 0)
-  assert.equal(openCount, 1)
+  const partial = JSON.stringify(pT(2, 70207, 256))
+  const th: SnapFn = async (r, id) => {
+    await wr(r, id, [usr(1, '')], { partial })
+    throw new Error('RPC fail')
+  }
+  await chkSnap(th, async () => {}, 70463, 70463)
+})
 
-  const cachedRead = await readConversationCompactionWindow(
-    brainRoot,
-    nativeId,
-    0,
-    { openDb },
+test('SQLite estimated_tokens_used fallback and mid-turn usage_update caching/refresh work across turns and restore', async (t) => {
+  let step = 0
+  const pA = appP(
+    () => h,
+    () => [usr((step += 10), 'e'), pln(step + 1, 'No')],
+    { ...END, usage: BIG },
   )
-  assert.equal(cachedRead.maxTokens, undefined)
-  assert.equal(cachedRead.genIdx, 0)
+  const pC = appP(
+    () => h,
+    () => [usr((step += 10), 'c'), pT(step + 1, 70207, 256)],
+    CAN,
+  )
+  const h = await mk(
+    t,
+    seqP([
+      pA,
+      async () => CAN,
+      async () => CAN,
+      stT(15e3, 1_048_576, false),
+      pC,
+    ]),
+  )
+  const { nativeId } = await h.open()
+  db(h, nativeId, [gR(0, 512e3, 18500)])
+  await h.prompt('p1')
+  deq(uV(h).slice(0, 3), [18500, 512e3, 600e3])
+  const n1 = h.eventsOf('session.usage').length
+  await h.prompt('p2')
+  eq(h.eventsOf('session.usage').length, n1)
+  db(h, nativeId, [gR(1, 512e3, 24e3)])
+  await h.prompt('p3')
+  deq([uV(h)[0], uV(h)[2]], [24e3, 600e3])
+  db(h, nativeId, [gR(2, 512e3, 99999)])
+  await h.prompt('p4')
+  eq(uV(h)[0], 15e3)
+  db(h, nativeId, [gR(3, 512e3, 88888)])
+  await h.prompt('p5')
+  eq(uV(h)[0], 70463)
 
-  const { events, emit } = createEventCollector()
-  const env = isolatedEnv(home)
-  const launch = { command: 'agy', args: ['acp'], env }
-  const streamingMaxDuringPrompt: Array<number | undefined> = []
-  const manager = new SessionManager({
-    launch,
-    usage: new AgyUsageSource({ env }),
-    capabilities: ['prompt.message', 'session.configure', 'permission'],
-    emit,
-    commandWaitTimeoutMs: 50,
-    connectAcp: (_l, _cwd, _e, client) => {
-      const closed = new Promise<void>(() => {})
-      const rpc = {
-        closed,
-        initialize: async () => ({
-          protocolVersion: 1,
-          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.16' },
-          agentCapabilities: {
-            loadSession: true,
-            sessionCapabilities: { resume: {} },
-          },
-        }),
-        resumeSession: async () => {
-          void client.sessionUpdate({
-            sessionId: nativeId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: [],
-            },
-          })
-          return {
-            configOptions: [
-              {
-                id: 'model',
-                name: 'Model',
-                category: 'model',
-                type: 'select',
-                currentValue: 'model-a',
-                options: [{ value: 'model-a', name: 'Model A' }],
-              },
-            ],
-          }
-        },
-        closeSession: async () => ({}),
-        prompt: async () => {
-          await client.sessionUpdate({
-            sessionId: nativeId,
-            update: {
-              sessionUpdate: 'usage_update',
-              used: 12_000,
-              size: 1_048_576,
-            },
-          })
-          const beforeUpdate = events.findLast(
-            (e) => e.type === 'session.usage',
-          )
-          assert.ok(beforeUpdate?.type === 'session.usage')
-          streamingMaxDuringPrompt.push(
-            beforeUpdate.usage.contextWindowMaxTokens,
-          )
+  db(h, uid('89'), [gR(0, 256e3, 31400)])
+  await openP(h, 'r-est', uid('89'))
+  deq(uV(h, 'r-est').slice(0, 3), [31400, 256e3, undefined])
+  await wr(h.brainRoot, uid('90'), [pT(1, 70, 3)])
+  db(h, uid('90'), [gR(0, 256e3, 99999)])
+  await openP(h, 'r-tx', uid('90'))
+  deq(uV(h, 'r-tx').slice(0, 2), [73, 256e3])
 
-          // Mid-turn SQLite update for the same model (e.g. Orchestrator role switch or override change).
-          writeConversationDb(home, nativeId, {
-            gen: [{ idx: 1, data: encodeGenMetadataMaxContext(512_000) }],
-          })
-          await client.sessionUpdate({
-            sessionId: nativeId,
-            update: {
-              sessionUpdate: 'usage_update',
-              used: 25_000,
-              size: 1_048_576,
-            },
-          })
-          const afterUpdate = events.findLast((e) => e.type === 'session.usage')
-          assert.ok(afterUpdate?.type === 'session.usage')
-          streamingMaxDuringPrompt.push(
-            afterUpdate.usage.contextWindowMaxTokens,
-          )
-          return { stopReason: 'end_turn' as const }
-        },
-        cancel: async () => {},
-      } as unknown as ReturnType<
-        typeof import('../server/transport.ts').connectAcp
-      >['rpc']
-      return {
-        rpc,
-        exited: closed,
-        stopped: Promise.resolve(),
-        close: async () => {},
-        request: async <T>(op: Promise<T>) => op,
-        get closed() {
-          return false
-        },
-        get tier() {
-          return undefined
-        },
-        get models() {
-          return undefined
-        },
-      }
-    },
+  const wRows = [
+    usr(1, 'r'),
+    pln(2, 'w'),
+    sys(3, uid('55'), 'd'),
+    pln(4, 'reply'),
+  ]
+  const h1 = await mk(t, async (p, rt) => {
+    db(h1, p.sessionId, [gR(0, 512e3, 88e3)])
+    await uUp(rt, p.sessionId, 40e3, 1e6)
+    await wr(h1.brainRoot, p.sessionId, wRows)
+    return END
   })
-  t.after(() => manager.close())
+  await h1.open()
+  await h1.prompt('go')
+  deq(uV(h1).slice(0, 2), [88e3, 512e3])
 
-  await manager.handle({
-    type: 'session.open',
-    requestId: 'open',
-    sessionId: 's',
-    history: 'skip',
-    persistence: { version: 1, data: { sessionId: nativeId } },
-    config: {
-      cwd: home,
-      env: {},
-      mcpServers: {},
-      settings: {},
-      persist: true,
-      model: 'model-a',
+  const rId = uid('dd')
+  const seen: Array<number | undefined> = []
+  const cfg = () => defCfg({ models: [['model-a', 'Model A']] })
+  const h2 = await mk(
+    t,
+    async (p, rt) => {
+      await uUp(rt, p.sessionId, 12e3, 1_048_576)
+      seen.push(uV(h2)[1])
+      db(h2, rId, [gR(1, 512e3)])
+      await uUp(rt, p.sessionId, 25e3, 1_048_576)
+      seen.push(uV(h2)[1])
+      return END
     },
-  })
-  const openUsage = events.findLast((e) => e.type === 'session.usage')
-  assert.ok(openUsage?.type === 'session.usage')
-  assert.equal(openUsage.usage.contextWindowMaxTokens, 200_000)
-
-  await manager.handle({
-    type: 'session.prompt',
-    sessionId: 's',
-    prompt: {
-      clientMessageId: 'm1',
-      delivery: 'auto',
-      input: { type: 'message', content: [{ type: 'text', text: 'go' }] },
-    },
-  })
-  assert.deepEqual(streamingMaxDuringPrompt, [200_000, 512_000])
-  const finalUsage = events.findLast((e) => e.type === 'session.usage')
-  assert.ok(finalUsage?.type === 'session.usage')
-  assert.equal(finalUsage.usage.contextWindowMaxTokens, 512_000)
-  assert.equal(finalUsage.usage.contextWindowUsedTokens, 25_000)
+    { resume: true, configOptions: cfg },
+  )
+  await wr(h2.brainRoot, rId, [pT(1, 100, 10)])
+  db(h2, rId, [gR(0, 200e3)])
+  await openP(h2, 's', rId, 'model-a')
+  eq(uV(h2)[1], 200e3)
+  await h2.prompt('go')
+  deq(seen, [200e3, 512e3])
+  deq(uV(h2).slice(0, 2), [25e3, 512e3])
 })

@@ -1,417 +1,462 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { test, type TestContext } from 'node:test'
 import {
   PROVIDER_CAPABILITIES,
   type ProviderEvent,
 } from '@getpaseo/plugin/server/provider'
-import { createProvider } from '../server/provider.ts'
-import { AgyUsageSource } from '../server/usage.ts'
 import {
-  collectProviderEvents,
-  createSignalGate,
-  isolatedEnv,
+  appendTranscript as app,
+  genericStep as gen,
+  plannerStep as pln,
+  systemStep as sys,
+  userStep as usr,
+  writeInbox as wrInbox,
+  writeSubagent as wrSub,
+  writeTranscript as wr,
+} from './brain-fixtures.ts'
+import {
+  acpUser,
+  createFakeAcp,
+  createProviderHarness,
+  deferred,
+  deq,
+  END,
+  eq,
+  eventsOf,
+  expectEventOrder as inOrder,
   toolCalls,
+  type FakeAcpHandlers,
+  type FakeAcpRuntime,
   type ToolCallTimelineItem,
 } from './helpers.ts'
 
-const CHILD_SESSION_ID = 's:child:22222222-2222-4222-8222-222222222222'
+const NATIVE = '11111111-1111-4111-8111-111111111111'
+const CHILD = '22222222-2222-4222-8222-222222222222'
+const OTHER = '44444444-4444-4444-8444-444444444444'
+const CSID = `s:child:${CHILD}`
+const C_INV = 'call_234567890'
+const C_MSG = 'call_345678901'
+const C_KILL = 'call_456789012'
+const META = { spawnStepIndex: 2, spawnCallId: C_INV }
+const ALIVE = 'SUBAGENT_STATE_ALIVE'
+const KILLED = 'SUBAGENT_STATE_KILLED'
+const INV_IN = { Prompt: 'work', Role: 'Child' }
+const MSG_IN = (Recipient: string) => ({ Recipient, Message: 'continue' })
+type Obj = Record<string, unknown>
 
-type SubAgentToolCallItem = ToolCallTimelineItem & {
-  detail: Extract<ToolCallTimelineItem['detail'], { type: 'sub_agent' }>
+const cStep = (i: number, name: string, args: Obj) =>
+  pln(i, { toolCalls: [{ name, args }] })
+const shOut = (x?: ToolCallTimelineItem) =>
+  x?.detail.type === 'shell' ? x.detail.output : null
+const subIds = (evs: readonly ProviderEvent[], id: string) =>
+  toolCalls(evs)
+    .filter((x) => x.callId === id && x.detail.type === 'sub_agent')
+    .map((x) => (x.detail.type === 'sub_agent' ? x.detail.childSessionId : ''))
+const isTurn = (sid: string, st: string) => (e: ProviderEvent) =>
+  e.type === 'session.turn' && e.sessionId === sid && e.state === st
+const isTool = (id: string, st?: string) => (e: ProviderEvent) =>
+  e.type === 'timeline.item' &&
+  e.item.type === 'tool_call' &&
+  e.item.callId === id &&
+  (!st || e.item.status === st)
+const isMsg = (text: string, sid?: string) => (e: ProviderEvent) =>
+  e.type === 'timeline.item' &&
+  (!sid || e.sessionId === sid) &&
+  e.item.type === 'assistant_message' &&
+  e.item.text === text
+
+async function emitTool(
+  rt: FakeAcpRuntime,
+  id: string,
+  title: string,
+  rawInput: Obj,
+  rawOutput?: string,
+) {
+  await rt.emitUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: id,
+    title,
+    rawInput,
+    status: 'in_progress',
+  })
+  await rt.emitUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: id,
+    status: 'completed',
+    ...(rawOutput !== undefined ? { rawOutput } : {}),
+  })
 }
 
-function subAgentToolCalls(
-  events: readonly ProviderEvent[],
-): SubAgentToolCallItem[] {
-  return toolCalls(events).filter(
-    (item): item is SubAgentToolCallItem => item.detail.type === 'sub_agent',
+async function seedKid(
+  root: string,
+  state = ALIVE,
+  rows = [sys(0, NATIVE, 'work'), pln(1, 'done')],
+) {
+  await wrSub(root, NATIVE, CHILD, { state, ...META })
+  await wr(root, CHILD, rows)
+}
+
+async function seedInv(root: string, rt: FakeAcpRuntime) {
+  await seedKid(root)
+  const out = `Created:\n{"conversationId":"${CHILD}"}`
+  await wr(root, NATIVE, [
+    usr(0, 't'),
+    cStep(1, 'invoke_subagent', INV_IN),
+    gen(2, out),
+    pln(3, 'done'),
+  ])
+  await emitTool(rt, C_INV, 'Run invoke_subagent', INV_IN)
+}
+
+type HarnessOpts = {
+  handlers: (root: string) => FakeAcpHandlers
+  history?: 'replay' | 'skip'
+  persistence?: { version: 1; data: { sessionId: string } }
+  capabilities?: readonly string[]
+  beforeOpen?: (root: string) => Promise<void>
+  onEvent?: (e: ProviderEvent) => void
+}
+const PERSIST = { version: 1 as const, data: { sessionId: NATIVE } }
+
+async function openH(t: TestContext, opts: HarnessOpts) {
+  const acp = createFakeAcp({ nativeId: NATIVE })
+  const h = await createProviderHarness(t, {
+    capabilities: opts.capabilities ?? PROVIDER_CAPABILITIES,
+    acp,
+    onEvent: opts.onEvent,
+  })
+  Object.assign(acp.handlers, opts.handlers(h.brainRoot))
+  await opts.beforeOpen?.(h.brainRoot)
+  await h.openReady({
+    history: opts.history ?? 'replay',
+    persistence: opts.persistence,
+  })
+  return h
+}
+
+async function runLive(t: TestContext, opts: HarnessOpts) {
+  const h = await openH(t, opts)
+  await h.prompt('test')
+  await h.waitForEvent(isTurn('s', 'completed'))
+  deq(h.protocolErrors, [])
+  return h
+}
+
+async function runReplay(t: TestContext, opts: HarnessOpts) {
+  const h = await openH(t, { ...opts, persistence: PERSIST })
+  deq(h.protocolErrors, [])
+  return h
+}
+
+const runSkip = (t: TestContext, opts: HarnessOpts) =>
+  runLive(t, { ...opts, persistence: PERSIST, history: 'skip' })
+
+async function runBg(t: TestContext, calls: readonly [string, string][]) {
+  const wait = deferred<void>()
+  const inp = { CommandLine: 'sleep 1', WaitMsBeforeAsync: 1000 }
+  return runLive(t, {
+    onEvent: (e) => {
+      if (isMsg('waiting')(e)) wait.resolve()
+    },
+    handlers: (root) => ({
+      prompt: async (_p, rt) => {
+        const tid = (i: number) => `${NATIVE}/task-${i + 2}`
+        const done = (i: number, o: string) =>
+          `Task id "${tid(i)}" finished with result:\n${o}`
+        const bg = (i: number) =>
+          gen(
+            i + 2,
+            `Tool is running as a background task with task id: ${tid(i)}`,
+            'RUNNING',
+          )
+        const tCalls = calls.map(() => ({ name: 'run_command', args: inp }))
+        await wr(root, NATIVE, [
+          usr(0, 't'),
+          pln(1, { toolCalls: tCalls }),
+          ...calls.map((_, i) => bg(i)),
+          pln(calls.length + 2, 'waiting'),
+        ])
+        for (const [id] of calls)
+          await rt.emitUpdate({
+            sessionUpdate: 'tool_call',
+            toolCallId: id,
+            title: 'sleep 1',
+            status: 'in_progress',
+            rawInput: inp,
+          })
+        await rt.emitUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'waiting' },
+        })
+        void wait.promise.then(async () => {
+          for (const [i, [id, out]] of calls.entries()) {
+            const tool = {
+              conversationId: NATIVE,
+              stepIndex: i + 2,
+              callId: id,
+              name: 'run_command',
+            }
+            await wrInbox(root, NATIVE, {
+              id: `m-${i}`,
+              sender: tid(i),
+              content: done(i, out),
+              tool,
+            })
+          }
+          const base = calls.length * 2 + 2
+          const rev = calls
+            .map(([, o], i) => sys(base - i, tid(i), done(i, o)))
+            .reverse()
+          await app(root, NATIVE, [...rev, pln(base + 1, 'done')])
+        })
+        return END
+      },
+    }),
+  })
+}
+
+function assertMissingChild(h: Awaited<ReturnType<typeof openH>>) {
+  eq(
+    eventsOf(h.events, 'session.opened').filter(
+      (e) => e.parentSessionId === 's',
+    ).length,
+    1,
   )
+  deq([...new Set(h.tools().map((c) => c.callId))], [C_INV])
+  assert.ok(subIds(h.events, C_INV).includes(CSID))
 }
 
-async function run(
-  scenario: string,
-  verify: (events: ProviderEvent[]) => void,
-  afterClose?: (events: ProviderEvent[]) => void,
-  options: {
-    history?: 'replay' | 'skip'
+async function assertKill(t: TestContext, action: Obj) {
+  const done = deferred<void>()
+  const h = await runLive(t, {
+    onEvent: (e) => {
+      if (isTool(C_MSG, 'completed')(e)) done.resolve()
+    },
+    beforeOpen: async (root) => {
+      await seedKid(root, ALIVE, [
+        sys(0, NATIVE, 'w'),
+        cStep(1, 'run_command', { CommandLine: 'w' }),
+      ])
+      const out = `Created:\n{"conversationId":"${CHILD}"}`
+      await wr(root, NATIVE, [
+        usr(0, 't'),
+        cStep(1, 'invoke_subagent', { Prompt: 'w' }),
+        gen(2, out),
+        pln(3, 'done'),
+      ])
+    },
+    handlers: (root) => ({
+      prompt: async (_p, rt) => {
+        const inp = MSG_IN(CHILD)
+        await app(root, NATIVE, [
+          usr(4, 't'),
+          cStep(5, 'send_message', inp),
+          gen(6, 'Sent'),
+          cStep(7, 'manage_subagents', action),
+          gen(8, 'Killed'),
+          pln(9, 'done'),
+        ])
+        await emitTool(rt, C_MSG, 'Run send_message', inp, 'Sent')
+        await done.promise
+        await wrSub(root, NATIVE, CHILD, { state: KILLED, ...META })
+        await emitTool(rt, C_KILL, 'Run manage_subagents', action)
+        return END
+      },
+    }),
+  })
+  eq(eventsOf(h.events, 'session.opened', CSID).length, 1)
+  deq(subIds(h.events, C_MSG), [CSID, CSID])
+  inOrder(h.events, [
+    (e) => e.type === 'session.opened' && e.sessionId === CSID,
+    isTool(C_MSG),
+    isTool(C_KILL),
+    isTurn(CSID, 'canceled'),
+    isTurn('s', 'completed'),
+  ])
+  await h.close()
+  assert.ok(eventsOf(h.events, 'session.closed', CSID).length > 0)
+}
+
+async function checkOwner(
+  t: TestContext,
+  to: string,
+  wantId: string | undefined,
+  wantOpen: number,
+  extra: {
+    runner?: typeof runLive
+    beforeOpen?: (root: string) => Promise<void>
+    onPrompt?: (root: string) => Promise<void>
+    onLoad?: (rt: FakeAcpRuntime) => Promise<void>
     capabilities?: readonly string[]
   } = {},
 ) {
-  const home = await mkdtemp(join(tmpdir(), 'agy-compat-'))
-  const gate = await createSignalGate(home, 'compat.sock')
-  const env = isolatedEnv(home, {
-    AGY_COMPAT_SCENARIO: scenario,
-    AGY_COMPAT_GATE: gate.socketPath,
-  })
-  const provider = await createProvider(new AgyUsageSource({ env })).connect({
-    versions: [1],
-    capabilities: options.capabilities ?? PROVIDER_CAPABILITIES,
-    launch: {
-      command: process.execPath,
-      args: [fileURLToPath(new URL('./compat-acp.ts', import.meta.url))],
-      env,
+  const done = deferred<void>()
+  const inp = MSG_IN(to)
+  const h = await (extra.runner ?? runLive)(t, {
+    capabilities: extra.capabilities,
+    beforeOpen: extra.beforeOpen,
+    onEvent: (e) => {
+      if (isTool(C_MSG, 'completed')(e)) done.resolve()
     },
-  })
-  const {
-    events,
-    protocolErrors,
-    wait: until,
-  } = collectProviderEvents(provider, (event) => {
-    if (
-      event.type === 'timeline.item' &&
-      ((event.item.type === 'tool_call' &&
-        event.item.callId === 'call_345678901' &&
-        event.item.status === 'completed') ||
-        (event.item.type === 'assistant_message' &&
-          event.item.text === 'waiting'))
-    )
-      gate.release()
-  })
-  try {
-    await provider.send({
-      type: 'session.open',
-      requestId: 'open',
-      sessionId: 's',
-      history: options.history ?? 'replay',
-      ...(scenario.startsWith('history') || options.history === 'skip'
-        ? {
-            persistence: {
-              version: 1,
-              data: { sessionId: '11111111-1111-4111-8111-111111111111' },
-            },
-          }
-        : {}),
-      config: {
-        cwd: home,
-        env: {},
-        mcpServers: {},
-        settings: {},
-        persist: true,
-      },
-    })
-    await until(
-      (event) => event.type === 'session.ready' && event.sessionId === 's',
-    )
-    if (scenario.startsWith('history')) {
-      assert.deepEqual(protocolErrors, [])
-      verify(events)
-      return
-    }
-    await provider.send({
-      type: 'session.prompt',
-      sessionId: 's',
-      prompt: {
-        clientMessageId: 'prompt',
-        delivery: 'auto',
-        input: { type: 'message', content: [{ type: 'text', text: 'test' }] },
-      },
-    })
-    await until(
-      (event) =>
-        event.type === 'session.turn' &&
-        event.sessionId === 's' &&
-        event.state === 'completed',
-    )
-    assert.deepEqual(protocolErrors, [])
-    verify(events)
-  } finally {
-    await provider.close()
-    await gate.close()
-    afterClose?.(events)
-    await rm(home, { recursive: true, force: true })
-  }
-}
-
-async function assertMissingChildIdFilled(scenario: 'child' | 'history') {
-  await run(scenario, (events) => {
-    const children = events.filter(
-      (event) =>
-        event.type === 'session.opened' && event.parentSessionId === 's',
-    )
-    assert.equal(
-      children.length,
-      1,
-      'the initial invocation must register its native child',
-    )
-    const calls = toolCalls(events)
-    assert.deepEqual(
-      [...new Set(calls.map((call) => call.callId))],
-      ['call_234567890'],
-    )
-    assert.ok(
-      calls.some(
-        (call) =>
-          call.detail.type === 'sub_agent' &&
-          call.detail.childSessionId === CHILD_SESSION_ID,
+    handlers: (root) => ({
+      loadSessionHandler: async (_p, rt) => (
+        await extra.onLoad?.(rt),
+        rt.emitCommands([]),
+        {}
       ),
-    )
+      prompt: async (_p, rt) => (
+        await extra.onPrompt?.(root),
+        await wr(root, NATIVE, [
+          usr(0, 't'),
+          cStep(1, 'send_message', inp),
+          gen(2, 'Sent'),
+          pln(3, 'done'),
+        ]),
+        await emitTool(rt, C_MSG, 'Run send_message', inp, 'Sent'),
+        await done.promise,
+        END
+      ),
+    }),
   })
+  deq(subIds(h.events, C_MSG), [wantId, wantId])
+  eq(eventsOf(h.events, 'session.opened').length, wantOpen)
+  return h
 }
 
-async function assertManageSubagentsCancelsChildren(
-  scenario: 'kill' | 'kill-all',
-) {
-  await run(
-    scenario,
-    (events) => {
-      assert.equal(
-        events.filter(
-          (event) =>
-            event.type === 'session.opened' &&
-            event.sessionId === CHILD_SESSION_ID,
-        ).length,
-        1,
-        'a killed child is never reopened by later settlement',
-      )
-      const messageEvents = events.filter(
-        (e) =>
-          e.type === 'timeline.item' &&
-          e.item.type === 'tool_call' &&
-          e.item.callId === 'call_345678901',
-      )
-      assert.equal(
-        messageEvents.length,
-        2,
-        'only the running and completed live message events',
-      )
-      assert.deepEqual(
-        subAgentToolCalls(events)
-          .filter((item) => item.callId === 'call_345678901')
-          .map((item) => item.detail.childSessionId),
-        [CHILD_SESSION_ID, CHILD_SESSION_ID],
-      )
-      const firstMessage = events.indexOf(messageEvents[0])
-      const openedIndex = events.findIndex(
-        (e) => e.type === 'session.opened' && e.sessionId === CHILD_SESSION_ID,
-      )
-      const manageIndex = events.findIndex(
-        (e) =>
-          e.type === 'timeline.item' &&
-          e.item.type === 'tool_call' &&
-          e.item.callId === 'call_456789012',
-      )
-      assert.ok(openedIndex < firstMessage && firstMessage < manageIndex)
-      const canceled = events.findIndex(
-        (event) =>
-          event.type === 'session.turn' &&
-          event.sessionId === CHILD_SESSION_ID &&
-          event.state === 'canceled',
-      )
-      const parentDone = events.findIndex(
-        (event) =>
-          event.type === 'session.turn' &&
-          event.sessionId === 's' &&
-          event.state === 'completed',
-      )
-      assert.ok(
-        canceled >= 0,
-        'a successful native cancellation must stop the child watcher',
-      )
-      assert.ok(
-        canceled < parentDone,
-        'the child is canceled before the parent turn completes',
-      )
-    },
-    (events) =>
-      assert.ok(
-        events.some(
-          (event) =>
-            event.type === 'session.closed' &&
-            event.sessionId === CHILD_SESSION_ID,
+const killKidRows = (reply: string) => [
+  sys(0, NATIVE, 'w'),
+  pln(1, reply),
+  cStep(2, 'run_command', { CommandLine: 'sleep' }),
+]
+const emitOldUser = (rt: FakeAcpRuntime) => rt.emitUpdate(acpUser('old'))
+
+test('native Brain calls without IDs and reverse-order parallel calls retain ACP identities', async (t) => {
+  const s = await runBg(t, [['call_123456789', 'output']])
+  deq([...new Set(s.tools().map((x) => x.callId))], ['call_123456789'])
+  deq(
+    [s.tools().at(-1)?.status, shOut(s.tools().at(-1))],
+    ['completed', 'output'],
+  )
+
+  const p = await runBg(t, [
+    ['call_123456789', 'first'],
+    ['call_987654321', 'second'],
+  ])
+  const m = new Map(p.tools().map((x) => [x.callId, x]))
+  deq([...m.keys()], ['call_123456789', 'call_987654321'])
+  const [c1, c2] = [m.get('call_123456789'), m.get('call_987654321')]
+  deq(
+    [c1?.status, shOut(c1), c2?.status, shOut(c2)],
+    ['completed', 'first', 'completed', 'second'],
+  )
+})
+
+test('Brain fills missing child ID for live and history ACP invoke with no output', async (t) => {
+  assertMissingChild(
+    await runLive(t, {
+      handlers: (root) => ({
+        prompt: async (_p, rt) => (await seedInv(root, rt), END),
+      }),
+    }),
+  )
+  assertMissingChild(
+    await runReplay(t, {
+      handlers: (root) => ({
+        loadSessionHandler: async (_p, rt) => (
+          await emitOldUser(rt),
+          await seedInv(root, rt),
+          rt.emitCommands([]),
+          {}
         ),
-        'closing the parent closes the killed child session',
+      }),
+    }),
+  )
+})
+
+test('replaying a historical kill and live spawn-kill preserve child history before cancellation', async (t) => {
+  const act = { Action: 'kill_all' }
+  const replayH = await runReplay(t, {
+    handlers: (root) => ({
+      loadSessionHandler: async (_p, rt) => (
+        await emitOldUser(rt),
+        await seedInv(root, rt),
+        await seedKid(root, KILLED, killKidRows('Saved child reply')),
+        await app(root, NATIVE, [
+          usr(4, 't'),
+          cStep(5, 'manage_subagents', act),
+          gen(6, 'Killed'),
+          pln(7, 'done'),
+        ]),
+        await emitTool(rt, C_MSG, 'Run manage_subagents', act),
+        rt.emitCommands([]),
+        {}
       ),
-  )
-}
-
-async function assertMessageOwnership(
-  scenario: string,
-  expectedChildSessionId: string | undefined,
-  expectedOpenedCount: number,
-) {
-  await run(scenario, (events) => {
-    const messages = subAgentToolCalls(events).filter(
-      (item) => item.callId === 'call_345678901',
-    )
-    assert.deepEqual(
-      messages.map((item) => item.detail.childSessionId),
-      [expectedChildSessionId, expectedChildSessionId],
-    )
-    assert.equal(
-      events.filter((e) => e.type === 'session.opened').length,
-      expectedOpenedCount,
-    )
+    }),
   })
-}
+  eq(eventsOf(replayH.events, 'session.opened', CSID).length, 1)
+  inOrder(replayH.events, [
+    isMsg('Saved child reply', CSID),
+    isTurn(CSID, 'canceled'),
+  ])
+  eq(replayH.tools(CSID).at(-1)?.status, 'canceled')
 
-test('native Brain calls without IDs complete the existing ACP tool card', async () => {
-  await run('background', (events) => {
-    const tools = toolCalls(events)
-    assert.deepEqual(
-      [...new Set(tools.map((tool) => tool.callId))],
-      ['call_123456789'],
-    )
-    const final = tools.at(-1)!
-    assert.equal(final.status, 'completed')
-    assert.ok(final.detail.type === 'shell' && final.detail.output === 'output')
-  })
-})
-
-test('identical parallel native calls retain their ACP identities when results arrive in reverse order', async () => {
-  await run('parallel', (events) => {
-    const final = new Map(toolCalls(events).map((tool) => [tool.callId, tool]))
-    assert.deepEqual([...final.keys()], ['call_123456789', 'call_987654321'])
-    const first = final.get('call_123456789')!
-    assert.equal(first.status, 'completed')
-    assert.ok(first.detail.type === 'shell' && first.detail.output === 'first')
-    const second = final.get('call_987654321')!
-    assert.equal(second.status, 'completed')
-    assert.ok(
-      second.detail.type === 'shell' && second.detail.output === 'second',
-    )
-  })
-})
-
-test('Brain fills the missing child ID for child ACP invoke with no output', () =>
-  assertMissingChildIdFilled('child'))
-
-test('Brain fills the missing child ID for history ACP invoke with no output', () =>
-  assertMissingChildIdFilled('history'))
-
-test('replaying a historical kill preserves the child timeline before cancellation', async () => {
-  await run('history-kill', (events) => {
-    const childEvents = events.filter(
-      (event) => 'sessionId' in event && event.sessionId === CHILD_SESSION_ID,
-    )
-    const replyIndex = childEvents.findIndex(
-      (event) =>
-        event.type === 'timeline.item' &&
-        event.item.type === 'assistant_message' &&
-        event.item.text === 'Saved child reply',
-    )
-    const canceledIndex = childEvents.findIndex(
-      (event) => event.type === 'session.turn' && event.state === 'canceled',
-    )
-    assert.ok(replyIndex >= 0, 'the child history must be read')
-    assert.ok(canceledIndex > replyIndex, 'cancel only after replaying history')
-    const finalTool = childEvents.findLast(
-      (event) =>
-        event.type === 'timeline.item' && event.item.type === 'tool_call',
-    )
-    assert.ok(
-      finalTool?.type === 'timeline.item' &&
-        finalTool.item.type === 'tool_call' &&
-        finalTool.item.status === 'canceled',
-    )
-  })
-})
-
-test('native Run manage_subagents kill cancels registered children', () =>
-  assertManageSubagentsCancelsChildren('kill'))
-
-test('native Run manage_subagents kill-all cancels registered children', () =>
-  assertManageSubagentsCancelsChildren('kill-all'))
-
-test('message ownership is resolved before publishing: owned-message', () =>
-  assertMessageOwnership('owned-message', CHILD_SESSION_ID, 2))
-
-test('message ownership is resolved before publishing: owned-message-late', () =>
-  assertMessageOwnership('owned-message-late', CHILD_SESSION_ID, 2))
-
-test('message ownership is resolved before publishing: owned-message-killed', () =>
-  assertMessageOwnership('owned-message-killed', undefined, 1))
-
-test('message ownership is resolved before publishing: root-message', () =>
-  assertMessageOwnership('root-message', undefined, 1))
-
-test('message ownership is resolved before publishing: unknown-message', () =>
-  assertMessageOwnership('unknown-message', undefined, 1))
-
-test('message ownership is resolved before publishing: history-message', () =>
-  assertMessageOwnership('history-message', CHILD_SESSION_ID, 2))
-
-test('skip restoration resolves the first live message to a historical child', async () => {
-  await run(
-    'owned-message',
-    (events) => {
-      const messages = subAgentToolCalls(events).filter(
-        (item) => item.callId === 'call_345678901',
-      )
-      assert.deepEqual(
-        messages.map((item) => item.detail.childSessionId),
-        [CHILD_SESSION_ID, CHILD_SESSION_ID],
-      )
-    },
-    undefined,
-    { history: 'skip' },
-  )
-})
-
-test('without subsession capability message targets never leak native IDs', async () => {
-  await run(
-    'owned-message',
-    (events) => {
-      assert.equal(events.filter((e) => e.type === 'session.opened').length, 1)
-      assert.deepEqual(
-        subAgentToolCalls(events).map((item) => ({
-          callId: item.callId,
-          status: item.status,
-          childSessionId: item.detail.childSessionId,
-        })),
-        [
-          {
-            callId: 'call_345678901',
-            status: 'running',
-            childSessionId: undefined,
-          },
-          {
-            callId: 'call_345678901',
-            status: 'completed',
-            childSessionId: undefined,
-          },
-        ],
-      )
-    },
-    undefined,
-    {
-      capabilities: PROVIDER_CAPABILITIES.filter(
-        (c) => c !== 'session.subsession',
+  const liveH = await runLive(t, {
+    handlers: (root) => ({
+      prompt: async (_p, rt) => (
+        await seedKid(root, KILLED, killKidRows('Saved before kill')),
+        await wr(root, NATIVE, [
+          usr(0, 't'),
+          cStep(1, 'invoke_subagent', INV_IN),
+          gen(2, JSON.stringify({ conversationId: CHILD })),
+          cStep(3, 'manage_subagents', act),
+          gen(4, 'Killed'),
+          pln(5, 'done'),
+        ]),
+        await emitTool(rt, C_INV, 'Run invoke_subagent', INV_IN),
+        END
       ),
-    },
-  )
+    }),
+  })
+  eq(eventsOf(liveH.events, 'session.opened', CSID).length, 1)
+  inOrder(liveH.events, [
+    isMsg('Saved before kill', CSID),
+    isTurn(CSID, 'canceled'),
+    isTurn('s', 'completed'),
+  ])
 })
 
-test('a child spawned and killed in one live poll retains its history before cancellation', async () => {
-  await run('spawn-kill', (events) => {
-    assert.equal(
-      events.filter(
-        (e) => e.type === 'session.opened' && e.sessionId === CHILD_SESSION_ID,
-      ).length,
-      1,
-    )
-    const saved = events.findIndex(
-      (e) =>
-        e.type === 'timeline.item' &&
-        e.sessionId === CHILD_SESSION_ID &&
-        e.item.type === 'assistant_message' &&
-        e.item.text === 'Saved before kill',
-    )
-    const canceled = events.findIndex(
-      (e) =>
-        e.type === 'session.turn' &&
-        e.sessionId === CHILD_SESSION_ID &&
-        e.state === 'canceled',
-    )
-    const completed = events.findIndex(
-      (e) =>
-        e.type === 'session.turn' &&
-        e.sessionId === 's' &&
-        e.state === 'completed',
-    )
-    assert.ok(saved >= 0 && saved < canceled && canceled < completed)
+test('native Run manage_subagents kill and kill-all cancel registered children', async (t) => {
+  await assertKill(t, { Action: 'kill', ConversationIds: [CHILD] })
+  await assertKill(t, { Action: 'kill_all' })
+})
+
+test('message ownership resolves before publishing across live, late, killed, root, unknown, history, skip, and no-subsession', async (t) => {
+  const seedAlive = (root: string) => seedKid(root, ALIVE)
+  const seedKilled = (root: string) => seedKid(root, KILLED)
+  await checkOwner(t, CHILD, CSID, 2, { beforeOpen: seedAlive })
+  await checkOwner(t, CHILD, CSID, 2, { onPrompt: seedAlive })
+  await checkOwner(t, CHILD, undefined, 1, { beforeOpen: seedKilled })
+  await checkOwner(t, NATIVE, undefined, 1)
+  await checkOwner(t, OTHER, undefined, 1)
+  await checkOwner(t, CHILD, CSID, 2, {
+    runner: runReplay,
+    beforeOpen: seedAlive,
+    onLoad: (rt) => emitTool(rt, C_MSG, 'Run send_message', MSG_IN(CHILD)),
   })
+  await checkOwner(t, CHILD, CSID, 2, {
+    runner: runSkip,
+    beforeOpen: seedAlive,
+  })
+  const noSub = PROVIDER_CAPABILITIES.filter((c) => c !== 'session.subsession')
+  const noSubH = await checkOwner(t, CHILD, undefined, 1, {
+    beforeOpen: seedAlive,
+    capabilities: noSub,
+  })
+  deq(
+    noSubH
+      .tools()
+      .filter((x) => x.callId === C_MSG)
+      .map((x) => x.status),
+    ['running', 'completed'],
+  )
 })

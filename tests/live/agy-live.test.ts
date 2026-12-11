@@ -4,7 +4,6 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  catalogCacheKey,
   providerStatus,
   resolveCatalogCacheKey,
 } from '../../server/preflight.ts'
@@ -17,7 +16,16 @@ test(
   async () => {
     const status = await providerStatus()
     assert.equal(status.available, true, status.diagnostic)
-    assert.notEqual(await resolveCatalogCacheKey(), catalogCacheKey())
+    const key = await resolveCatalogCacheKey()
+    assert.match(key, /^[a-f0-9]{64}$/)
+    assert.notEqual(
+      key,
+      await resolveCatalogCacheKey({
+        command: 'agy',
+        args: ['acp'],
+        env: { PATH: '', HOME: '/nonexistent-agy-home' },
+      }),
+    )
   },
 )
 

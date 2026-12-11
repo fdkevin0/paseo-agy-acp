@@ -6,20 +6,37 @@ import { promisify } from 'node:util'
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import { spawnProcess, terminateProcess } from '@getpaseo/plugin/server'
 import type { ProviderLaunch } from '@getpaseo/plugin/server/provider'
-import { z } from 'zod'
-import { detachString, mergeEnv, record, type Rec } from './common.ts'
+import {
+  detachString,
+  mergeEnv,
+  PACKAGE_VERSION,
+  record,
+  text,
+  type Rec,
+} from './common.ts'
 import { nativeModelsSchema, type SessionMetadata } from './mapping.ts'
 import { RequestPermissionRequestSchema } from './permissions.ts'
+import { agyVersionDiagnostic } from './preflight.ts'
 
 const execFileAsync = promisify(execFile)
-const optStr = z.string().optional()
-const tierSchema = z.object({ id: optStr, name: optStr })
 const isWin = process.platform === 'win32'
+const CLOSED = 'Provider connection is closed'
+const CANCELED = 'Request canceled'
 const NOOP = () => {}
 const CANCEL_PERM = { outcome: { outcome: 'cancelled' as const } }
 const CANCEL_ELICIT = { action: 'cancel' }
+const INIT_REQ = {
+  protocolVersion: acp.PROTOCOL_VERSION,
+  clientInfo: { name: 'paseo-agy-acp', version: PACKAGE_VERSION },
+  clientCapabilities: {
+    fs: { readTextFile: false, writeTextFile: false },
+    terminal: false,
+    elicitation: { form: {} },
+  },
+}
 const sleep = (ms: number, signal?: AbortSignal) =>
   delay(ms, undefined, signal ? { signal } : { ref: false })
+
 export type AcpClient = {
   sessionUpdate: (p: acp.SessionNotification) => Promise<void>
   requestPermission: (
@@ -27,17 +44,100 @@ export type AcpClient = {
   ) => Promise<acp.RequestPermissionResponse>
   requestElicitation?: (p: Rec) => Promise<Rec>
 }
+export type ControlTransport = ReturnType<typeof connectAcp>
+export type InitializedAcp = Awaited<ReturnType<typeof initializeAcp>>
 type ReqOpts = {
   timeoutMs?: number
   idleTimeoutMs?: number
   maxTimeoutMs?: number
   fatalOnTimeout?: boolean
 }
-type Timer = NodeJS.Timeout | undefined
+type ConnectOpts = {
+  requestTimeoutMs?: number
+  wrap?: readonly [string, ...string[]]
+}
+
+export const abortError = (s: AbortSignal, m = CLOSED) =>
+  s.reason instanceof Error ? s.reason : new Error(m)
+
+export async function raceAbort<T>(p: Promise<T>, s?: AbortSignal, m?: string) {
+  if (!s) return p
+  if (s.aborted) throw (void p.catch(NOOP), abortError(s, m))
+  let off!: () => void
+  const ab = new Promise<never>((_, rej) => {
+    const fn = () => rej(abortError(s, m))
+    s.addEventListener('abort', fn, { once: true })
+    off = () => s.removeEventListener('abort', fn)
+  })
+  const v = await Promise.race([p, ab]).finally(off)
+  if (s.aborted) throw abortError(s, m)
+  return v
+}
+
+export const closeDisposableSession = (t: ControlTransport, sid: string) =>
+  t
+    .request(t.rpc.closeSession({ sessionId: sid }), {
+      timeoutMs: 1500,
+      fatalOnTimeout: false,
+    })
+    .then(
+      () => !t.closed,
+      () => false,
+    )
+
+export class TransportTracker {
+  private active = new Set<ControlTransport>()
+  track(t: ControlTransport) {
+    if (!this.active.has(t))
+      (this.active.add(t), void t.stopped.finally(() => this.active.delete(t)))
+  }
+  async closeAll() {
+    const all = [...this.active]
+    this.active.clear()
+    await Promise.all(all.map((t) => t.close().catch(NOOP)))
+  }
+}
+
+export async function initializeAcp(t: ControlTransport, s?: AbortSignal) {
+  if (s?.aborted) throw abortError(s)
+  const init = await raceAbort(t.request(t.rpc.initialize(INIT_REQ)), s)
+  const diag = agyVersionDiagnostic(init.agentInfo?.version)
+  if (diag) throw new Error(diag)
+  return init
+}
+
+export async function withAcp<T>(
+  launch: ProviderLaunch | undefined,
+  cwd: string,
+  fn: (t: ControlTransport) => Promise<T>,
+  o: { signal?: AbortSignal; connect?: typeof connectAcp } = {},
+) {
+  const { signal: s, connect = connectAcp } = o
+  if (s?.aborted) throw abortError(s, CANCELED)
+  const t = connect(
+    launch,
+    cwd,
+    {},
+    {
+      sessionUpdate: async () => {},
+      requestPermission: async () => CANCEL_PERM,
+    },
+    NOOP,
+  )
+  const close = () => void t.close().catch(NOOP)
+  s?.addEventListener('abort', close, { once: true })
+  try {
+    await initializeAcp(t, s)
+    return await raceAbort(fn(t), s, CANCELED)
+  } finally {
+    s?.removeEventListener('abort', close)
+    await t.close().catch(NOOP)
+  }
+}
 
 async function ownedGroups(
   pid: number,
-  s: AbortSignal,
+  signal: AbortSignal,
   env: NodeJS.ProcessEnv,
 ) {
   const ps = (a: string[]) =>
@@ -45,12 +145,12 @@ async function ownedGroups(
       encoding: 'utf8',
       timeout: 200,
       killSignal: 'SIGKILL',
-      signal: s,
+      signal,
       env,
     })
   const { stdout } = await ps(['-A', '-o', 'pid=,ppid=,pgid=']).catch((e) => {
     if (
-      s.aborted ||
+      signal.aborted ||
       e?.killed ||
       /AbortError|ENOENT|ETIMEDOUT/.test(`${e?.name}${e?.code}`)
     )
@@ -79,7 +179,7 @@ export function connectAcp(
   env: Readonly<Record<string, string>>,
   client: AcpClient,
   onExit: (error: Error) => void,
-  options?: { requestTimeoutMs?: number },
+  options?: ConnectOpts,
 ) {
   const cmd = launch?.command ?? 'agy',
     defMs = options?.requestTimeoutMs ?? 30_000
@@ -90,20 +190,22 @@ export function connectAcp(
     env: env0,
     stdio: 'pipe',
     detached: !isWin,
+    wrap: options?.wrap,
   })
   const { stdin, stdout: out, stderr: err, pid } = child
   const st = {
     closed: false,
-    tier: undefined as z.infer<typeof tierSchema> | undefined,
+    tier: undefined as string | undefined,
     models: undefined as SessionMetadata['models'],
   }
   let stderr = '',
-    exitSt = ''
+    exitSt = '',
+    onExited!: () => void,
+    onStopped!: () => void
   err.on('data', (c) => (stderr = detachString((stderr + c).slice(-4096))))
   const errDone = new Promise<void>((r) =>
     ['end', 'close', 'error'].forEach((e) => err.once(e, r)),
   )
-  let onExited!: () => void, onStopped!: () => void
   const exited = new Promise<void>((r) => (onExited = r))
   const stopped = new Promise<void>((r) => (onStopped = r))
   const exitErr = (fb: string) =>
@@ -123,9 +225,9 @@ export function connectAcp(
   const wire = new Set<() => void>()
   const stdout = Readable.toWeb(out).pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
-      transform: (c, ctrl) => (
+      transform: (c, q) => (
         c.byteLength && wire.forEach((f) => f()),
-        ctrl.enqueue(c)
+        q.enqueue(c)
       ),
     }),
   )
@@ -139,7 +241,7 @@ export function connectAcp(
       : CANCEL_ELICIT
   const readable = stream.readable.pipeThrough(
     new TransformStream({
-      async transform(msg, ctrl) {
+      async transform(msg, q) {
         if ('method' in msg && 'id' in msg) {
           if (msg.method === 'elicitation/create')
             return void elicit(msg.params)
@@ -154,11 +256,12 @@ export function connectAcp(
         }
         if ('result' in msg) {
           const r = record(msg.result)
-          const t = record(record(r._meta).antigravity).tier
           st.models = nativeModelsSchema.safeParse(r.models).data ?? st.models
-          st.tier = tierSchema.safeParse(t).data ?? st.tier
+          st.tier =
+            text(record(record(record(r._meta).antigravity).tier).name) ??
+            st.tier
         }
-        ctrl.enqueue(msg)
+        q.enqueue(msg)
       },
       async flush() {
         if (st.closed) return
@@ -197,7 +300,7 @@ export function connectAcp(
   }
   void rpc.closed.then(() => fail(exitErr('ACP connection closed')))
   let closing: Promise<void> | undefined
-  async function runClose(): Promise<void> {
+  async function runClose() {
     st.closed = true
     const groups = new Set<number>(!isWin && pid ? [pid] : [])
     const ac = new AbortController(),
@@ -244,8 +347,8 @@ export function connectAcp(
   }
   const close = () => (closing ??= runClose())
   function request<T>(op: Promise<T>, o: ReqOpts = {}): Promise<T> {
-    let t: Timer,
-      max: Timer,
+    let t: NodeJS.Timeout | undefined,
+      max: NodeJS.Timeout | undefined,
       onWire: (() => void) | undefined,
       done = false
     const timeout = new Promise<never>((_, rej) => {
