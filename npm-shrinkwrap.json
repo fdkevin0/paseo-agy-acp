@@ -12,7 +12,7 @@
         "@agentclientprotocol/sdk": "^2.7.0"
       },
       "devDependencies": {
-        "@getpaseo/plugin": "0.19.0",
+        "@getpaseo/plugin": "0.20.3",
         "@types/node": "^22.0.0",
         "prettier": "^3.6.2",
         "typescript": "^7.0.0",
@@ -38,36 +38,36 @@
       }
     },
     "node_modules/@getpaseo/client": {
-      "version": "0.19.0",
-      "resolved": "https://registry.npmjs.org/@getpaseo/client/-/client-0.19.0.tgz",
-      "integrity": "sha512-t+Ra3ENzJPjFTBjB11SFkWQhAWRPr7mArX9QMrcgKpbWETsB6a1l0UkcdE3VuU2K74MXBAXQ/axf5lQ3+JVyug==",
+      "version": "0.20.3",
+      "resolved": "https://registry.npmjs.org/@getpaseo/client/-/client-0.20.3.tgz",
+      "integrity": "sha512-EHHorixLhNSgNTK0Q+Th5HDWO/FyEqh7H/5CpiBWt8+3QDtoYuNM5QDeqjUCsZDjuzEx+NqPw0kie9Z4xZzesw==",
       "dev": true,
       "license": "Apache-2.0",
       "peer": true,
       "dependencies": {
-        "@getpaseo/protocol": "0.19.0",
-        "@getpaseo/relay": "0.19.0",
-        "ws": "^8.20.0",
-        "zod": "^4.4.3"
+        "@getpaseo/protocol": "0.20.3",
+        "@getpaseo/relay": "0.20.3",
+        "ws": "8.20.0",
+        "zod": "4.4.3"
       }
     },
     "node_modules/@getpaseo/plugin": {
-      "version": "0.19.0",
-      "resolved": "https://registry.npmjs.org/@getpaseo/plugin/-/plugin-0.19.0.tgz",
-      "integrity": "sha512-a9XWNBYv2CJV0qunoEm0oV9/faQc0tp/0j2Eh8+Ph0IlyUx+vH1nNluR8zHY7ic/JrwsldpDkhOG3ADd4PNlDw==",
+      "version": "0.20.3",
+      "resolved": "https://registry.npmjs.org/@getpaseo/plugin/-/plugin-0.20.3.tgz",
+      "integrity": "sha512-mgdxhYoKJkRB4xfpu0f5Q4/g2RV/9lRwLEInVZWE5YPa+YG1gLNmv64b4IRz3zZVvfRa9xqKe6zc1ihf7+6i8g==",
       "dev": true,
       "license": "Apache-2.0",
       "dependencies": {
-        "@agentclientprotocol/sdk": "^1.4.0",
-        "i18next": "^26.3.0",
-        "use-sync-external-store": "^1.6.0"
+        "@agentclientprotocol/sdk": "1.4.0",
+        "i18next": "26.3.0",
+        "use-sync-external-store": "1.6.0"
       },
       "peerDependencies": {
-        "@getpaseo/client": "0.19.0",
-        "@getpaseo/protocol": "0.19.0",
+        "@getpaseo/client": "0.20.3",
+        "@getpaseo/protocol": "0.20.3",
         "react": ">=19.1.0 <20",
         "react-native": ">=0.81.5",
-        "zod": "^4.4.3"
+        "zod": "4.4.3"
       },
       "peerDependenciesMeta": {
         "react-native": {
@@ -76,41 +76,80 @@
       }
     },
     "node_modules/@getpaseo/plugin/node_modules/@agentclientprotocol/sdk": {
-      "version": "1.9.0",
-      "resolved": "https://registry.npmjs.org/@agentclientprotocol/sdk/-/sdk-1.9.0.tgz",
-      "integrity": "sha512-saCOTPYBK1iqWqJFAYHXbg3+zCoFXyZZFoqQAwdTWkbrZZPpAETr80QOnYr2l+dzPwL0jpNhn3eDY8MoEIDbUA==",
+      "version": "1.4.0",
+      "resolved": "https://registry.npmjs.org/@agentclientprotocol/sdk/-/sdk-1.4.0.tgz",
+      "integrity": "sha512-/eufudw+aFY1LKLolT6yFE6UMmYRl7fMJ/DEONSIyR6wI3slHWITBsANRGqXEY8FRzqUxwh7QEaGiZHcJPVThg==",
       "dev": true,
       "license": "Apache-2.0",
       "peerDependencies": {
         "zod": "^3.25.0 || ^4.0.0"
       }
     },
+    "node_modules/@getpaseo/plugin/node_modules/i18next": {
+      "version": "26.3.0",
+      "resolved": "https://registry.npmjs.org/i18next/-/i18next-26.3.0.tgz",
+      "integrity": "sha512-gHSgGpUXVmuqE2El1W61DmxeyeTlFfZgdJRWMo9jScAn5pu7TuTuiccb1zh3E2J9hEBVGJ23+96x0ieBhfuIHA==",
+      "dev": true,
+      "funding": [
+        {
+          "type": "individual",
+          "url": "https://www.locize.com/i18next"
+        },
+        {
+          "type": "individual",
+          "url": "https://www.i18next.com/how-to/faq#i18next-is-awesome.-how-can-i-support-the-project"
+        },
+        {
+          "type": "individual",
+          "url": "https://www.locize.com"
+        }
+      ],
+      "license": "MIT",
+      "peerDependencies": {
+        "typescript": "^5 || ^6"
+      },
+      "peerDependenciesMeta": {
+        "typescript": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/@getpaseo/plugin/node_modules/use-sync-external-store": {
+      "version": "1.6.0",
+      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.6.0.tgz",
+      "integrity": "sha512-Pp6GSwGP/NrPIrxVFAIkOQeyw8lFenOHijQWkUTrDvrF4ALqylP2C/KCkeS9dpUM3KvYRQhna5vt7IL95+ZQ9w==",
+      "dev": true,
+      "license": "MIT",
+      "peerDependencies": {
+        "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+      }
+    },
     "node_modules/@getpaseo/protocol": {
-      "version": "0.19.0",
-      "resolved": "https://registry.npmjs.org/@getpaseo/protocol/-/protocol-0.19.0.tgz",
-      "integrity": "sha512-C8spiQD5QQeMpuecMfW0D0U8GqQF6QCWCs2gG6+q+ET6RfHOqsPcMyShGNt5suLa93E8wMUT5rM41AY32DX6wg==",
+      "version": "0.20.3",
+      "resolved": "https://registry.npmjs.org/@getpaseo/protocol/-/protocol-0.20.3.tgz",
+      "integrity": "sha512-yLWvDiJ0V5rCGK5IhiNkYs1quOKmKh4Nij7LQt0jibM27H6Hwx0rh5au/e7shqsU1yC0NVw1LdgdmJEjLMfQ0g==",
       "dev": true,
       "license": "Apache-2.0",
       "peer": true,
       "dependencies": {
-        "semver": "^7.8.5",
-        "zod": "^4.4.3"
+        "semver": "7.8.5",
+        "zod": "4.4.3"
       }
     },
     "node_modules/@getpaseo/relay": {
-      "version": "0.19.0",
-      "resolved": "https://registry.npmjs.org/@getpaseo/relay/-/relay-0.19.0.tgz",
-      "integrity": "sha512-qNMN3e4oVzgU1bfW6JJV73STw39vPX/RZNSk9IvtS2pxhpbOt95iArm9/9Icatsd7aoRUU36e3SlGTeTlP0Owg==",
+      "version": "0.20.3",
+      "resolved": "https://registry.npmjs.org/@getpaseo/relay/-/relay-0.20.3.tgz",
+      "integrity": "sha512-lpiJXrapDvizr1H+wBrKfqIbgYGZmFXOsWRTVvMHugWbMurPbv4VW4WGFJThLxtP1X8trbrewR+IIk1ohdCFlg==",
       "dev": true,
       "license": "Apache-2.0",
       "peer": true,
       "dependencies": {
-        "@noble/ciphers": "^2.4.0",
-        "@noble/curves": "^2.4.0",
-        "@noble/hashes": "^2.4.0",
-        "base64-js": "^1.5.1",
-        "tweetnacl": "^1.0.3",
-        "ws": "^8.14.2"
+        "@noble/ciphers": "2.4.0",
+        "@noble/curves": "2.4.0",
+        "@noble/hashes": "2.4.0",
+        "base64-js": "1.5.1",
+        "tweetnacl": "1.0.3",
+        "ws": "8.20.0"
       }
     },
     "node_modules/@noble/ciphers": {
@@ -159,9 +198,9 @@
       }
     },
     "node_modules/@types/node": {
-      "version": "22.20.7",
-      "resolved": "https://registry.npmjs.org/@types/node/-/node-22.20.7.tgz",
-      "integrity": "sha512-F/Mcc4pD3YwXQCG50hb8BjB5RmrOere6hge7n2XHf0V8tpkZOVEjwYv9Ql7n0MpMn8Bv7+q12P9w6UHsBm0Sfw==",
+      "version": "22.20.8",
+      "resolved": "https://registry.npmjs.org/@types/node/-/node-22.20.8.tgz",
+      "integrity": "sha512-HIbu2jGjtyPQptTmB/D/rtGXwdz5ZRxQ9AkMJCT/t7jNNg/+91X+pOBGV9/PC1Qt78QXrnptUfkssoDQyWgsAA==",
       "dev": true,
       "license": "MIT",
       "dependencies": {
@@ -530,35 +569,6 @@
       "license": "MIT",
       "peer": true
     },
-    "node_modules/i18next": {
-      "version": "26.7.2",
-      "resolved": "https://registry.npmjs.org/i18next/-/i18next-26.7.2.tgz",
-      "integrity": "sha512-RsOY3BeaCDdkk52NeJSFAXELQ2rQXBO/tOub6L8ue2ICPfR/FRDWDOfEDg4xMPd1SqO5goVYQ6i72qWEUB/PPw==",
-      "dev": true,
-      "funding": [
-        {
-          "type": "individual",
-          "url": "https://www.locize.com/i18next"
-        },
-        {
-          "type": "individual",
-          "url": "https://www.i18next.com/how-to/faq#i18next-is-awesome.-how-can-i-support-the-project"
-        },
-        {
-          "type": "individual",
-          "url": "https://www.locize.com"
-        }
-      ],
-      "license": "MIT",
-      "peerDependencies": {
-        "typescript": "^5 || ^6 || ^7"
-      },
-      "peerDependenciesMeta": {
-        "typescript": {
-          "optional": true
-        }
-      }
-    },
     "node_modules/prettier": {
       "version": "3.10.2",
       "resolved": "https://registry.npmjs.org/prettier/-/prettier-3.10.2.tgz",
@@ -587,9 +597,9 @@
       }
     },
     "node_modules/semver": {
-      "version": "7.8.6",
-      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz",
-      "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
+      "version": "7.8.5",
+      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.5.tgz",
+      "integrity": "sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==",
       "dev": true,
       "license": "ISC",
       "peer": true,
@@ -650,20 +660,10 @@
       "dev": true,
       "license": "MIT"
     },
-    "node_modules/use-sync-external-store": {
-      "version": "1.7.0",
-      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz",
-      "integrity": "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==",
-      "dev": true,
-      "license": "MIT",
-      "peerDependencies": {
-        "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
-      }
-    },
     "node_modules/ws": {
-      "version": "8.23.1",
-      "resolved": "https://registry.npmjs.org/ws/-/ws-8.23.1.tgz",
-      "integrity": "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==",
+      "version": "8.20.0",
+      "resolved": "https://registry.npmjs.org/ws/-/ws-8.20.0.tgz",
+      "integrity": "sha512-sAt8BhgNbzCtgGbt2OxmpuryO63ZoDk/sqaB/znQm94T4fCEsy/yV+7CdC1kJhOU9lboAEU7R3kquuycDoibVA==",
       "dev": true,
       "license": "MIT",
       "peer": true,
@@ -684,9 +684,9 @@
       }
     },
     "node_modules/zod": {
-      "version": "4.6.7",
-      "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
-      "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==",
+      "version": "4.4.3",
+      "resolved": "https://registry.npmjs.org/zod/-/zod-4.4.3.tgz",
+      "integrity": "sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ==",
       "license": "MIT",
       "funding": {
         "url": "https://github.com/sponsors/colinhacks"
